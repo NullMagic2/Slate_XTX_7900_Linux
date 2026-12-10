@@ -4,12 +4,12 @@ Architecture: amd64
 Section: kernel
 Priority: optional
 Maintainer: Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>
-Depends: dkms (>= 3), linux-headers-generic | linux-headers, build-essential, make, binutils, kmod, python3, udev, util-linux, cargo (>= 1.93), rustc (>= 1.93), rust-src (>= 1.93), linux-firmware
+Depends: dkms (>= 3), @HEADERS@, build-essential, make, binutils, kmod, python3, udev, util-linux, cargo (>= 1.93), rustc (>= 1.93), rust-src (>= 1.93), @FIRMWARE@
 Suggests: rocminfo, mesa-utils
 Installed-Size: @SIZE@
-Description: Slate XTX 7900, a Rust driver for the AMD Radeon RX 7900 XT and XTX (DKMS)
+Description: Slate XTX 7900, experimental Navi 31 DKMS driver for @TARGET@
  DKMS builds slate_xtx_7900.ko for the running kernel and future kernel updates.
  The module never loads or binds by itself: amdgpu keeps every GPU until
  slate-xtx-bind moves one Navi 31 card over. Includes the bind helper, the VRAM
  reserve tool (slate-xtx-ctl), the ROCm launcher (slate-xtx-rocm), the KFD udev
- rule and a commented modprobe options file.
+ rule and modprobe defaults with runtime suspend disabled.

@@ -1,4 +1,4 @@
-Slate XTX 7900 on Ubuntu 26.04
+Slate XTX 7900 on @TARGET@
 ==============================
 
 The package builds slate_xtx_7900.ko with DKMS for every kernel that has headers,
@@ -6,9 +6,16 @@ and again on kernel updates. It never loads the module or binds a card by itself
 the module has no PCI id table, and amdgpu is not blacklisted, so amdgpu keeps
 every GPU (including any iGPU) until you move one RX 7900 XT/XTX card over.
 
+Experimental driver. Use a spare GPU with no connected displays or open
+clients. Save your work before testing. Driver handoff and wake failures
+can hang the machine. Runtime suspend is disabled by the packaged modprobe
+configuration. Check that runpm is 0 after loading, especially on upgrades.
+Secure Boot may require enrollment of your DKMS signing key.
+
 Moving a card to Slate
 ----------------------
-  sudo modprobe slate_xtx_7900
+  sudo modprobe slate_xtx_7900 runpm=0
+  cat /sys/module/slate_xtx_7900/parameters/runpm
   slate-xtx-bind bind 0000:03:00.0             # dry run: prints the steps
   sudo slate-xtx-bind bind 0000:03:00.0 --yes
 
@@ -21,8 +28,7 @@ Handing the card back
   sudo slate-xtx-bind restore 0000:03:00.0 --yes
   sudo rmmod slate_xtx_7900
 
-If the screen stays dark or the machine hangs, a reboot always returns the card
-to amdgpu, because nothing makes Slate load at boot.
+The package does not change the boot driver. A reboot normally restores amdgpu.
 
 Options
 -------

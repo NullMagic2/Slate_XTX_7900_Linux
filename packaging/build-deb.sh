@@ -1,22 +1,37 @@
 #!/usr/bin/env bash
 # Module: packaging.build_deb
-# Purpose: Build the slate-xtx-7900 Ubuntu 26.04 .deb (DKMS source, tools, udev and modprobe files).
+# Purpose: Build the slate-xtx-7900 distribution-specific .deb (DKMS source, tools, udev and modprobe files).
 # Created: 2026-12-10
 # Architecture: Stages a package root with dpkg-deb only (no debhelper): the module
 # source goes to /usr/src/slate-xtx-7900-VERSION for DKMS, built objects excluded.
-# Usage: packaging/build-deb.sh [OUTPUT_DIR]  (default: build/deb)
+# Usage: packaging/build-deb.sh [OUTPUT_DIR] [ubuntu26.04|mint|debian13]
 
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-deb_version="$version~ubuntu26.04"
+target=${2:-ubuntu26.04}
+headers=linux-headers-generic
+firmware=linux-firmware
+case "$target" in
+    ubuntu26.04) label='Ubuntu 26.04 LTS'; suite=resolute ;;
+    mint) label='Linux Mint (Ubuntu 26.04 base)'; suite=resolute ;;
+    debian13)
+        label='Debian 13 with trixie-backports'
+        suite=trixie-backports
+        headers='linux-headers-amd64 (>= 7.0)'
+        firmware=firmware-amd-graphics
+        ;;
+    *) echo "Unknown target: $target" >&2; exit 2 ;;
+esac
+deb_version="$version~$target"
 out=$(realpath -m -- "${1:-build/deb}")
-root="$out/root"
+mkdir -p "$out"
+root=$(mktemp -d "$out/.stage.XXXXXX")
+trap 'rm -rf -- "$root"' EXIT
 name=slate-xtx-7900
 source_dir="$root/usr/src/$name-$version"
 
-rm -rf -- "$root"
 mkdir -p "$source_dir" "$root/DEBIAN"
 
 # Module source: everything Kbuild and cargo need, nothing they produced.
@@ -37,10 +52,11 @@ install -D -m 0644 packaging/70-slate-xtx-kfd.rules "$root/usr/lib/udev/rules.d/
 install -D -m 0644 packaging/slate-xtx-7900.modprobe.conf "$root/etc/modprobe.d/slate-xtx-7900.conf"
 install -D -m 0644 kernel/uapi/drm/slate_xtx_drm.h "$root/usr/include/slate-xtx-7900/slate_xtx_drm.h"
 doc="$root/usr/share/doc/$name"
-install -D -m 0644 packaging/debian/README.Debian "$doc/README.Debian"
+mkdir -p "$doc"
+sed "s/@TARGET@/$label/g" packaging/debian/README.Debian > "$doc/README.Debian"
 install -D -m 0644 packaging/debian/copyright "$doc/copyright"
-printf '%s (%s) resolute; urgency=medium\n\n  * First Ubuntu 26.04 DKMS package.\n\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
-    "$name" "$deb_version" "$(LC_ALL=C date -R)" | gzip -9n > "$doc/changelog.Debian.gz"
+printf '%s (%s) %s; urgency=medium\n\n  * Experimental DKMS package for %s.\n\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
+    "$name" "$deb_version" "$suite" "$label" "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")" | gzip -9n > "$doc/changelog.Debian.gz"
 
 for script in postinst prerm postrm; do
     sed "s/@VERSION@/$version/g" "packaging/debian/$script" > "$root/DEBIAN/$script"
@@ -48,7 +64,8 @@ for script in postinst prerm postrm; do
 done
 install -m 0644 packaging/debian/conffiles "$root/DEBIAN/conffiles"
 size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
-sed -e "s/@DEBVERSION@/$deb_version/" -e "s/@SIZE@/$size/" packaging/debian/control.in > "$root/DEBIAN/control"
+sed -e "s/@HEADERS@/$headers/" -e "s/@FIRMWARE@/$firmware/" -e "s/@TARGET@/$label/" \
+    -e "s/@DEBVERSION@/$deb_version/" -e "s/@SIZE@/$size/" packaging/debian/control.in > "$root/DEBIAN/control"
 (cd "$root" && find . -path ./DEBIAN -prune -o -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 md5sum) > "$root/DEBIAN/md5sums"
 
 find "$root" -type d -exec chmod 0755 {} +
