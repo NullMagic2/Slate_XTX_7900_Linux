@@ -10,6 +10,8 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+# Cargo requires three components. Omit a zero patch in the public release and DKMS version.
+version=${version%.0}
 target=${2:-ubuntu26.04}
 headers=linux-headers-generic
 firmware=linux-firmware

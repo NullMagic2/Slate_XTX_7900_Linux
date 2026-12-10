@@ -150,7 +150,7 @@ layout. Update both when merging or moving code.
 
 ## Current state
 
-Current version: **0.0.2**. Milestones M01 to M15 are implemented; the port tracker holds the implementation percentage of
+Current version: **0.2**. Milestones M01 to M15 are implemented; the port tracker holds the implementation percentage of
 every contract.
 
 - `build.sh` builds the freestanding Rust archive with flags taken from the

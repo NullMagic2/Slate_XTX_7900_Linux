@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "slate-xtx-core"
-version = "0.0.2"
+version = "0.2.0"
