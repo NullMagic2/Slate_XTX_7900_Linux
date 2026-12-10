@@ -1,0 +1,19 @@
+#!/bin/sh
+# Module: packaging.deb.prerm
+# Purpose: Refuse removal while a card is bound, then drop the DKMS registration.
+# Created: 2026-12-10
+# Architecture: dpkg runs this before removal or upgrade. Unbinding a card is left to
+# slate-xtx-bind restore because it may drive a display.
+
+set -e
+name=slate-xtx-7900
+version=@VERSION@
+case "$1" in
+    remove|upgrade|deconfigure)
+        if [ "$1" = remove ] && ls /sys/bus/pci/drivers/slate_xtx_7900/0000:* >/dev/null 2>&1; then
+            echo 'A card is still bound to slate_xtx_7900; run slate-xtx-bind restore ADDRESS --yes first.' >&2
+            exit 1
+        fi
+        dkms remove -m "$name" -v "$version" --all || true
+        ;;
+esac

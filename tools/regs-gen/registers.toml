@@ -1,0 +1,543 @@
+# Module: tools.regs_gen.registers
+# Purpose: List the AMD registers that regs_gen.py turns into Rust tables in src/regs.
+# Created: 2026-12-09
+# Architecture: each block names one AMD header pair under include/asic_reg, the
+# discovery hardware id whose base addresses the offsets are relative to, and the
+# registers to emit; defaults = true also emits reset values from the _default.h header.
+# Add a register here and regenerate; never edit src/regs by hand.
+
+source = "Linux 7.4-rc6"
+
+[[block]]
+module = "nbio_4_3_0"
+header = "nbio/nbio_4_3_0"
+hw_id = "NBIF_HWID"
+registers = [
+    "regBIF_BX_PF0_MM_INDEX",
+    "regBIF_BX_PF0_MM_DATA",
+    "regBIF_BX_PF0_MM_INDEX_HI",
+    "regBIF_BX_PF0_RSMU_INDEX",
+    "regBIF_BX_PF0_RSMU_DATA",
+    "regBIF_BX0_DRIVER_SCRATCH_0",
+    "regBIF_BX0_DRIVER_SCRATCH_1",
+    "regBIF_BX0_DRIVER_SCRATCH_2",
+    "regRCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE",
+    "regREGS_ROM_OFFSET_CTRL",
+    "regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL",
+    "regBIF_BX0_REMAP_HDP_REG_FLUSH_CNTL",
+    "regRCC_STRAP0_RCC_DEV0_EPF0_STRAP0",
+    "regRCC_DEV0_EPF2_STRAP2",
+    "regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN",
+    "regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL",
+    "regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_LOW",
+    "regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH",
+    "regCPM_CONTROL",
+    "regPCIE_CNTL2",
+    "regPCIE_LC_CNTL",
+    "regPCIE_LC_CNTL3",
+    "regPCIE_LC_CNTL4",
+    "regPCIE_LC_CNTL7",
+    "regPCIE_LC_RXRECOVER_RXSTANDBY_CNTL",
+    "regPSWUSP0_PCIE_LC_CNTL2",
+    "regRCC_STRAP0_RCC_BIF_STRAP2",
+    "regRCC_STRAP0_RCC_BIF_STRAP3",
+    "regRCC_STRAP0_RCC_BIF_STRAP5",
+    "regRCC_EP_DEV0_0_EP_PCIE_TX_LTR_CNTL",
+    "regBIF_CFG_DEV0_EPF0_DEVICE_CNTL2",
+    "regBIF_CFG_DEV0_EPF0_PCIE_LTR_CAP",
+    "regBIF_BX0_INTERRUPT_CNTL",
+    "regBIF_BX0_INTERRUPT_CNTL2",
+    "regS2A_DOORBELL_ENTRY_0_CTRL",
+    "regS2A_DOORBELL_ENTRY_1_CTRL",
+    "regS2A_DOORBELL_ENTRY_2_CTRL",
+    "regS2A_DOORBELL_ENTRY_3_CTRL",
+    "regS2A_DOORBELL_ENTRY_4_CTRL",
+    "regS2A_DOORBELL_ENTRY_5_CTRL",
+    "regBIF_BX_PF0_GPU_HDP_FLUSH_REQ",
+    "regBIF_BX_PF0_GPU_HDP_FLUSH_DONE",
+    "regBIF_BX0_BIF_DOORBELL_INT_CNTL",
+]
+
+[[block]]
+module = "hdp_6_0_0"
+header = "hdp/hdp_6_0_0"
+hw_id = "HDP_HWID"
+registers = [
+    "regHDP_MEM_POWER_CTRL",
+    "regHDP_CLK_CNTL",
+]
+
+[[block]]
+module = "lsdma_6_0_0"
+header = "lsdma/lsdma_6_0_0"
+hw_id = "LSDMA_HWID"
+registers = [
+    "regLSDMA_MEM_POWER_CTRL",
+]
+
+[[block]]
+module = "smuio_13_0_6"
+header = "smuio/smuio_13_0_6"
+hw_id = "SMUIO_HWID"
+registers = [
+    "regROM_INDEX",
+    "regROM_DATA",
+    "regGOLDEN_TSC_COUNT_UPPER",
+    "regGOLDEN_TSC_COUNT_LOWER",
+]
+
+[[block]]
+module = "mp0_13_0_0"
+header = "mp/mp_13_0_0"
+hw_id = "MP0_HWID"
+registers = [
+    "regMP0_SMN_C2PMSG_33",
+    "regMP0_SMN_C2PMSG_35",
+    "regMP0_SMN_C2PMSG_36",
+    "regMP0_SMN_C2PMSG_58",
+    "regMP0_SMN_C2PMSG_64",
+    "regMP0_SMN_C2PMSG_67",
+    "regMP0_SMN_C2PMSG_69",
+    "regMP0_SMN_C2PMSG_70",
+    "regMP0_SMN_C2PMSG_71",
+    "regMP0_SMN_C2PMSG_81",
+]
+
+[[block]]
+module = "mp1_13_0_0"
+header = "mp/mp_13_0_0"
+hw_id = "MP1_HWID"
+registers = [
+    "regMP1_SMN_C2PMSG_53",
+    "regMP1_SMN_C2PMSG_54",
+    "regMP1_SMN_C2PMSG_66",
+    "regMP1_SMN_C2PMSG_75",
+    "regMP1_SMN_C2PMSG_82",
+    "regMP1_SMN_C2PMSG_90",
+]
+
+[[block]]
+module = "gc_11_0_0"
+header = "gc/gc_11_0_0"
+hw_id = "GC_HWID"
+defaults = true
+registers = [
+    "regGRBM_STATUS",
+    "regGRBM_STATUS2",
+    "regGRBM_STATUS_SE0",
+    "regGRBM_STATUS_SE1",
+    "regGRBM_STATUS_SE2",
+    "regGRBM_STATUS_SE3",
+    "regCP_STALLED_STAT1",
+    "regCP_STALLED_STAT2",
+    "regCP_STALLED_STAT3",
+    "regCP_CPF_BUSY_STAT",
+    "regCP_CPF_STALLED_STAT1",
+    "regCP_CPF_STATUS",
+    "regCP_CPC_BUSY_STAT",
+    "regCP_CPC_STALLED_STAT1",
+    "regCP_CPC_STATUS",
+    "regCP_DEBUG",
+    "regGCMC_VM_FB_LOCATION_BASE",
+    "regGCMC_VM_FB_LOCATION_TOP",
+    "regGCMC_VM_FB_OFFSET",
+    "regGCMC_VM_AGP_BASE",
+    "regGCMC_VM_AGP_BOT",
+    "regGCMC_VM_AGP_TOP",
+    "regGCMC_VM_SYSTEM_APERTURE_LOW_ADDR",
+    "regGCMC_VM_SYSTEM_APERTURE_HIGH_ADDR",
+    "regGCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB",
+    "regGCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB",
+    "regGCMC_VM_MX_L1_TLB_CNTL",
+    "regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32",
+    "regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32",
+    "regGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32",
+    "regGCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32",
+    "regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32",
+    "regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32",
+    "regGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32",
+    "regGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32",
+    "regGCVM_L2_PROTECTION_FAULT_CNTL",
+    "regGCVM_L2_PROTECTION_FAULT_CNTL2",
+    "regGCVM_L2_PROTECTION_FAULT_STATUS",
+    "regGCVM_L2_CNTL",
+    "regGCVM_L2_CNTL2",
+    "regGCVM_L2_CNTL3",
+    "regGCVM_L2_CNTL4",
+    "regGCVM_L2_CNTL5",
+    "regGCVM_CONTEXT0_CNTL",
+    "regGCVM_CONTEXT1_CNTL",
+    "regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32",
+    "regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32",
+    "regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32",
+    "regGCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32",
+    "regGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32",
+    "regGCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32",
+    "regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32",
+    "regGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32",
+    "regGCVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32",
+    "regGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32",
+    "regGCVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32",
+    "regGCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32",
+    "regGCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32",
+    "regGCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32",
+    "regGCVM_INVALIDATE_ENG0_REQ",
+    "regGCVM_INVALIDATE_ENG1_REQ",
+    "regGCVM_INVALIDATE_ENG0_SEM",
+    "regGCVM_INVALIDATE_ENG0_ACK",
+    "regGCVM_L2_BANK_SELECT_RESERVED_CID2",
+    "regGRBM_GFX_CNTL",
+    "regGRBM_GFX_INDEX",
+    "regGRBM_CNTL",
+    "regGRBM_SOFT_RESET",
+    "regSCRATCH_REG0",
+    "regCP_STAT",
+    "regRLC_RLCS_BOOTLOAD_STATUS",
+    "regCP_ME_CNTL",
+    "regCP_PFP_PRGRM_CNTR_START",
+    "regCP_PFP_PRGRM_CNTR_START_HI",
+    "regCP_ME_PRGRM_CNTR_START",
+    "regCP_ME_PRGRM_CNTR_START_HI",
+    "regCP_MEC_RS64_PRGRM_CNTR_START",
+    "regCP_MEC_RS64_PRGRM_CNTR_START_HI",
+    "regCP_MEC_RS64_CNTL",
+    "regCP_MEC_CNTL",
+    "regTCP_CNTL",
+    "regGB_ADDR_CONFIG",
+    "regCC_GC_SA_UNIT_DISABLE",
+    "regGC_USER_SA_UNIT_DISABLE",
+    "regCC_RB_BACKEND_DISABLE",
+    "regGC_USER_RB_BACKEND_DISABLE",
+    "regCGTS_TCC_DISABLE",
+    "regCGTS_USER_TCC_DISABLE",
+    "regTA_CNTL2",
+    "regDB_RING_CONTROL",
+    "regSH_MEM_CONFIG",
+    "regSH_MEM_BASES",
+    "regSPI_GDBG_PER_VMID_CNTL",
+    "regSPI_CSQ_WF_ACTIVE_STATUS",
+    "regSPI_CSQ_WF_ACTIVE_COUNT_0",
+    "regTCP_WATCH0_ADDR_H",
+    "regTCP_WATCH0_ADDR_L",
+    "regTCP_WATCH0_CNTL",
+    "regTCP_WATCH1_ADDR_H",
+    "regGDS_VMID0_BASE",
+    "regGDS_VMID0_SIZE",
+    "regGDS_GWS_VMID0",
+    "regGDS_OA_VMID0",
+    "regGDS_COMPUTE_MAX_WAVE_ID",
+    "regCP_INT_CNTL",
+    "regCP_INT_CNTL_RING0",
+    "regCP_INT_CNTL_RING1",
+    "regCP_ME1_PIPE0_INT_CNTL",
+    "regCP_ME1_PIPE1_INT_CNTL",
+    "regCP_ME1_PIPE2_INT_CNTL",
+    "regCP_ME1_PIPE3_INT_CNTL",
+    "regCPC_INT_STATUS",
+    "regRLC_CSIB_ADDR_HI",
+    "regRLC_CSIB_ADDR_LO",
+    "regRLC_CSIB_LENGTH",
+    "regRLC_SRM_CNTL",
+    "regRLC_CNTL",
+    "regRLC_PG_CNTL",
+    "regRLC_SAFE_MODE",
+    "regRLC_SPM_MC_CNTL",
+    "regRLC_CGTT_MGCG_OVERRIDE",
+    "regRLC_CGCG_CGLS_CTRL",
+    "regRLC_CGCG_CGLS_CTRL_3D",
+    "regCP_RB_WPTR_POLL_CNTL",
+    "regSDMA0_RLC_CGCG_CTRL",
+    "regSDMA1_RLC_CGCG_CTRL",
+    "regCP_MAX_CONTEXT",
+    "regCP_DEVICE_ID",
+    "regCP_RB_DOORBELL_RANGE_LOWER",
+    "regCP_RB_DOORBELL_RANGE_UPPER",
+    "regCP_MEC_DOORBELL_RANGE_LOWER",
+    "regCP_MEC_DOORBELL_RANGE_UPPER",
+    "regRLC_CP_SCHEDULERS",
+    "regCP_MES_CNTL",
+    "regCP_MES_PRGRM_CNTR_START",
+    "regCP_MES_PRGRM_CNTR_START_HI",
+    "regCP_HQD_VMID",
+    "regCP_HQD_PQ_DOORBELL_CONTROL",
+    "regCP_MQD_BASE_ADDR",
+    "regCP_MQD_BASE_ADDR_HI",
+    "regCP_MQD_CONTROL",
+    "regCP_HQD_PQ_BASE",
+    "regCP_HQD_PQ_BASE_HI",
+    "regCP_HQD_PQ_RPTR_REPORT_ADDR",
+    "regCP_HQD_PQ_RPTR_REPORT_ADDR_HI",
+    "regCP_HQD_PQ_CONTROL",
+    "regCP_HQD_PQ_WPTR_POLL_ADDR",
+    "regCP_HQD_PQ_WPTR_POLL_ADDR_HI",
+    "regCP_HQD_PERSISTENT_STATE",
+    "regCP_HQD_ACTIVE",
+    "regCP_HQD_EOP_CONTROL",
+    "regCP_HQD_IB_CONTROL",
+    "regCP_HQD_IQ_TIMER",
+    "regCP_HQD_QUANTUM",
+    "regCP_HQD_PQ_RPTR",
+    "regCP_HQD_DEQUEUE_REQUEST",
+    "regCP_GFX_MQD_CONTROL",
+    "regCP_GFX_HQD_VMID",
+    "regCP_GFX_HQD_QUEUE_PRIORITY",
+    "regCP_GFX_HQD_QUANTUM",
+    "regCP_GFX_HQD_CNTL",
+    "regCP_RB_DOORBELL_CONTROL",
+    "regCP_GFX_HQD_RPTR",
+    "regPA_SC_TILE_STEERING_OVERRIDE",
+    "regGC_USER_SHADER_ARRAY_CONFIG",
+    "regCC_GC_SHADER_ARRAY_CONFIG",
+    "regCP_GFX_INDEX_MUTEX",
+    "regCP_MES_GP3_LO",
+    "regCP_HQD_PQ_WPTR_LO",
+    "regCP_HQD_PQ_WPTR_HI",
+    "regCP_MES_MSCRATCH_LO",
+    "regCP_MES_MSCRATCH_HI",
+    "regSDMA0_QUEUE0_RB_CNTL",
+    "regSDMA0_QUEUE0_IB_CNTL",
+    "regSDMA0_QUEUE0_RB_RPTR",
+    "regSDMA0_QUEUE0_RB_RPTR_HI",
+    "regSDMA0_QUEUE0_RB_WPTR",
+    "regSDMA0_QUEUE0_RB_WPTR_HI",
+    "regSDMA0_QUEUE0_RB_WPTR_POLL_ADDR_LO",
+    "regSDMA0_QUEUE0_RB_WPTR_POLL_ADDR_HI",
+    "regSDMA0_QUEUE0_RB_RPTR_ADDR_LO",
+    "regSDMA0_QUEUE0_RB_RPTR_ADDR_HI",
+    "regSDMA0_QUEUE0_RB_BASE",
+    "regSDMA0_QUEUE0_RB_BASE_HI",
+    "regSDMA0_QUEUE0_MINOR_PTR_UPDATE",
+    "regSDMA0_QUEUE0_DOORBELL",
+    "regSDMA0_QUEUE0_DOORBELL_OFFSET",
+    "regSDMA0_QUEUE0_RB_AQL_CNTL",
+    "regSDMA0_QUEUE0_DUMMY_REG",
+    "regSDMA0_CNTL",
+    "regSDMA0_F32_CNTL",
+    "regSDMA0_SEM_WAIT_FAIL_TIMER_CNTL",
+    "regSDMA0_WATCHDOG_CNTL",
+    "regSDMA0_UTCL1_CNTL",
+    "regSDMA0_UTCL1_PAGE",
+    "regSDMA0_STATUS_REG",
+    "regSDMA1_STATUS_REG",
+    "regCP_VMID_RESET",
+    "regCP_GFX_HQD_ACTIVE",
+    "regSPI_COMPUTE_QUEUE_RESET",
+    "regSDMA0_QUEUE_RESET_REQ",
+    "regSDMA1_QUEUE_RESET_REQ",
+    # KFD AQL compute queues (M15).
+    "regCP_HQD_AQL_CONTROL",
+    "regSDMA0_QUEUE0_SCHEDULE_CNTL",
+]
+
+[[block]]
+module = "mmhub_3_0_0"
+header = "mmhub/mmhub_3_0_0"
+hw_id = "MMHUB_HWID"
+registers = [
+    "regMMMC_VM_FB_LOCATION_BASE",
+    "regMMMC_VM_FB_LOCATION_TOP",
+    "regMMMC_VM_FB_OFFSET",
+    "regMMMC_VM_AGP_BASE",
+    "regMMMC_VM_AGP_BOT",
+    "regMMMC_VM_AGP_TOP",
+    "regMMMC_VM_SYSTEM_APERTURE_LOW_ADDR",
+    "regMMMC_VM_SYSTEM_APERTURE_HIGH_ADDR",
+    "regMMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB",
+    "regMMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB",
+    "regMMMC_VM_MX_L1_TLB_CNTL",
+    "regMMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32",
+    "regMMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32",
+    "regMMVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32",
+    "regMMVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32",
+    "regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32",
+    "regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32",
+    "regMMVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32",
+    "regMMVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32",
+    "regMMVM_L2_PROTECTION_FAULT_CNTL",
+    "regMMVM_L2_PROTECTION_FAULT_CNTL2",
+    "regMM_ATC_L2_MISC_CG",
+    "regMMVM_L2_PROTECTION_FAULT_STATUS",
+    "regMMVM_L2_CNTL",
+    "regMMVM_L2_CNTL2",
+    "regMMVM_L2_CNTL3",
+    "regMMVM_L2_CNTL4",
+    "regMMVM_L2_CNTL5",
+    "regMMVM_CONTEXT0_CNTL",
+    "regMMVM_CONTEXT1_CNTL",
+    "regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32",
+    "regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32",
+    "regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32",
+    "regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32",
+    "regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32",
+    "regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32",
+    "regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32",
+    "regMMVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32",
+    "regMMVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32",
+    "regMMVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32",
+    "regMMVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32",
+    "regMMVM_INVALIDATE_ENG0_ADDR_RANGE_LO32",
+    "regMMVM_INVALIDATE_ENG0_ADDR_RANGE_HI32",
+    "regMMVM_INVALIDATE_ENG1_ADDR_RANGE_LO32",
+    "regMMVM_INVALIDATE_ENG0_REQ",
+    "regMMVM_INVALIDATE_ENG1_REQ",
+    "regMMVM_INVALIDATE_ENG0_SEM",
+    "regMMVM_INVALIDATE_ENG0_ACK",
+    "regMMVM_L2_BANK_SELECT_RESERVED_CID2",
+]
+
+[[block]]
+module = "osssys_6_0_0"
+header = "oss/osssys_6_0_0"
+hw_id = "OSSSYS_HWID"
+registers = [
+    "regIH_RB_BASE",
+    "regIH_RB_BASE_HI",
+    "regIH_RB_CNTL",
+    "regIH_RB_WPTR",
+    "regIH_RB_RPTR",
+    "regIH_DOORBELL_RPTR",
+    "regIH_RB_WPTR_ADDR_LO",
+    "regIH_RB_WPTR_ADDR_HI",
+    "regIH_RB_BASE_RING1",
+    "regIH_RB_BASE_HI_RING1",
+    "regIH_RB_CNTL_RING1",
+    "regIH_RB_WPTR_RING1",
+    "regIH_RB_RPTR_RING1",
+    "regIH_DOORBELL_RPTR_RING1",
+    "regIH_CNTL2",
+    "regIH_CHICKEN",
+    "regIH_STORM_CLIENT_LIST_CNTL",
+    "regIH_INT_FLOOD_CNTL",
+    "regIH_MSI_STORM_CTRL",
+    "regIH_RING1_CLIENT_CFG_INDEX",
+    "regIH_RING1_CLIENT_CFG_DATA",
+    "regIH_DOORBELL_RETRY_CAM",
+    "regIH_RETRY_INT_CAM_CNTL",
+    "regIH_CLK_CTRL",
+    "regIH_MEM_POWER_CTRL",
+]
+
+[[block]]
+module = "thm_13_0_2"
+header = "thm/thm_13_0_2"
+hw_id = "THM_HWID"
+registers = [
+    "regTHM_TCON_CUR_TMP",
+    "regTHM_THERMAL_INT_ENA",
+    "regTHM_THERMAL_INT_CTRL",
+    "regCG_FDO_CTRL0",
+    "regCG_FDO_CTRL1",
+    "regCG_FDO_CTRL2",
+    "regCG_TACH_CTRL",
+    "regCG_TACH_STATUS",
+]
+
+[[block]]
+module = "mp1_ih_13_0_2"
+header = "mp/mp_13_0_2"
+hw_id = "MP1_HWID"
+registers = [
+    "regMP1_SMN_IH_SW_INT",
+    "regMP1_SMN_IH_SW_INT_CTRL",
+]
+
+[[block]]
+module = "vcn_4_0_0"
+header = "vcn/vcn_4_0_0"
+hw_id = "VCN_HWID"
+registers = [
+    "regJPEG_CGC_CTRL",
+    "regJPEG_CGC_GATE",
+    "regJPEG_DEC_GFX10_ADDR_CONFIG",
+    "regJPEG_IH_CTRL",
+    "regJPEG_SYS_INT_EN",
+    "regMMSCH_VF_CTX_ADDR_HI",
+    "regMMSCH_VF_CTX_ADDR_LO",
+    "regMMSCH_VF_CTX_SIZE",
+    "regMMSCH_VF_MAILBOX_HOST",
+    "regMMSCH_VF_MAILBOX_RESP",
+    "regMMSCH_VF_VMID",
+    "regUVD_CGC_CTRL",
+    "regUVD_CGC_GATE",
+    "regUVD_DPG_LMA_CTL",
+    "regUVD_DPG_LMA_DATA",
+    "regUVD_DPG_LMA_MASK",
+    "regUVD_DPG_PAUSE",
+    "regUVD_GFX10_ADDR_CONFIG",
+    "regUVD_JMI_CNTL",
+    "regUVD_JPEG_PITCH",
+    "regUVD_JPEG_POWER_STATUS",
+    "regUVD_JRBC_STATUS",
+    "regUVD_JRBC_RB_CNTL",
+    "regUVD_JRBC_RB_RPTR",
+    "regUVD_JRBC_RB_SIZE",
+    "regUVD_JRBC_RB_WPTR",
+    "regUVD_LMI_CTRL",
+    "regUVD_LMI_CTRL2",
+    "regUVD_LMI_JRBC_RB_64BIT_BAR_HIGH",
+    "regUVD_LMI_JRBC_RB_64BIT_BAR_LOW",
+    "regUVD_LMI_JRBC_RB_VMID",
+    "regUVD_LMI_STATUS",
+    "regUVD_LMI_VCPU_CACHE1_64BIT_BAR_HIGH",
+    "regUVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW",
+    "regUVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH",
+    "regUVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW",
+    "regUVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH",
+    "regUVD_LMI_VCPU_CACHE_64BIT_BAR_LOW",
+    "regUVD_LMI_VCPU_NC0_64BIT_BAR_HIGH",
+    "regUVD_LMI_VCPU_NC0_64BIT_BAR_LOW",
+    "regUVD_MASTINT_EN",
+    "regUVD_MPC_CNTL",
+    "regUVD_MPC_SET_MUX",
+    "regUVD_MPC_SET_MUXA0",
+    "regUVD_MPC_SET_MUXB0",
+    "regUVD_PGFSM_CONFIG",
+    "regUVD_PGFSM_STATUS",
+    "regUVD_POWER_STATUS",
+    "regUVD_RB_ARB_CTRL",
+    "regUVD_RB_BASE_HI",
+    "regUVD_RB_BASE_LO",
+    "regUVD_RB_RPTR",
+    "regUVD_RB_SIZE",
+    "regUVD_RB_WPTR",
+    "regUVD_SOFT_RESET",
+    "regUVD_STATUS",
+    "regUVD_SUVD_CGC_CTRL",
+    "regUVD_SUVD_CGC_GATE",
+    "regUVD_SYS_INT_EN",
+    "regUVD_VCPU_CACHE_OFFSET0",
+    "regUVD_VCPU_CACHE_OFFSET1",
+    "regUVD_VCPU_CACHE_OFFSET2",
+    "regUVD_VCPU_CACHE_SIZE0",
+    "regUVD_VCPU_CACHE_SIZE1",
+    "regUVD_VCPU_CACHE_SIZE2",
+    "regUVD_VCPU_CNTL",
+    "regUVD_VCPU_NONCACHE_OFFSET0",
+    "regUVD_VCPU_NONCACHE_SIZE0",
+    "regVCN_JPEG_DB_CTRL",
+    "regVCN_RAS_CNTL",
+    "regVCN_RB1_DB_CTRL",
+    "regVCN_RB_ENABLE",
+]
+
+[[block]]
+module = "athub_3_0_0"
+header = "athub/athub_3_0_0"
+hw_id = "ATHUB_HWID"
+registers = [
+    "regATHUB_MISC_CNTL",
+]
+
+# UMC 8.10 error counters and MCA banks for RAS (OB03, umc_v8_10.c); wide = true emits
+# 64-bit fields for the MCA registers, which the driver reads through RSMU in two halves.
+[[block]]
+module = "umc_8_10_0"
+header = "umc/umc_8_10_0"
+hw_id = "UMC_HWID"
+wide = true
+registers = [
+    "regUMCCH0_0_GeccErrCntSel",
+    "regUMCCH0_0_GeccErrCnt",
+    "regMCA_UMC_UMC0_MCUMC_STATUST0",
+    "regMCA_UMC_UMC0_MCUMC_ADDRT0",
+]

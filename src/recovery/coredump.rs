@@ -1,0 +1,209 @@
+//! Module: slate_xtx::recovery::coredump
+//! Purpose: bounded, zero-allocation devcoredump snapshot writer for GPU hangs (RC02).
+//! Created: 2026-12-09
+//! Ported from: amdgpu_dev_coredump.c amdgpu_devcoredump_read, Linux 7.4-rc6.
+//! Architecture: recovery::ladder captures ring pointers, ring buffer dwords, key IP
+//! registers and status summaries into a caller-supplied buffer backed by the RS01
+//! coredump reserve before any reset begins, skipping duplicates while one is active.
+
+use core::fmt::{self, Write};
+
+use crate::ip::Hardware;
+use crate::regs::{gc_11_0_0 as gc, mmhub_3_0_0 as mmhub, mp0_13_0_0 as mp0};
+use crate::submit::state::SubmitState;
+use crate::submit::{read_vram32, GpuMemory};
+
+/// Hard size cap matching COREDUMP_BUDGET_PAGES (16 * 4 KiB = 64 KiB, RC02).
+pub const COREDUMP_MAX_BYTES: usize = super::budget::COREDUMP_BUDGET_PAGES * 4096;
+
+/// Ring buffer dwords sampled around rptr/wptr per snapshot.
+const RING_DUMP_DWORDS: u32 = 32;
+
+/// Tracks duplicate suppression and telemetry for devcoredump captures (RC02).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoredumpState {
+    /// True while a coredump has been captured and not yet freed/cleared.
+    pub active: bool,
+    pub captured: u64,
+    pub skipped_duplicates: u64,
+    pub last_bytes: usize,
+    pub last_timestamp_ms: u64,
+}
+
+impl CoredumpState {
+    pub const EMPTY: CoredumpState = CoredumpState {
+        active: false,
+        captured: 0,
+        skipped_duplicates: 0,
+        last_bytes: 0,
+        last_timestamp_ms: 0,
+    };
+
+    /// Marks the active coredump freed (called when devcoredump's free callback runs).
+    pub fn mark_freed(&mut self) {
+        self.active = false;
+    }
+}
+
+/// Fixed-capacity UTF-8 writer that never allocates and truncates cleanly at capacity.
+struct BoundedWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> BoundedWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> BoundedWriter<'a> {
+        let cap = buf.len().min(COREDUMP_MAX_BYTES);
+        BoundedWriter { buf: &mut buf[..cap], len: 0 }
+    }
+
+    fn written(&self) -> usize {
+        self.len
+    }
+}
+
+impl Write for BoundedWriter<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let room = self.buf.len().saturating_sub(self.len);
+        let take = text.len().min(room);
+        self.buf[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+/// Summary of the hang event written at the top of the coredump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoredumpHeader<'a> {
+    pub trigger: &'a str,
+    pub timestamp_ms: u64,
+    pub ring_id: Option<u32>,
+    pub guilty_pid: u64,
+    pub gpu_reset_count: u32,
+    pub vram_lost_count: u32,
+}
+
+/// Captures ring, register and IP state into out before any reset runs (RC02).
+/// Returns Ok(None) when a coredump is already active (duplicate skipped), or
+/// Ok(Some(bytes_written)) when a fresh snapshot was written into out.
+pub fn capture_snapshot<H: Hardware + GpuMemory + ?Sized>(
+    hw: &mut H,
+    s: &SubmitState,
+    state: &mut CoredumpState,
+    header: &CoredumpHeader<'_>,
+    ip_summary: &str,
+    out: &mut [u8],
+) -> Option<usize> {
+    if state.active {
+        state.skipped_duplicates += 1;
+        return None;
+    }
+
+    let mut writer = BoundedWriter::new(out);
+    let _ = writeln!(writer, "**** SLATE XTX 7900 Device Coredump ****");
+    let _ = writeln!(writer, "trigger: {}", header.trigger);
+    let _ = writeln!(writer, "timestamp_ms: {}", header.timestamp_ms);
+    let _ = writeln!(writer, "guilty_pid: {}", header.guilty_pid);
+    let _ = writeln!(
+        writer,
+        "counters: gpu_reset={} vram_lost={}",
+        header.gpu_reset_count, header.vram_lost_count
+    );
+
+    if let Some(ring_id) = header.ring_id {
+        write_ring_section(&mut writer, hw, s, ring_id);
+    }
+
+    write_registers_section(&mut writer, hw);
+
+    if !ip_summary.is_empty() {
+        let _ = writeln!(writer, "\n[ip_state]");
+        let _ = writeln!(writer, "{}", ip_summary);
+    }
+
+    let bytes = writer.written();
+    state.active = true;
+    state.captured += 1;
+    state.last_bytes = bytes;
+    state.last_timestamp_ms = header.timestamp_ms;
+    Some(bytes)
+}
+
+fn write_ring_section<H: Hardware + GpuMemory + ?Sized>(
+    out: &mut BoundedWriter<'_>,
+    hw: &mut H,
+    s: &SubmitState,
+    ring_id: u32,
+) {
+    let ring = match s.ring(ring_id) {
+        Some(ring) => ring,
+        None => {
+            let _ = writeln!(out, "\n[ring]\nid: {} (unmapped)", ring_id);
+            return;
+        }
+    };
+
+    let rptr = read_vram32(hw, ring.rptr_vram).unwrap_or(0);
+    let wptr = ring.wptr;
+    let _ = writeln!(out, "\n[ring]");
+    let _ = writeln!(out, "id: {} name: {} type: {:?}", ring_id, ring.name, ring.funcs.ring_type);
+    let _ = writeln!(
+        out,
+        "wptr: {:#x} rptr: {:#x} size: {} ready: {}",
+        wptr,
+        rptr,
+        ring.ring_size,
+        s.is_ready(ring_id)
+    );
+    let _ = writeln!(
+        out,
+        "fence: sync_seq={} last_seq={} observed_seq={} pending={}",
+        ring.fence.sync_seq(),
+        ring.fence.last_seq(),
+        ring.fence.observed_seq(),
+        ring.fence.pending()
+    );
+
+    if ring.ring_size == 0 || ring.buf_mask == 0 {
+        return;
+    }
+
+    let _ = writeln!(out, "dwords:");
+    let count = RING_DUMP_DWORDS.min(ring.buf_mask + 1);
+    let start = rptr & ring.buf_mask;
+    for step in 0..count {
+        let index = (start + step) & ring.buf_mask;
+        let word = read_vram32(hw, ring.vram_offset + index as u64 * 4).unwrap_or(0);
+        if step % 4 == 0 {
+            let _ = write!(out, "  {:04x}:", index);
+        }
+        let _ = write!(out, " {:08x}", word);
+        if step % 4 == 3 || step + 1 == count {
+            let _ = writeln!(out);
+        }
+    }
+}
+
+fn write_registers_section<H: Hardware + ?Sized>(out: &mut BoundedWriter<'_>, hw: &mut H) {
+    let regs = [
+        ("GRBM_STATUS", gc::GRBM_STATUS),
+        ("CP_STAT", gc::CP_STAT),
+        ("SDMA0_STATUS_REG", gc::SDMA0_STATUS_REG),
+        ("SDMA1_STATUS_REG", gc::SDMA1_STATUS_REG),
+        ("GCVM_L2_PROTECTION_FAULT_STATUS", gc::GCVM_L2_PROTECTION_FAULT_STATUS),
+        ("MMVM_L2_PROTECTION_FAULT_STATUS", mmhub::MMVM_L2_PROTECTION_FAULT_STATUS),
+        ("MP0_SMN_C2PMSG_81", mp0::MP0_SMN_C2PMSG_81),
+    ];
+
+    let _ = writeln!(out, "\n[registers]");
+    for (name, reg) in regs {
+        match hw.read(reg) {
+            Ok(value) => {
+                let _ = writeln!(out, "{}: {:#010x}", name, value);
+            }
+            Err(error) => {
+                let _ = writeln!(out, "{}: <err {:?}>", name, error);
+            }
+        }
+    }
+}

@@ -1,0 +1,22 @@
+# Module: slate_xtx.gitignore
+# Purpose: Keep local build and test artifacts out of source control.
+# Created: 2026-12-10
+# Architecture: Covers Cargo, Kbuild and the project test harness.
+/build/
+/target/
+/kernel/rust/target/
+/kernel/core_fingerprint.h
+/kernel/kernel_api.h
+/kernel/Module.symvers
+/kernel/modules.order
+/kernel/.tmp_versions/
+*.ko
+*.ko.*
+*.o
+*.mod
+*.mod.c
+*.cmd
+*.o.d
+__pycache__/
+*.pyc
+*.log

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Module: packaging.deb.postrm
+# Purpose: Reload udev rules and clear DKMS build leftovers after removal.
+# Created: 2026-12-10
+# Architecture: dpkg runs this after removal; the loaded module, if any, stays loaded
+# until rmmod or reboot.
+
+set -e
+case "$1" in
+    remove|purge)
+        rm -rf /usr/src/slate-xtx-7900-@VERSION@/kernel/rust/target /usr/src/slate-xtx-7900-@VERSION@/.cargo-home
+        if command -v udevadm >/dev/null 2>&1 && [ -d /run/udev ]; then
+            udevadm control --reload-rules || true
+        fi
+        ;;
+esac

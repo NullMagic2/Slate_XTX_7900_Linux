@@ -1,0 +1,8 @@
+# Module: packaging.udev_kfd
+# Purpose: Give Slate's KFD device the permissions amdgpu's /dev/kfd has (group render, 0660).
+# Created: 2026-12-09
+# Architecture: installed to /usr/lib/udev/rules.d by the package; kernel/kfd_bridge.c
+# creates the device under the kfd_name module parameter: kfd when it is free (the
+# default, auto), slate_kfd otherwise.
+SUBSYSTEM=="slate_kfd", KERNEL=="slate_kfd", GROUP="render", MODE="0660"
+SUBSYSTEM=="kfd", KERNEL=="kfd", GROUP="render", MODE="0660"

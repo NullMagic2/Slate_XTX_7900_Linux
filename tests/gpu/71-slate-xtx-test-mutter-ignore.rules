@@ -1,0 +1,7 @@
+# Module: tests.gpu.mutter_ignore
+# Purpose: For hardware tests only: keep GNOME (mutter) off the Navi 31 card at 0000:03:00.0
+# so the desktop runs on the iGPU and holds nothing open on the card that Slate takes over.
+# Created: 2026-12-10
+# Architecture: copy to /etc/udev/rules.d and reboot (mutter reads the tag at startup);
+# delete it and reboot to undo. Not shipped in the package.
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", KERNELS=="0000:03:00.0", TAG+="mutter-device-ignore"

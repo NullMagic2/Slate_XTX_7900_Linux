@@ -1,0 +1,143 @@
+# Module: slate_xtx.package
+# Purpose: Configure the no_std Rust core crate shared by the kernel module and tests.
+# Created: 2026-12-09
+# Architecture: kernel/rust links this crate into the freestanding staticlib; the
+# hosted build runs the unit suites in tests/core, selected through test.sh.
+
+[package]
+name = "slate-xtx-core"
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR GPL-2.0-only"
+publish = false
+
+[lib]
+name = "slate_xtx"
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[[test]]
+name = "core_bars"
+path = "tests/core/bars.rs"
+
+[[test]]
+name = "core_display"
+path = "tests/core/display.rs"
+
+[[test]]
+name = "core_device"
+path = "tests/core/device.rs"
+
+[[test]]
+name = "core_discovery"
+path = "tests/core/discovery.rs"
+
+[[test]]
+name = "core_gmc"
+path = "tests/core/gmc.rs"
+
+[[test]]
+name = "core_firmware"
+path = "tests/core/firmware.rs"
+
+[[test]]
+name = "core_psp"
+path = "tests/core/psp.rs"
+
+[[test]]
+name = "core_soc21"
+path = "tests/core/soc21.rs"
+
+[[test]]
+name = "core_ip"
+path = "tests/core/ip.rs"
+
+[[test]]
+name = "core_irq"
+path = "tests/core/irq.rs"
+
+[[test]]
+name = "core_memory"
+path = "tests/core/memory.rs"
+
+[[test]]
+name = "core_ras"
+path = "tests/core/ras.rs"
+
+[[test]]
+name = "core_observe"
+path = "tests/core/observe.rs"
+
+[[test]]
+name = "core_objects"
+path = "tests/core/objects.rs"
+
+[[test]]
+name = "core_owners"
+path = "tests/core/owners.rs"
+
+[[test]]
+name = "core_recovery"
+path = "tests/core/recovery.rs"
+
+[[test]]
+name = "core_reserve"
+path = "tests/core/reserve.rs"
+
+[[test]]
+name = "core_regs"
+path = "tests/core/regs.rs"
+
+[[test]]
+name = "core_submit"
+path = "tests/core/submit.rs"
+
+[[test]]
+name = "core_uapi"
+path = "tests/core/uapi.rs"
+
+[[test]]
+name = "core_bridge_abi"
+path = "tests/core/bridge_abi.rs"
+
+[[test]]
+name = "core_power"
+path = "tests/core/power.rs"
+
+[[test]]
+name = "core_vbios"
+path = "tests/core/vbios.rs"
+
+[[test]]
+name = "core_video"
+path = "tests/core/video.rs"
+
+[[test]]
+name = "gpu_vbios"
+path = "tests/gpu/vbios.rs"
+
+[[test]]
+name = "gpu_ipmap"
+path = "tests/gpu/ipmap.rs"
+
+[[test]]
+name = "gpu_firmware"
+path = "tests/gpu/firmware.rs"
+
+[[test]]
+name = "core_userq"
+path = "tests/core/userq.rs"
+
+[[test]]
+name = "core_kfd"
+path = "tests/core/kfd.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+codegen-units = 1
+overflow-checks = true
+
+[profile.dev]
+panic = "abort"

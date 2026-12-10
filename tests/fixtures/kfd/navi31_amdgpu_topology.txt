@@ -1,0 +1,160 @@
+# Module: tests.fixtures.kfd.navi31_amdgpu_topology
+# Purpose: amdgpu's own KFD topology of the reference RX 7900 XTX (node 1), the oracle for KF02.
+# Created: 2026-12-09
+# Architecture: captured read-only from /sys/class/kfd/kfd/topology/nodes/1 on Linux 7.0.0-44 by
+# the M15 session; tests/core/kfd.rs compares Slate's generated caches and sizes with it.
+== cache 0
+processor_id_low 2147487744
+level 1
+size 32
+cache_line_size 128
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 1
+processor_id_low 2147487745
+level 1
+size 32
+cache_line_size 128
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 95
+processor_id_low 2147487839
+level 1
+size 32
+cache_line_size 128
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 96
+processor_id_low 2147487744
+level 1
+size 32
+cache_line_size 128
+cache_lines_per_tag 0
+association 0
+latency 0
+type 10
+sibling_map 1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 143
+processor_id_low 2147487838
+level 1
+size 32
+cache_line_size 128
+cache_lines_per_tag 0
+association 0
+latency 0
+type 10
+sibling_map 1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 144
+processor_id_low 2147487744
+level 1
+size 16
+cache_line_size 64
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 191
+processor_id_low 2147487838
+level 1
+size 16
+cache_line_size 64
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 192
+processor_id_low 2147487744
+level 1
+size 256
+cache_line_size 128
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 203
+processor_id_low 2147487832
+level 1
+size 256
+cache_line_size 128
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 204
+processor_id_low 2147487744
+level 2
+size 6144
+cache_line_size 128
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== cache 205
+processor_id_low 2147487744
+level 3
+size 98304
+cache_line_size 64
+cache_lines_per_tag 0
+association 0
+latency 0
+type 9
+sibling_map 1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+== properties
+cpu_cores_count 0
+simd_count 192
+mem_banks_count 1
+caches_count 206
+io_links_count 1
+p2p_links_count 1
+cpu_core_id_base 0
+simd_id_base 2147487744
+max_waves_per_simd 16
+lds_size_in_kb 64
+gds_size_in_kb 0
+num_gws 64
+wave_front_size 32
+array_count 12
+simd_arrays_per_engine 2
+cu_per_simd_array 8
+simd_per_cu 2
+max_slots_scratch_cu 32
+gfx_target_version 110000
+vendor_id 4098
+device_id 29772
+location_id 768
+domain 0
+drm_render_minor 128
+hive_id 0
+num_sdma_engines 2
+num_sdma_xgmi_engines 0
+num_sdma_queues_per_engine 6
+num_cp_queues 8
+cwsr_size 46047232
+ctl_stack_size 40960
+max_engine_clk_fcompute 2371
+local_mem_size 0
+fw_version 2680
+capability 671326848
+capability2 0
+debug_prop 1495
+sdma_fw_version 27
+# Hardware serial omitted from the public fixture.
+unique_id 0
+num_xcc 1
+max_engine_clk_ccompute 5177
+== gpu_id
+22753

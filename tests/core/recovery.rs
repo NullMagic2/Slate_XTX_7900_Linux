@@ -1,0 +1,1548 @@
+//! Module: tests::core::recovery
+//! Purpose: unit suite for M07 GPU recovery (RC01-RC17): lockup timeouts, reserve-backed
+//! devcoredump, per-queue resets (GFX/Compute/SDMA/video), MES 250 ms health probe, full
+//! eight-state reset ladder, Mode1 SMU/PSP fallback, CVE-2026-89812 fence realignment,
+//! VRAM-lost magic, context guilt, wedged events, device-lost, CPU revocation and userq.
+//! Created: 2026-12-09
+//! Architecture: exercises slate_xtx::recovery and its submit/ip hooks against an
+//! in-memory hardware/bridge double and a real RS01 EmergencyPool; selected via
+//! test.sh core:unit recovery.
+
+#[path = "support/discovery_image.rs"]
+mod discovery_image;
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use slate_xtx::device::discovery::{parse, IpMap};
+use slate_xtx::error::{Error, Result};
+use slate_xtx::firmware::catalog::FirmwareVersions;
+use slate_xtx::firmware::gates::GateInputs;
+use slate_xtx::ip::mes11::{self, HEALTH_CHECK_TIMEOUT_US};
+use slate_xtx::ip::smu13::{
+    DEBUGSMC_MSG_MODE1_RESET, MODE1_PARAM_MIN_PMFW, MODE1_RESET_MAGIC_PARAM, MODE1_RESET_WAIT_MS,
+    PPSMC_MSG_GET_SMU_VERSION, SMU_RESULT_FAILED, SMU_RESULT_OK,
+};
+use slate_xtx::ip::Hardware;
+use slate_xtx::owners::objects::{CallbackFn, ObjectBridge};
+use slate_xtx::owners::{self, OwnerKind, ReleaseFn};
+use slate_xtx::recovery::budget::{CoredumpGrant, RecoveryGrant, COREDUMP_BUDGET_PAGES, RECOVERY_BUDGET_PAGES};
+use slate_xtx::recovery::coredump::{capture_snapshot, CoredumpHeader, CoredumpState, COREDUMP_MAX_BYTES};
+use slate_xtx::recovery::ladder::{
+    recover, write_report, RecoveryOps, RecoveryState, ResetOutcome, ResetSource, ResetState, VideoRingKind,
+};
+use slate_xtx::recovery::mode1::{mode1_reset, Mode1Bridge, Mode1Method};
+use slate_xtx::recovery::timeout::parse_lockup_timeout;
+use slate_xtx::recovery::vram_magic::VramResetMagic;
+use slate_xtx::regs::gc_11_0_0::{SCRATCH_REG0, SDMA0_QUEUE_RESET_REQ, SDMA1_QUEUE_RESET_REQ};
+use slate_xtx::regs::mp0_13_0_0::{MP0_SMN_C2PMSG_33, MP0_SMN_C2PMSG_35, MP0_SMN_C2PMSG_64};
+use slate_xtx::regs::mp1_13_0_0::{
+    MP1_SMN_C2PMSG_53, MP1_SMN_C2PMSG_54, MP1_SMN_C2PMSG_66, MP1_SMN_C2PMSG_75, MP1_SMN_C2PMSG_82, MP1_SMN_C2PMSG_90,
+};
+use slate_xtx::regs::nbio_4_3_0::RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE;
+use slate_xtx::regs::resolve;
+use slate_xtx::reserve::pool::{reserve_pages, EmergencyPool, ReserveUse, DEFAULT_RESERVE_MB};
+use slate_xtx::submit::ctx::{
+    Caller, ContextManager, FileId, GUILTY_RESET, HW_IP_COMPUTE, HW_IP_DMA, HW_IP_GFX, INNOCENT_RESET, NO_RESET,
+    PRIORITY_NORMAL, QUERY2_FLAGS_GUILTY, QUERY2_FLAGS_RESET, QUERY2_FLAGS_VRAMLOST, UNKNOWN_RESET,
+};
+use slate_xtx::submit::ib::{IbPool, JobDesc};
+use slate_xtx::submit::irq::{RasFault, RasSource};
+use slate_xtx::submit::ring::{IbRef, RingPlace, DEFAULT_HW_SUBMISSION};
+use slate_xtx::submit::sched::{Scheduler, TimeoutConfig, DEFAULT_LOCKUP_TIMEOUT_MS};
+use slate_xtx::submit::state::{
+    SubmitState, NUM_RINGS, RING_COMPUTE0, RING_GFX0, RING_KIQ, RING_MES, RING_SDMA0, RING_TABLE, RING_VCN0,
+};
+use slate_xtx::submit::wb::Writeback;
+use slate_xtx::submit::{read_vram32, write_vram32, write_vram64, GpuMemory};
+use slate_xtx::uapi::{is_vram_lost_info, AmdgpuIoctl, INFO_VRAM_LOST_COUNTER};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+const TABLE_VERSION: u16 = 3;
+const VRAM_BASE: u64 = 0x8000_0000;
+const VRAM_SIZE_MB_VALUE: u32 = 24 * 1024;
+const BOOTLOADER_READY_BIT: u32 = 1 << 31;
+const PSP_MODE1_CMD_ID: u32 = 0x0007_0000;
+const MES_SCHED_VERSION_RESET_OK: u32 = 0x64;
+const MES_DOORBELL_INDEX: u32 = 0x200;
+const FENCE_HANDLE_BASE: u64 = 0x7000;
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn reference_map() -> IpMap {
+    let image = discovery_image::build(&discovery_image::fixture("navi31_sapphire_pulse"), TABLE_VERSION, &[]);
+    let mut map = IpMap::new();
+    parse(&image, &mut map).unwrap();
+    map
+}
+
+fn open_gates() -> GateInputs {
+    GateInputs {
+        files: FirmwareVersions { me: 2300, pfp: 2300, mec: 2500, mes: 0x64, ..FirmwareVersions::default() },
+        mes_sched_version: Some(MES_SCHED_VERSION_RESET_OK),
+    }
+}
+
+/// Hardware/VRAM double with configurable MES, SMU, PSP and memsize behaviour.
+struct MockHw {
+    map: IpMap,
+    regs: HashMap<u32, u32>,
+    vram: Vec<u8>,
+    next_vram: u64,
+    mes_fence_vram: u64,
+    mes_status_vram: u64,
+    wb_vram_start: u64,
+    wb_vram_end: u64,
+    mes_auto_ack: bool,
+    mes_ack_delay_us: u32,
+    mes_pending_ack: Option<u32>,
+    smu_reply: u32,
+    /// The PMFW version GetSmuVersion answers with.
+    smu_version: u32,
+    smu_mode1_param_seen: Option<u32>,
+    psp_mode1_seen: bool,
+    psp_bootloader_ready: bool,
+    memsize_value: u32,
+    total_delay_us: u64,
+    wipe_vram_on_mode1: bool,
+    corrupt_magic_word: Option<u64>,
+    magic_offset_for_wipe: Option<u64>,
+}
+
+impl MockHw {
+    fn new() -> MockHw {
+        let map = reference_map();
+        let mut hw = MockHw {
+            map,
+            regs: HashMap::new(),
+            vram: vec![0u8; 4 * 1024 * 1024],
+            next_vram: 0x10000,
+            mes_fence_vram: 0,
+            mes_status_vram: 0,
+            wb_vram_start: 0,
+            wb_vram_end: 0,
+            mes_auto_ack: true,
+            mes_ack_delay_us: 0,
+            mes_pending_ack: None,
+            smu_reply: SMU_RESULT_OK,
+            smu_version: MODE1_PARAM_MIN_PMFW,
+            smu_mode1_param_seen: None,
+            psp_mode1_seen: false,
+            psp_bootloader_ready: true,
+            memsize_value: VRAM_SIZE_MB_VALUE,
+            total_delay_us: 0,
+            wipe_vram_on_mode1: false,
+            corrupt_magic_word: None,
+            magic_offset_for_wipe: None,
+        };
+        let bl = resolve(&hw.map, MP0_SMN_C2PMSG_35, 0).unwrap();
+        hw.regs.insert(bl, BOOTLOADER_READY_BIT);
+        let mem = resolve(&hw.map, RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE, 0).unwrap();
+        hw.regs.insert(mem, hw.memsize_value);
+        let smu_resp = resolve(&hw.map, MP1_SMN_C2PMSG_90, 0).unwrap();
+        hw.regs.insert(smu_resp, SMU_RESULT_OK);
+        // The PSP sOS mailbox is idle, and its Mode1 status reads done.
+        let psp_cmd = resolve(&hw.map, MP0_SMN_C2PMSG_64, 0).unwrap();
+        hw.regs.insert(psp_cmd, BOOTLOADER_READY_BIT);
+        let psp_done = resolve(&hw.map, MP0_SMN_C2PMSG_33, 0).unwrap();
+        hw.regs.insert(psp_done, BOOTLOADER_READY_BIT);
+        hw
+    }
+
+    /// Stands in for the engines running their ring tests: an SDMA or CP queue doorbell
+    /// writes the ring test's pattern where the driver wrote the "before" value.
+    fn run_ring_tests(&mut self) {
+        const BEFORE: u32 = 0xCAFE_DEAD;
+        const AFTER: u32 = 0xDEAD_BEEF;
+        let scratch = resolve(&self.map, SCRATCH_REG0, 0).unwrap();
+        if self.regs.get(&scratch) == Some(&BEFORE) {
+            self.regs.insert(scratch, AFTER);
+        }
+        let mut offset = self.wb_vram_start;
+        while offset + 4 <= self.wb_vram_end {
+            if read_vram32(self, offset).unwrap_or(0) == BEFORE {
+                let _ = write_vram32(self, offset, AFTER);
+            }
+            offset += 4;
+        }
+    }
+
+    fn simulate_mode1_side_effects(&mut self) {
+        if self.wipe_vram_on_mode1 {
+            self.vram.fill(0);
+        } else if let (Some(base), Some(delta)) = (self.magic_offset_for_wipe, self.corrupt_magic_word) {
+            let _ = write_vram64(self, base + delta, 0xDEAD_BEEF_CAFE_BABEu64);
+        }
+        let bl = resolve(&self.map, MP0_SMN_C2PMSG_35, 0).unwrap();
+        self.regs.insert(bl, if self.psp_bootloader_ready { BOOTLOADER_READY_BIT } else { 0 });
+        let mem = resolve(&self.map, RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE, 0).unwrap();
+        self.regs.insert(mem, self.memsize_value);
+    }
+    fn complete_mes_ack(&mut self) {
+        if self.mes_fence_vram != 0 {
+            let cur = read_vram32(self, self.mes_fence_vram).unwrap_or(0);
+            let _ = write_vram32(self, self.mes_fence_vram, cur.wrapping_add(1));
+        }
+        if self.mes_status_vram != 0 {
+            let _ = write_vram64(self, self.mes_status_vram, 1);
+        }
+    }
+}
+
+impl Hardware for MockHw {
+    fn ip_map(&self) -> &IpMap {
+        &self.map
+    }
+
+    fn read_dword(&mut self, dword: u32) -> Result<u32> {
+        let resp_reg = resolve(&self.map, MP1_SMN_C2PMSG_90, 0).unwrap();
+        if dword == resp_reg {
+            return Ok(*self.regs.get(&dword).unwrap_or(&SMU_RESULT_OK));
+        }
+        Ok(*self.regs.get(&dword).unwrap_or(&0))
+    }
+
+    fn write_dword(&mut self, dword: u32, value: u32) -> Result<()> {
+        self.regs.insert(dword, value);
+
+        let smu_msg = resolve(&self.map, MP1_SMN_C2PMSG_66, 0).unwrap();
+        let smu_param = resolve(&self.map, MP1_SMN_C2PMSG_82, 0).unwrap();
+        let smu_resp = resolve(&self.map, MP1_SMN_C2PMSG_90, 0).unwrap();
+        let debug_msg = resolve(&self.map, MP1_SMN_C2PMSG_75, 0).unwrap();
+        let debug_param = resolve(&self.map, MP1_SMN_C2PMSG_53, 0).unwrap();
+        let _debug_resp = resolve(&self.map, MP1_SMN_C2PMSG_54, 0).unwrap();
+        let psp_cmd = resolve(&self.map, MP0_SMN_C2PMSG_64, 0).unwrap();
+        let sdma_reset = [
+            resolve(&self.map, SDMA0_QUEUE_RESET_REQ, 0).unwrap(),
+            resolve(&self.map, SDMA1_QUEUE_RESET_REQ, 0).unwrap(),
+        ];
+
+        if sdma_reset.contains(&dword) {
+            // The queue reset completes at once: the request bits read back clear.
+            self.regs.insert(dword, 0);
+        } else if dword == smu_msg {
+            if value == PPSMC_MSG_GET_SMU_VERSION && self.smu_reply == SMU_RESULT_OK {
+                self.regs.insert(smu_param, self.smu_version);
+            }
+            self.regs.insert(smu_resp, self.smu_reply);
+        } else if dword == debug_msg && value == DEBUGSMC_MSG_MODE1_RESET {
+            // The debug mailbox never answers; a live PMFW resets the ASIC.
+            self.smu_mode1_param_seen = Some(*self.regs.get(&debug_param).unwrap_or(&0));
+            if self.smu_reply == SMU_RESULT_OK {
+                self.simulate_mode1_side_effects();
+            }
+        } else if dword == psp_cmd && value == PSP_MODE1_CMD_ID {
+            self.psp_mode1_seen = true;
+            self.simulate_mode1_side_effects();
+            self.regs.insert(psp_cmd, BOOTLOADER_READY_BIT);
+        }
+
+        Ok(())
+    }
+
+    fn delay_us(&mut self, microseconds: u32) {
+        self.total_delay_us += microseconds as u64;
+        if let Some(remaining) = self.mes_pending_ack {
+            if remaining <= microseconds {
+                self.complete_mes_ack();
+                self.mes_pending_ack = None;
+            } else {
+                self.mes_pending_ack = Some(remaining - microseconds);
+            }
+        }
+    }
+
+    fn vram_fill64(&mut self, offset: u64, value: u64, count: u64) -> Result<()> {
+        let bytes = value.to_le_bytes();
+        let start = offset as usize;
+        for step in 0..count as usize {
+            let pos = start + step * 8;
+            self.vram[pos..pos + 8].copy_from_slice(&bytes);
+        }
+        Ok(())
+    }
+}
+
+impl GpuMemory for MockHw {
+    fn reserve_vram(&mut self, size: u64, align: u64) -> Result<u64> {
+        let aligned = self.next_vram.next_multiple_of(align.max(1));
+        if aligned + size > self.vram.len() as u64 {
+            return Err(Error::OutOfMemory);
+        }
+        self.next_vram = aligned + size;
+        Ok(aligned)
+    }
+
+    fn write_vram(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        let start = offset as usize;
+        self.vram[start..start + bytes.len()].copy_from_slice(bytes);
+        if bytes.len() == 8
+            && bytes == [0u8; 8]
+            && offset >= self.wb_vram_start
+            && offset < self.wb_vram_end
+            && offset != self.mes_fence_vram
+        {
+            self.mes_status_vram = offset;
+        }
+        Ok(())
+    }
+
+    fn read_vram(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let start = offset as usize;
+        bytes.copy_from_slice(&self.vram[start..start + bytes.len()]);
+        Ok(())
+    }
+
+    fn fill_vram64(&mut self, offset: u64, value: u64, count: u64) -> Result<()> {
+        self.vram_fill64(offset, value, count)
+    }
+
+    fn vram_gpu_address(&self, offset: u64) -> u64 {
+        VRAM_BASE + offset
+    }
+
+    fn write_doorbell32(&mut self, _index: u32, _value: u32) -> Result<()> {
+        self.run_ring_tests();
+        Ok(())
+    }
+
+    fn write_doorbell64(&mut self, index: u32, _value: u64) -> Result<()> {
+        if index != MES_DOORBELL_INDEX {
+            self.run_ring_tests();
+        }
+        if index == MES_DOORBELL_INDEX && self.mes_auto_ack && self.mes_fence_vram != 0 {
+            if self.mes_ack_delay_us == 0 {
+                self.complete_mes_ack();
+            } else {
+                self.mes_pending_ack = Some(self.mes_ack_delay_us);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Minimal ObjectBridge tracking signaled fences without leaking owners.
+struct MockObjects {
+    next_handle: u64,
+    next_fence_ctx: u64,
+    fences: HashMap<u64, Option<i32>>,
+}
+
+impl MockObjects {
+    fn new() -> MockObjects {
+        MockObjects { next_handle: FENCE_HANDLE_BASE, next_fence_ctx: 10, fences: HashMap::new() }
+    }
+}
+
+fn noop_release(_kind: OwnerKind, _handle: u64) {}
+
+impl ObjectBridge for MockObjects {
+    fn request_firmware(&mut self, _name: &[u8]) -> Result<(u64, u64)> {
+        Err(Error::NoEntry)
+    }
+
+    fn copy_firmware(&mut self, _handle: u64, _offset: u64, _destination: &mut [u8]) -> Result<()> {
+        Err(Error::NoEntry)
+    }
+
+    fn alloc_dma_buffer(&mut self, _size: u64) -> Result<(u64, u64)> {
+        self.next_handle += 1;
+        Ok((self.next_handle, 0x3000_0000 + self.next_handle * 4096))
+    }
+
+    fn write_dma_buffer(&mut self, _handle: u64, _offset: u64, _source: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn read_dma_buffer(&mut self, _handle: u64, _offset: u64, _destination: &mut [u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn alloc_dma_page(&mut self) -> Result<(u64, u64)> {
+        self.next_handle += 1;
+        Ok((self.next_handle, 0x2000_0000 + self.next_handle * 4096))
+    }
+
+    fn alloc_irq_vectors(&mut self, _min: u32, max: u32) -> Result<(u64, u32)> {
+        self.next_handle += 1;
+        Ok((self.next_handle, max))
+    }
+
+    fn request_irq(&mut self, _vectors: u64, _index: u32, _handler: CallbackFn, _cookie: u64) -> Result<u64> {
+        self.next_handle += 1;
+        Ok(self.next_handle)
+    }
+
+    fn create_work(&mut self, _callback: CallbackFn, _cookie: u64) -> Result<u64> {
+        self.next_handle += 1;
+        Ok(self.next_handle)
+    }
+
+    fn queue_work(&mut self, _handle: u64) -> bool {
+        true
+    }
+
+    fn create_timer(&mut self, _callback: CallbackFn, _context: u64) -> Result<u64> {
+        self.next_handle += 1;
+        Ok(self.next_handle)
+    }
+
+    fn arm_timer(&mut self, _handle: u64, _delay_ns: u64) {}
+
+    fn cancel_timer(&mut self, _handle: u64) -> bool {
+        false
+    }
+
+    fn alloc_fence_context(&mut self) -> u64 {
+        self.next_fence_ctx += 1;
+        self.next_fence_ctx
+    }
+
+    fn create_fence(&mut self, _context: u64, _seqno: u64) -> Result<u64> {
+        self.next_handle += 1;
+        self.fences.insert(self.next_handle, None);
+        Ok(self.next_handle)
+    }
+
+    fn signal_fence(&mut self, handle: u64, error: i32) {
+        self.fences.insert(handle, Some(error));
+    }
+
+    fn fence_signaled(&mut self, handle: u64) -> bool {
+        matches!(self.fences.get(&handle), Some(Some(_)))
+    }
+
+    fn create_buffer_object(&mut self, _drm: u64, _size: u64) -> Result<u64> {
+        Err(Error::NoDevice)
+    }
+
+    fn release_fn(&self) -> ReleaseFn {
+        noop_release
+    }
+}
+
+/// Recording RecoveryOps backed by a real RS01 EmergencyPool.
+struct MockOps {
+    clock_ms: u64,
+    gates: GateInputs,
+    pmfw_version: u32,
+    pool: EmergencyPool<Vec<u64>>,
+    events: Vec<&'static str>,
+    wedged: Vec<(bool, u64)>,
+    coredump_bytes: Vec<u8>,
+    fail_reinit: Option<Error>,
+    video_gated: bool,
+    video_gate_calls: Vec<bool>,
+    video_reset_result: Result<()>,
+    irq_in_reset: bool,
+}
+
+impl MockOps {
+    fn new() -> MockOps {
+        let target = reserve_pages(DEFAULT_RESERVE_MB);
+        let mut pool = EmergencyPool::new(vec![0u64; target as usize], target).unwrap();
+        let pages: Vec<u64> = (1..=target).collect();
+        pool.refill(&pages);
+
+        MockOps {
+            clock_ms: 10_000,
+            gates: open_gates(),
+            pmfw_version: MODE1_PARAM_MIN_PMFW,
+            pool,
+            events: Vec::new(),
+            wedged: Vec::new(),
+            coredump_bytes: Vec::new(),
+            fail_reinit: None,
+            video_gated: false,
+            video_gate_calls: Vec::new(),
+            video_reset_result: Ok(()),
+            irq_in_reset: false,
+        }
+    }
+}
+
+impl Mode1Bridge for MockOps {
+    fn pci_save_state(&mut self) -> Result<()> {
+        self.events.push("pci_save_state");
+        Ok(())
+    }
+
+    fn pci_clear_master(&mut self) -> Result<()> {
+        self.events.push("pci_clear_master");
+        Ok(())
+    }
+
+    fn pci_restore_state(&mut self) -> Result<()> {
+        self.events.push("pci_restore_state");
+        Ok(())
+    }
+
+    fn sleep_ms(&mut self, milliseconds: u32) {
+        if milliseconds == MODE1_RESET_WAIT_MS {
+            self.events.push("sleep_500ms");
+        }
+        self.clock_ms += milliseconds as u64;
+    }
+}
+
+impl RecoveryOps for MockOps {
+    fn now_ms(&mut self) -> u64 {
+        self.clock_ms
+    }
+
+    fn gate_inputs(&self) -> GateInputs {
+        self.gates
+    }
+
+    fn pmfw_version(&self) -> u32 {
+        self.pmfw_version
+    }
+
+    fn acquire_recovery_grant(&mut self) -> Result<RecoveryGrant> {
+        RecoveryGrant::take(&mut self.pool, RECOVERY_BUDGET_PAGES)
+    }
+
+    fn release_recovery_grant(&mut self, grant: RecoveryGrant) {
+        let _ = grant.release(&mut self.pool);
+    }
+
+    fn acquire_coredump_grant(&mut self) -> Result<CoredumpGrant> {
+        CoredumpGrant::take(&mut self.pool, COREDUMP_BUDGET_PAGES)
+    }
+
+    fn release_coredump_grant(&mut self, grant: CoredumpGrant) {
+        let _ = grant.release(&mut self.pool);
+    }
+
+    fn consume_coredump_grant(&mut self, grant: CoredumpGrant) {
+        grant.consume(&mut self.pool);
+    }
+
+    fn submit_coredump(
+        &mut self,
+        hw: &mut (impl Hardware + GpuMemory),
+        s: &SubmitState,
+        state: &mut CoredumpState,
+        header: &CoredumpHeader<'_>,
+        _grant: &CoredumpGrant,
+    ) -> bool {
+        self.events.push("coredump");
+        let mut buf = vec![0u8; COREDUMP_MAX_BYTES];
+        match capture_snapshot(hw, s, state, header, "gfx11=ok sdma6=ok mes11=ok", &mut buf) {
+            Some(bytes) => {
+                buf.truncate(bytes);
+                self.coredump_bytes = buf;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn set_irq_in_reset(&mut self, in_reset: bool) {
+        self.irq_in_reset = in_reset;
+    }
+
+    fn hold_display_static_frame(&mut self) {
+        self.events.push("hold_display");
+    }
+
+    fn revoke_cpu_mappings(&mut self) {
+        self.events.push("revoke_cpu");
+    }
+
+    fn restore_cpu_mappings(&mut self) {
+        self.events.push("restore_cpu");
+    }
+
+    fn send_wedged(&mut self, needs_rebind: bool, guilty_pid: u64) {
+        self.events.push(if needs_rebind { "wedged_rebind" } else { "wedged_none" });
+        self.wedged.push((needs_rebind, guilty_pid));
+    }
+
+    fn halt_blocks(&mut self, _hw: &mut (impl Hardware + GpuMemory), _s: &mut SubmitState) -> Result<()> {
+        self.events.push("halt_blocks");
+        Ok(())
+    }
+
+    fn reinit_blocks(&mut self, _hw: &mut (impl Hardware + GpuMemory), _s: &mut SubmitState) -> Result<()> {
+        self.events.push("reinit_blocks");
+        match self.fail_reinit {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn verify_and_restore(
+        &mut self,
+        _hw: &mut (impl Hardware + GpuMemory),
+        _s: &mut SubmitState,
+        _vram_lost: bool,
+    ) -> Result<()> {
+        self.events.push("verify_and_restore");
+        Ok(())
+    }
+
+    fn video_is_power_gated(&mut self, _kind: VideoRingKind, _instance: u32) -> bool {
+        self.video_gated
+    }
+
+    fn video_set_power_gating(
+        &mut self,
+        _hw: &mut (impl Hardware + GpuMemory),
+        _s: &mut SubmitState,
+        _kind: VideoRingKind,
+        _instance: u32,
+        gate: bool,
+    ) -> Result<()> {
+        self.video_gate_calls.push(gate);
+        self.video_gated = gate;
+        Ok(())
+    }
+
+    fn video_ring_reset(
+        &mut self,
+        _hw: &mut (impl Hardware + GpuMemory),
+        _s: &mut SubmitState,
+        _kind: VideoRingKind,
+        _instance: u32,
+    ) -> Result<()> {
+        self.events.push("video_ring_reset");
+        self.video_reset_result
+    }
+}
+
+/// Complete recovery test harness with initialized GFX, Compute, SDMA, KIQ and MES rings.
+struct TestRig {
+    hw: MockHw,
+    objects: MockObjects,
+    submit: SubmitState,
+    sched: Scheduler,
+    contexts: ContextManager,
+    recovery: RecoveryState,
+    ops: MockOps,
+    next_file: u32,
+}
+
+impl TestRig {
+    fn new() -> TestRig {
+        let mut hw = MockHw::new();
+        let mut objects = MockObjects::new();
+        let mut submit = SubmitState::EMPTY;
+        submit.wb = Writeback::init(&mut hw).unwrap();
+        submit.ib_pool = IbPool::init(&mut hw).unwrap();
+
+        let configs: [(u32, &'static str, u32, u32); 6] = [
+            (RING_GFX0, "gfx_0.0.0", 0x0, 0),
+            (RING_COMPUTE0, "comp_1.0.0", 0x10, 0),
+            (RING_COMPUTE0 + 1, "comp_1.1.0", 0x12, 1),
+            (RING_SDMA0, "sdma0", 0x100, 0),
+            (RING_KIQ, "kiq_0.1.0", 0x180, 1),
+            (RING_MES, "mes_kiq_3.1.0", MES_DOORBELL_INDEX, 0),
+        ];
+
+        for (id, name, db, pipe) in configs {
+            let place = RingPlace { me: 0, pipe, queue: 0, instance: 0, doorbell_index: Some(db) };
+            let mut wb = submit.wb;
+            let ring = submit.ring_mut(id).unwrap();
+            ring.init(&mut hw, &mut wb, name, place, DEFAULT_HW_SUBMISSION).unwrap();
+            // CP ring tests write SCRATCH_REG0 (gfx11::ring_regs resolves it at sw_init).
+            ring.regs.scratch = resolve(&hw.map, SCRATCH_REG0, 0).unwrap();
+            submit.wb = wb;
+            submit.set_ready(id, true);
+        }
+
+        // Configure MES so health_check and queue reset packets can execute.
+        let status_slot = submit.wb.get().unwrap();
+        submit.mes.initialized = true;
+        submit.mes.sched_ready = true;
+        submit.mes.sched_version = MES_SCHED_VERSION_RESET_OK;
+        submit.mes.query_status_slot[0] = status_slot;
+        submit.mes.enable_legacy_queue_map = true;
+        hw.wb_vram_start = submit.wb.vram_offset(0);
+        hw.wb_vram_end = hw.wb_vram_start + slate_xtx::submit::wb::WB_BYTES;
+        hw.mes_fence_vram = submit.wb.vram_offset(submit.ring(RING_MES).unwrap().slots.fence);
+        hw.mes_status_vram = submit.wb.vram_offset(status_slot);
+
+        let mut sched = Scheduler::EMPTY;
+        sched.init(&mut objects);
+        // Prime Scheduler::ready_rings from SubmitState::ready before entities bind.
+        sched.run_at(&mut hw, &mut submit, &mut objects, 0).unwrap();
+
+        let mut recovery = RecoveryState::EMPTY;
+        let magic_off = recovery.vram_magic.init(&mut hw).unwrap();
+        hw.magic_offset_for_wipe = Some(magic_off);
+
+        TestRig {
+            hw,
+            objects,
+            submit,
+            sched,
+            contexts: ContextManager::EMPTY,
+            recovery,
+            ops: MockOps::new(),
+            next_file: 1,
+        }
+    }
+
+    fn fence_vram_offset(&self, ring_id: u32) -> u64 {
+        self.submit.wb.vram_offset(self.submit.ring(ring_id).unwrap().slots.fence)
+    }
+
+    fn alloc_user_context(&mut self, pid: u64, hw_ip: u32) -> (FileId, u32, usize) {
+        let file = self.next_file;
+        self.next_file += 1;
+        let caller = Caller { file, may_raise_priority: false };
+        let ctx_id = self.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+        self.contexts.set_owner_pid(file, ctx_id, pid);
+        let entity = self.contexts.entity(&mut self.sched, &mut self.objects, file, ctx_id, (hw_ip, 0, 0)).unwrap();
+        (file, ctx_id, entity)
+    }
+
+    fn submit_user_job(&mut self, entity: usize, ring_id: u32, now_ms: u64) -> (usize, u32) {
+        let desc = JobDesc::direct(IbRef { gpu_address: VRAM_BASE + 0x4000, length_dw: 4, flags: 0 });
+        let _ = self.sched.push(&mut self.objects, entity, &desc, None, &mut [], 0).unwrap();
+        self.sched.run_at(&mut self.hw, &mut self.submit, &mut self.objects, now_ms).unwrap();
+        let oldest = self.sched.oldest_inflight(&self.submit, ring_id).unwrap();
+        (oldest.slot, oldest.hw_seq)
+    }
+}
+
+// ---- RC01: lockup timeout defaults, parsing and already-signaled race
+
+#[test]
+fn rc01_lockup_timeout_default_and_parsing() {
+    assert_eq!(DEFAULT_LOCKUP_TIMEOUT_MS, 2_000);
+    assert_eq!(parse_lockup_timeout("").unwrap(), TimeoutConfig::DEFAULT);
+    assert_eq!(
+        parse_lockup_timeout("5000").unwrap(),
+        TimeoutConfig { gfx_ms: Some(5000), compute_ms: Some(5000), sdma_ms: Some(5000), video_ms: Some(5000) }
+    );
+    assert_eq!(
+        parse_lockup_timeout("-1").unwrap(),
+        TimeoutConfig { gfx_ms: None, compute_ms: None, sdma_ms: None, video_ms: None }
+    );
+    assert_eq!(parse_lockup_timeout("0").unwrap(), TimeoutConfig::DEFAULT);
+    assert_eq!(
+        parse_lockup_timeout("1500, 3000, -1, 0").unwrap(),
+        TimeoutConfig { gfx_ms: Some(1500), compute_ms: Some(3000), sdma_ms: None, video_ms: Some(2000) }
+    );
+    // Upstream reads entries past the fourth and ignores them, stops at an empty entry,
+    // and takes kstrtol's base-0 numbers.
+    assert_eq!(
+        parse_lockup_timeout("1,2,3,4,5").unwrap(),
+        TimeoutConfig { gfx_ms: Some(1), compute_ms: Some(2), sdma_ms: Some(3), video_ms: Some(4) }
+    );
+    assert_eq!(
+        parse_lockup_timeout("100,,300").unwrap(),
+        TimeoutConfig { gfx_ms: Some(100), compute_ms: Some(100), sdma_ms: Some(100), video_ms: Some(100) }
+    );
+    assert_eq!(
+        parse_lockup_timeout("0x10,010\n").unwrap(),
+        TimeoutConfig { gfx_ms: Some(16), compute_ms: Some(8), sdma_ms: Some(2000), video_ms: Some(2000) }
+    );
+    assert_eq!(parse_lockup_timeout("abc"), Err(Error::InvalidArgument));
+    assert_eq!(parse_lockup_timeout("100ms"), Err(Error::InvalidArgument));
+    assert_eq!(parse_lockup_timeout("1,2,3,4,x"), Err(Error::InvalidArgument));
+}
+
+#[test]
+fn fault_injection_commands_parse_and_build_hang_ibs() {
+    use slate_xtx::recovery::inject::{hang_ib, hang_ring, parse, Injection, HANG_IB_DW, NEVER_WRITTEN};
+    use slate_xtx::submit::ring::RingType;
+
+    assert_eq!(parse(b"reset\n"), Ok(Injection::Reset));
+    assert_eq!(parse(b" reset-psp "), Ok(Injection::ResetThroughPsp));
+    assert_eq!(parse(b"halt-mes"), Ok(Injection::HaltMes));
+    assert_eq!(parse(b"hang-gfx"), Ok(Injection::Hang(RingType::Gfx)));
+    assert_eq!(parse(b"hang-compute"), Ok(Injection::Hang(RingType::Compute)));
+    assert_eq!(parse(b"hang-sdma"), Ok(Injection::Hang(RingType::Sdma)));
+    assert_eq!(parse(b"hang-mes"), Err(Error::InvalidArgument));
+    assert_eq!(parse(&[b'x'; 64]), Err(Error::InvalidArgument));
+
+    assert_eq!(hang_ring(RingType::Gfx), Ok(RING_GFX0));
+    assert_eq!(hang_ring(RingType::Compute), Ok(RING_COMPUTE0));
+    assert_eq!(hang_ring(RingType::Sdma), Ok(RING_SDMA0));
+    assert_eq!(hang_ring(RingType::Kiq), Err(Error::InvalidArgument));
+
+    // Each hang waits for a value nothing writes, padded to the engine's IB alignment.
+    for class in [RingType::Gfx, RingType::Compute, RingType::Sdma] {
+        let mut ib = [0u32; HANG_IB_DW];
+        let length = hang_ib(class, 0x1000_0040, &mut ib).unwrap();
+        assert_eq!(length, HANG_IB_DW, "{class:?}");
+        assert!(ib.contains(&NEVER_WRITTEN), "{class:?}");
+        assert!(ib.contains(&0x1000_0040), "{class:?}");
+    }
+}
+
+#[test]
+fn rc01_already_signaled_job_is_not_a_reset() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_file, _ctx, entity) = rig.alloc_user_context(101, HW_IP_GFX);
+    let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, 1_000);
+
+    // Hardware completes the fence right as the watchdog timer fires.
+    let wb_off = rig.fence_vram_offset(RING_GFX0);
+    write_vram32(&mut rig.hw, wb_off, hw_seq).unwrap();
+
+    let source = ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity, is_kernel: false };
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        source,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::JobAlreadySignaled);
+    assert_eq!(rig.recovery.total_queue_resets, 0);
+    assert_eq!(rig.recovery.total_full_resets, 0);
+    assert_eq!(rig.recovery.coredump.captured, 0);
+    assert!(rig.ops.wedged.is_empty());
+}
+
+// ---- RC02: reserve-backed devcoredump capture, 64 KiB cap and duplicate suppression
+
+#[test]
+fn rc02_coredump_capture_cap_and_duplicate_suppression() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let mut state = CoredumpState::EMPTY;
+    let header = CoredumpHeader {
+        trigger: "job_timeout",
+        timestamp_ms: 42_000,
+        ring_id: Some(RING_GFX0),
+        guilty_pid: 777,
+        gpu_reset_count: 1,
+        vram_lost_count: 0,
+    };
+
+    let huge_ip = "X".repeat(COREDUMP_MAX_BYTES * 2);
+    let mut oversized = vec![0u8; COREDUMP_MAX_BYTES + 4096];
+    let written = capture_snapshot(&mut rig.hw, &rig.submit, &mut state, &header, &huge_ip, &mut oversized).unwrap();
+
+    assert_eq!(written, COREDUMP_MAX_BYTES);
+    assert!(state.active);
+    assert_eq!(state.captured, 1);
+    let text = core::str::from_utf8(&oversized[..2048]).unwrap();
+    assert!(text.contains("trigger: job_timeout"));
+    assert!(text.contains("guilty_pid: 777"));
+    assert!(text.contains("[ring]"));
+    assert!(text.contains("[registers]"));
+
+    let dup = capture_snapshot(&mut rig.hw, &rig.submit, &mut state, &header, "ok", &mut oversized);
+    assert_eq!(dup, None);
+    assert_eq!(state.skipped_duplicates, 1);
+    assert_eq!(state.captured, 1);
+
+    state.mark_freed();
+    let small = capture_snapshot(&mut rig.hw, &rig.submit, &mut state, &header, "gfx=ok", &mut oversized).unwrap();
+    assert!(small > 0 && small < COREDUMP_MAX_BYTES);
+    assert_eq!(state.captured, 2);
+}
+
+// ---- RC03, RC04, RC05: per-queue resets for GFX, Compute and SDMA
+
+#[test]
+fn rc03_gfx_per_queue_reset_and_fw06_gate_escalation() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (guilty_file, guilty_ctx, guilty_entity) = rig.alloc_user_context(1001, HW_IP_GFX);
+    let (innocent_file, innocent_ctx, innocent_entity) = rig.alloc_user_context(2002, HW_IP_GFX);
+
+    let (guilty_slot, guilty_seq) = rig.submit_user_job(guilty_entity, RING_GFX0, 1_000);
+    let _ = rig.submit_user_job(innocent_entity, RING_GFX0, 1_005);
+
+    let mut finished = Vec::new();
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout {
+            ring: RING_GFX0,
+            slot: guilty_slot,
+            hw_seq: guilty_seq,
+            entity: guilty_entity,
+            is_kernel: false,
+        },
+        &mut |done| finished.push(done),
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::QueueReset { ring: Some(RING_GFX0), reemitted: 1 });
+    assert_eq!(rig.recovery.total_queue_resets, 1);
+    assert_eq!(rig.recovery.total_full_resets, 0);
+    assert_eq!(rig.ops.wedged, vec![(false, 1001)]);
+    assert_eq!(finished.len(), 1);
+    // The guilty job's fence fails with TimedOut; the innocent one is re-emitted.
+    assert_eq!(finished[0].error, Some(Error::TimedOut));
+
+    // Guilty context is marked guilty and rejected; innocent context stays usable.
+    assert_eq!(rig.contexts.query(guilty_file, guilty_ctx).unwrap().2, GUILTY_RESET);
+    assert_eq!(rig.contexts.check_submit(guilty_file, guilty_ctx), Err(Error::Canceled));
+    assert_eq!(rig.contexts.query(innocent_file, innocent_ctx).unwrap().2, INNOCENT_RESET);
+    assert_eq!(rig.contexts.check_submit(innocent_file, innocent_ctx), Ok(()));
+
+    // With FW06 gate closed (old ME firmware), GFX timeout escalates to full Mode1 reset.
+    rig.ops.gates.files.me = 2000;
+    let (_file3, _ctx3, entity3) = rig.alloc_user_context(3003, HW_IP_GFX);
+    let (slot3, seq3) = rig.submit_user_job(entity3, RING_GFX0, 2_000);
+
+    let escalated = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout { ring: RING_GFX0, slot: slot3, hw_seq: seq3, entity: entity3, is_kernel: false },
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(escalated, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+    assert_eq!(rig.recovery.total_full_resets, 1);
+}
+
+#[test]
+fn rc04_compute_per_queue_reset_through_mes() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_gf, _gc, guilty_entity) = rig.alloc_user_context(4100, HW_IP_COMPUTE);
+    let (_if, _ic, innocent_entity) = rig.alloc_user_context(4200, HW_IP_COMPUTE);
+
+    // Normal-priority compute contexts never use RING_COMPUTE0, which is kept for high
+    // priority (entity_rings); both land on the next compute ring.
+    let ring = RING_COMPUTE0 + 1;
+    let (guilty_slot, guilty_seq) = rig.submit_user_job(guilty_entity, ring, 1_000);
+    let _ = rig.submit_user_job(innocent_entity, ring, 1_010);
+
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout {
+            ring,
+            slot: guilty_slot,
+            hw_seq: guilty_seq,
+            entity: guilty_entity,
+            is_kernel: false,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::QueueReset { ring: Some(ring), reemitted: 1 });
+    assert_eq!(rig.ops.wedged, vec![(false, 4100)]);
+}
+
+#[test]
+fn rc05_sdma_queue_reset_for_user_and_kernel_jobs() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_uf, _uc, user_entity) = rig.alloc_user_context(5100, HW_IP_DMA);
+
+    let (slot, seq) = rig.submit_user_job(user_entity, RING_SDMA0, 1_000);
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout { ring: RING_SDMA0, slot, hw_seq: seq, entity: user_entity, is_kernel: false },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome, ResetOutcome::QueueReset { ring: Some(RING_SDMA0), reemitted: 0 });
+
+    // A hung kernel SDMA job (a move or page-table update) is reset the same way, with
+    // no Mode1: the queue reset clears it and memory moves continue (RC05).
+    let ib = rig.submit.alloc_ib(4).unwrap();
+    let desc = JobDesc::direct(IbRef { gpu_address: ib.gpu, length_dw: 4, flags: 0 });
+    let _ = rig.sched.push_kernel(&mut rig.objects, RING_SDMA0, &desc, ib).unwrap();
+    rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 2_000).unwrap();
+    let kjob = rig.sched.oldest_inflight(&rig.submit, RING_SDMA0).unwrap();
+
+    let kernel_reset = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout {
+            ring: RING_SDMA0,
+            slot: kjob.slot,
+            hw_seq: kjob.hw_seq,
+            entity: kjob.entity,
+            is_kernel: true,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(kernel_reset, ResetOutcome::QueueReset { ring: Some(RING_SDMA0), reemitted: 0 });
+    assert_eq!(rig.recovery.total_full_resets, 0);
+    assert!(rig.submit.is_ready(RING_SDMA0), "the SDMA ring passed its test after the reset");
+}
+
+// ---- RC06: VCN/JPEG video ring reset with power-gating unwrap
+
+#[test]
+fn rc06_video_ring_reset_ungates_and_escalates_on_failure() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_f, _c, entity) = rig.alloc_user_context(6100, HW_IP_GFX);
+    rig.ops.video_gated = true;
+    rig.ops.video_reset_result = Ok(());
+
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::VideoTimeout { kind: VideoRingKind::Vcn, instance: 0, entity: Some(entity) },
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::QueueReset { ring: Some(RING_VCN0), reemitted: 0 });
+    assert_eq!(rig.ops.video_gate_calls, vec![false, true]);
+    assert!(rig.ops.video_gated);
+
+    // When video ring reset fails, it still re-gates and escalates to Mode1.
+    rig.ops.video_gate_calls.clear();
+    rig.ops.video_reset_result = Err(Error::TimedOut);
+    let escalated = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::VideoTimeout { kind: VideoRingKind::Jpeg, instance: 0, entity: None },
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(escalated, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+    assert_eq!(rig.ops.video_gate_calls, vec![false, true]);
+    assert!(rig.ops.video_gated);
+}
+
+// ---- RC07: MES health check 250 ms short deadline and frozen escalation
+
+#[test]
+fn rc07_mes_health_check_250ms_deadline_and_frozen_escalation() {
+    let _guard = serial();
+    assert_eq!(HEALTH_CHECK_TIMEOUT_US, 250_000);
+
+    let mut rig = TestRig::new();
+    let (_f, _c, entity) = rig.alloc_user_context(7100, HW_IP_GFX);
+    let (slot, seq) = rig.submit_user_job(entity, RING_GFX0, 1_000);
+
+    // Slow but alive MES (100 ms < 250 ms) passes health check.
+    rig.hw.mes_auto_ack = true;
+    rig.hw.mes_ack_delay_us = 100_000;
+    assert_eq!(mes11::health_check(&mut rig.hw, &mut rig.submit), Ok(()));
+    assert!(rig.hw.total_delay_us >= 100_000 && rig.hw.total_delay_us < HEALTH_CHECK_TIMEOUT_US as u64);
+
+    // Frozen MES (no ack) times out at 250 ms and skips queue reset straight to full Mode1.
+    rig.hw.total_delay_us = 0;
+    rig.hw.mes_auto_ack = false;
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq: seq, entity, is_kernel: false },
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+    assert_eq!(rig.recovery.total_queue_resets, 0);
+    assert_eq!(rig.recovery.total_full_resets, 1);
+    assert!(rig.hw.total_delay_us >= HEALTH_CHECK_TIMEOUT_US as u64);
+    assert!(rig.hw.total_delay_us < 500_000);
+}
+
+// ---- RC08: Eight-state full reset trace, coalescing and RAS trigger
+
+#[test]
+fn rc08_full_reset_eight_states_coalescing_and_ras_source() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (file, ctx_id, _) = rig.alloc_user_context(8100, HW_IP_GFX);
+
+    // Concurrent reset while in_progress returns Busy and coalesces.
+    rig.recovery.in_progress = true;
+    assert_eq!(
+        recover(
+            &mut rig.recovery,
+            &mut rig.hw,
+            &mut rig.submit,
+            &mut rig.sched,
+            &mut rig.contexts,
+            &mut rig.objects,
+            &mut rig.ops,
+            ResetSource::Manual,
+            &mut |_| {},
+        ),
+        Err(Error::Busy)
+    );
+    assert_eq!(rig.recovery.coalesced_requests, 1);
+    rig.recovery.in_progress = false;
+
+    // RAS-triggered full reset walks all 8 named states in exact order.
+    let ras = RasFault { source: RasSource::RlcGcFed, client_id: 0x1e, src_id: 128, node_id: 0, data: 1 };
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::Ras(ras),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+    assert_eq!(rig.recovery.state, ResetState::Done);
+    assert_eq!(
+        rig.recovery.last_trace.visited(),
+        &[
+            Some(ResetState::LockDomain),
+            Some(ResetState::RevokeCpuMappings),
+            Some(ResetState::Halt),
+            Some(ResetState::PreReset),
+            Some(ResetState::AsicReset),
+            Some(ResetState::ReInit),
+            Some(ResetState::Verify),
+            Some(ResetState::Resume),
+        ]
+    );
+    assert_eq!(rig.contexts.counters.ras_ue, 1);
+    assert_eq!(rig.contexts.query(file, ctx_id).unwrap().2, UNKNOWN_RESET);
+
+    let mut report = String::new();
+    write_report(&mut report, &rig.recovery, &TimeoutConfig::DEFAULT, &rig.contexts.counters).unwrap();
+    assert!(report.contains("state: Done"));
+    assert!(report.contains("source=ras"));
+}
+
+// ---- RC09: Mode1 through the SMU debug mailbox (fatal flag on PMFW 78.77+), PSP fallback,
+// memsize timeout
+
+#[test]
+fn rc09_mode1_smu_debug_mailbox_psp_fallback_and_memsize_timeout() {
+    let _guard = serial();
+
+    // A healthy SMU takes Mode1 through the debug mailbox; no RAS fatal error, so the
+    // parameter is zero even on PMFW 78.77.
+    let mut hw = MockHw::new();
+    let mut ops = MockOps::new();
+    let method = mode1_reset(&mut hw, &mut ops, false, false).unwrap();
+    assert_eq!(method, Mode1Method::Smu);
+    assert_eq!(hw.smu_mode1_param_seen, Some(0));
+    assert!(!hw.psp_mode1_seen);
+    assert_eq!(ops.events, vec!["pci_save_state", "pci_clear_master", "sleep_500ms", "pci_restore_state"]);
+
+    // After a RAS fatal error, PMFW 78.77 and later get the fatal flag (1 << 16)...
+    let mut hw_fatal = MockHw::new();
+    mode1_reset(&mut hw_fatal, &mut MockOps::new(), true, false).unwrap();
+    assert_eq!(hw_fatal.smu_mode1_param_seen, Some(MODE1_RESET_MAGIC_PARAM));
+    assert_eq!(MODE1_RESET_MAGIC_PARAM, 1 << 16);
+
+    // ...older PMFW gets zero.
+    let mut hw_old = MockHw::new();
+    hw_old.smu_version = MODE1_PARAM_MIN_PMFW - 1;
+    mode1_reset(&mut hw_old, &mut MockOps::new(), true, false).unwrap();
+    assert_eq!(hw_old.smu_mode1_param_seen, Some(0));
+
+    // An SMU that fails its health check (its regular mailbox rejecting everything) still
+    // takes Mode1 through the debug mailbox, with parameter zero; the PSP is never asked.
+    let mut hw_psp = MockHw::new();
+    hw_psp.smu_reply = SMU_RESULT_FAILED;
+    let mut ops_psp = MockOps::new();
+    let method_psp = mode1_reset(&mut hw_psp, &mut ops_psp, true, false).unwrap();
+    assert_eq!(method_psp, Mode1Method::Smu);
+    assert!(!hw_psp.psp_mode1_seen);
+    assert_eq!(hw_psp.smu_mode1_param_seen, Some(0));
+    assert_eq!(ops_psp.events, vec!["pci_save_state", "pci_clear_master", "sleep_500ms", "pci_restore_state"]);
+
+    // Fault injection forces the PSP path even with a healthy SMU.
+    let mut hw_forced = MockHw::new();
+    assert_eq!(mode1_reset(&mut hw_forced, &mut MockOps::new(), false, true), Ok(Mode1Method::PspFallback));
+    assert_eq!(hw_forced.smu_mode1_param_seen, None);
+
+    let mut hw_bad_mem = MockHw::new();
+    hw_bad_mem.memsize_value = u32::MAX;
+    let mut ops_bad_mem = MockOps::new();
+    assert_eq!(mode1_reset(&mut hw_bad_mem, &mut ops_bad_mem, false, false), Err(Error::TimedOut));
+}
+
+// ---- RC10: RING_TABLE completeness and CVE-2026-89812 MES fence realignment
+
+#[test]
+fn rc10_ring_table_covers_mes_and_kiq_and_cve_2026_89812_realignment() {
+    let _guard = serial();
+    assert_eq!(RING_TABLE.len(), NUM_RINGS as usize);
+    assert!(RING_TABLE.iter().any(|entry| entry.id == RING_KIQ));
+    assert!(RING_TABLE.iter().any(|entry| entry.id == RING_MES));
+
+    let mut rig = TestRig::new();
+    for ring_id in [RING_MES, RING_KIQ, RING_GFX0] {
+        let ring = rig.submit.ring_mut(ring_id).unwrap();
+        let _ = ring.fence.next_seq();
+        let _ = ring.fence.next_seq();
+    }
+
+    let mes_seq_before = rig.submit.ring(RING_MES).unwrap().fence.sync_seq();
+    let kiq_seq_before = rig.submit.ring(RING_KIQ).unwrap().fence.sync_seq();
+    assert_eq!(mes_seq_before, 2);
+    assert_eq!(kiq_seq_before, 2);
+
+    // Mode1 wipes VRAM so MES and KIQ fence writeback slots become 0 in VRAM.
+    rig.hw.wipe_vram_on_mode1 = true;
+
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::Manual,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+    assert!(rig.recovery.last_trace.rings_realigned >= 5);
+
+    // After ReInit, VRAM writeback for MES and KIQ must match sync_seq (CVE-2026-89812).
+    let mes_wb_off = rig.fence_vram_offset(RING_MES);
+    let kiq_wb_off = rig.fence_vram_offset(RING_KIQ);
+    assert_eq!(read_vram32(&mut rig.hw, mes_wb_off).unwrap(), mes_seq_before);
+    assert_eq!(read_vram32(&mut rig.hw, kiq_wb_off).unwrap(), kiq_seq_before);
+
+    // First MES submission after Mode1 reset succeeds cleanly.
+    rig.hw.mes_auto_ack = true;
+    assert_eq!(mes11::health_check(&mut rig.hw, &mut rig.submit), Ok(()));
+}
+
+// ---- RC11: VRAM reset magic (full and partial loss) + INFO_VRAM_LOST_COUNTER
+
+#[test]
+fn rc11_vram_reset_magic_full_and_partial_loss() {
+    let _guard = serial();
+    let mut info_arg = [0u8; 32];
+    info_arg[12..16].copy_from_slice(&INFO_VRAM_LOST_COUNTER.to_le_bytes());
+    assert!(is_vram_lost_info(AmdgpuIoctl::Info, &info_arg));
+
+    let mut hw = MockHw::new();
+    let mut magic = VramResetMagic::EMPTY;
+    let offset = magic.init(&mut hw).unwrap();
+    assert!(!magic.check_and_rewrite(&mut hw).unwrap());
+
+    // Partial corruption: flip just one sentinel word at +2048.
+    write_vram64(&mut hw, offset + 2048, 0x1122_3344_5566_7788).unwrap();
+    assert!(magic.check_and_rewrite(&mut hw).unwrap());
+    assert!(!magic.check_and_rewrite(&mut hw).unwrap());
+
+    // Full recovery flow with partial VRAM corruption bumps vram_lost and rejects old ctx.
+    let mut rig = TestRig::new();
+    let (old_file, old_ctx, _) = rig.alloc_user_context(1100, HW_IP_GFX);
+    rig.hw.corrupt_magic_word = Some(2048);
+
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::Manual,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+    assert_eq!(rig.contexts.counters.vram_lost, 1);
+    assert_ne!(rig.contexts.query2(&rig.sched, old_file, old_ctx).unwrap() & QUERY2_FLAGS_VRAMLOST, 0);
+    assert_eq!(rig.contexts.check_submit(old_file, old_ctx), Err(Error::Canceled));
+}
+
+// ---- RC12, RC13, RC15: Guilty vs innocent contexts, wedged events, CPU mapping order
+
+#[test]
+fn rc12_rc13_rc15_guilty_vs_innocent_wedged_and_cpu_revocation_order() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (guilty_file, guilty_ctx, guilty_entity) = rig.alloc_user_context(4242, HW_IP_GFX);
+    let (innocent_file, innocent_ctx, _) = rig.alloc_user_context(5353, HW_IP_GFX);
+
+    rig.ops.gates.files.me = 1000;
+    let (slot, seq) = rig.submit_user_job(guilty_entity, RING_GFX0, 1_000);
+
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq: seq, entity: guilty_entity, is_kernel: false },
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+
+    // RC12: guilty is marked guilty and blocked. Mode1 lost VRAM (as upstream assumes),
+    // so the innocent context is told so and recreates itself, never marked guilty;
+    // a queue reset (rc03) is where the innocent context keeps its state.
+    assert_eq!(rig.contexts.query(guilty_file, guilty_ctx).unwrap().2, GUILTY_RESET);
+    assert_ne!(rig.contexts.query2(&rig.sched, guilty_file, guilty_ctx).unwrap() & QUERY2_FLAGS_GUILTY, 0);
+    assert_eq!(rig.contexts.check_submit(guilty_file, guilty_ctx), Err(Error::Canceled));
+
+    assert_eq!(rig.contexts.query(innocent_file, innocent_ctx).unwrap().2, INNOCENT_RESET);
+    let innocent_flags = rig.contexts.query2(&rig.sched, innocent_file, innocent_ctx).unwrap();
+    assert_eq!(innocent_flags & QUERY2_FLAGS_GUILTY, 0);
+    assert_ne!(innocent_flags & QUERY2_FLAGS_RESET, 0);
+    assert_ne!(innocent_flags & QUERY2_FLAGS_VRAMLOST, 0);
+    assert_eq!(rig.contexts.check_submit(innocent_file, innocent_ctx), Err(Error::Canceled));
+
+    let (fresh_file, fresh_ctx, _) = rig.alloc_user_context(9999, HW_IP_GFX);
+    assert_eq!(rig.contexts.query(fresh_file, fresh_ctx).unwrap().2, NO_RESET);
+
+    // RC13: wedged uevent emitted with needs_rebind=false and guilty PID 4242.
+    assert_eq!(rig.ops.wedged, vec![(false, 4242)]);
+
+    // RC15: revoke_cpu runs BEFORE halt_blocks, and restore_cpu runs after halt_blocks.
+    let revoke_pos = rig.ops.events.iter().position(|&e| e == "revoke_cpu").unwrap();
+    let halt_pos = rig.ops.events.iter().position(|&e| e == "halt_blocks").unwrap();
+    let restore_pos = rig.ops.events.iter().position(|&e| e == "restore_cpu").unwrap();
+    assert!(revoke_pos < halt_pos);
+    assert!(halt_pos < restore_pos);
+    assert!(!rig.recovery.cpu_mappings_revoked);
+}
+
+// ---- RC14: Hard deadline expiry & ReInit failure enter terminal DeviceLost
+
+#[test]
+fn rc14_reinit_failure_and_deadline_expiry_enter_terminal_device_lost() {
+    let _guard = serial();
+
+    let mut rig = TestRig::new();
+    let (_f, _c, entity) = rig.alloc_user_context(1401, HW_IP_GFX);
+    let (slot, seq) = rig.submit_user_job(entity, RING_GFX0, 1_000);
+    rig.ops.gates.files.me = 1000;
+    rig.ops.fail_reinit = Some(Error::NoDevice);
+    let mut done_errors = Vec::new();
+
+    let err = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq: seq, entity, is_kernel: false },
+        &mut |done| done_errors.push(done.error),
+    );
+
+    assert_eq!(err, Err(Error::NoDevice));
+    assert!(rig.recovery.device_lost);
+    assert_eq!(rig.recovery.state, ResetState::DeviceLost);
+    assert!(rig.recovery.cpu_mappings_revoked);
+    assert_eq!(rig.ops.wedged, vec![(true, 1401)]);
+    assert!(!rig.ops.events.contains(&"restore_cpu"));
+    // RC14: display is asked to hold its last frame before the mappings go.
+    let hold = rig.ops.events.iter().rposition(|&e| e == "hold_display").expect("display held");
+    let revoke = rig.ops.events.iter().rposition(|&e| e == "revoke_cpu").unwrap();
+    assert!(hold < revoke);
+    assert!(done_errors.contains(&Some(Error::NoDevice)));
+
+    // Subsequent recovery attempts refuse immediately with Error::NoDevice.
+    assert_eq!(
+        recover(
+            &mut rig.recovery,
+            &mut rig.hw,
+            &mut rig.submit,
+            &mut rig.sched,
+            &mut rig.contexts,
+            &mut rig.objects,
+            &mut rig.ops,
+            ResetSource::Manual,
+            &mut |_| {},
+        ),
+        Err(Error::NoDevice)
+    );
+
+    // Hard deadline exceeded during AsicReset (sleep_500ms pushes clock past 400 ms deadline).
+    let mut rig2 = TestRig::new();
+    rig2.recovery.deadline_ms = 400;
+    let err2 = recover(
+        &mut rig2.recovery,
+        &mut rig2.hw,
+        &mut rig2.submit,
+        &mut rig2.sched,
+        &mut rig2.contexts,
+        &mut rig2.objects,
+        &mut rig2.ops,
+        ResetSource::Manual,
+        &mut |_| {},
+    );
+    assert_eq!(err2, Err(Error::TimedOut));
+    assert!(rig2.recovery.device_lost);
+    assert_eq!(rig2.recovery.last_trace.failed_state, Some(ResetState::ReInit));
+    assert_eq!(rig2.ops.wedged, vec![(true, 0)]);
+}
+
+// ---- RC16: a user-queue hang MES could not reset escalates with source USERQ. The
+// hang detection and MES queue reset themselves are in tests/core/userq.rs (M12).
+
+#[test]
+fn rc16_user_queue_escalation_is_a_userq_full_reset() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let q1 = 1;
+
+    let escalated = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::UserQueue { queue_id: q1, owner_pid: 1601 },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(escalated, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+    assert_eq!(rig.recovery.last_trace.source.unwrap().label(), "userq");
+    assert_eq!(rig.ops.wedged, vec![(false, 1601)]);
+}
+
+// ---- RC17: Reserve-only pool accounting, exhaustion to DeviceLost, zero owner leaks
+
+#[test]
+fn rc17_reserve_only_pool_and_exhaustion_to_device_lost() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+
+    let before_avail = rig.ops.pool.available();
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::Manual,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
+
+    // Recovery scratch pages were returned; only the coredump grant was consumed.
+    assert_eq!(rig.ops.pool.available(), before_avail - COREDUMP_BUDGET_PAGES as u64);
+    assert_eq!(rig.ops.pool.stats().budgets[ReserveUse::Recovery.index()].held, 0);
+
+    // Exhaust the Recovery sub-budget completely; recover transitions cleanly to DeviceLost.
+    let rec_quota = rig.ops.pool.stats().budgets[ReserveUse::Recovery.index()].quota as usize;
+    let mut drained = vec![0u64; rec_quota];
+    let hold = rig.ops.pool.take(ReserveUse::Recovery, &mut drained).unwrap();
+
+    let err = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::Manual,
+        &mut |_| {},
+    );
+    assert_eq!(err, Err(Error::OutOfMemory));
+    assert!(rig.recovery.device_lost);
+    assert_eq!(rig.ops.wedged.last(), Some(&(true, 0)));
+
+    rig.ops.pool.give(hold, &drained).unwrap();
+    assert_eq!(owners::next_leak(0), None);
+}
+
+// ---- RC16: the user_queue parameter, resolved as gfx_v11_0 and sdma_v6_0 do
+
+#[test]
+fn rc16_user_queue_parameter_defaults_off_and_follows_the_firmware_minimums() {
+    use slate_xtx::firmware::catalog::FirmwareVersions;
+    use slate_xtx::recovery::userq::{UserQueueParam, UserQueuePolicy};
+
+    // The reference card's firmware: too old for gfx/compute user queues, new enough
+    // for SDMA ones.
+    let installed =
+        FirmwareVersions { me: 2470, pfp: 2640, mec: 2680, mes: 0x86, sdma: 27, ..FirmwareVersions::default() };
+    let current =
+        FirmwareVersions { me: 3090, pfp: 3190, mec: 3450, mes: 147, sdma: 27, ..FirmwareVersions::default() };
+
+    for value in [UserQueueParam::DEFAULT, 0, 7, -5] {
+        let policy = UserQueuePolicy::new(UserQueueParam::from_param(value), &current);
+        assert!(!policy.any(), "user_queue={value} keeps user queues off");
+        assert!(!policy.kernel_queues_off_requested);
+    }
+    assert_eq!(UserQueueParam::from_param(-1), UserQueueParam::Auto);
+
+    let on = UserQueuePolicy::new(UserQueueParam::from_param(1), &installed);
+    assert!(!on.gfx_compute && on.sdma, "only SDMA user queues pass on the installed firmware");
+    let on = UserQueuePolicy::new(UserQueueParam::from_param(1), &current);
+    assert!(on.gfx_compute && on.sdma && !on.kernel_queues_off_requested);
+    let no_kq = UserQueuePolicy::new(UserQueueParam::from_param(2), &current);
+    assert!(no_kq.kernel_queues_off_requested);
+
+    let mut recovery = RecoveryState::EMPTY;
+    let mut report = String::new();
+    write_report(&mut report, &recovery, &TimeoutConfig::DEFAULT, &TestRig::new().contexts.counters).unwrap();
+    assert!(report.contains("user_queue: Auto gfx_compute=false sdma=false"), "{report}");
+    recovery.user_queues = on;
+    recovery.reset();
+    assert_eq!(recovery.user_queues, UserQueuePolicy::DEFAULT);
+}

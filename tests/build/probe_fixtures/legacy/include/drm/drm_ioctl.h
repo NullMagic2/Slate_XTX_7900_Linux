@@ -1,0 +1,1 @@
+#define DRM_RENDER_ALLOW 0x20

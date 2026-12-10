@@ -1,0 +1,12 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: slate-xtx-7900
+
+Files: *
+Copyright: 2026 Slate XTX 7900 contributors
+License: MIT or GPL-2.0-only
+
+Files: kernel/dc/* kernel/uapi/*
+Copyright: Advanced Micro Devices, Inc. and the Linux kernel contributors
+License: MIT
+ Vendored from the Linux kernel's amdgpu display core and UAPI headers; see the
+ notice at the top of each file.

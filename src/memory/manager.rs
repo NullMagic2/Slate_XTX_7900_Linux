@@ -1,0 +1,911 @@
+//! Module: slate_xtx::memory::manager
+//! Purpose: the per-device memory manager: buffers, files, VMs and the CS interface.
+//! Created: 2026-12-09
+//! Ported from: amdgpu_gem.c (object create, close, free), amdgpu_object.c and the
+//! amdgpu_cs.c buffer reservation steps, Linux 7.4-rc6.
+//! Architecture: kernel/memory.rs holds one MemoryManager per bound device behind one
+//! kernel mutex and calls it from the GEM ioctls, GEM callbacks, mmap faults and CS.
+//! It owns every buffer record and VM; placement.rs and vm_update.rs add the placement
+//! and page-table halves. A single lock replaces upstream's ww-mutex reservations, so
+//! reserving a buffer list cannot deadlock.
+
+use core::ops::DerefMut;
+
+use crate::error::{Error, Result};
+use crate::memory::bo::{BoId, BoRecord, BoRef, BoState, Domain, Metadata, Placement};
+use crate::memory::bridge::MemoryBridge;
+use crate::memory::extents::Extent;
+use crate::memory::fences::{FenceOps, FenceSet, Usage};
+use crate::memory::gtt::{GartLayout, GttManager};
+use crate::memory::mappings::{Mapping, MappingArena, NIL};
+use crate::memory::vm::{Directories, Directory, Vm, GPU_PAGE_BYTES, GPU_PAGE_SHIFT, VA_HOLE_MASK};
+use crate::memory::vram::{VramManager, VRAM_PAGE_SHIFT};
+use crate::reserve::floor::KernelFloor;
+use crate::reserve::ledger::{Client, Ledger};
+use crate::reserve::throttle::Throttle;
+use crate::submit::fence::FenceRef;
+use crate::uapi::file::FileId;
+
+/// Default table capacities. Each is one kernel buffer sized at attach; the sizes keep
+/// the whole manager near 16 MiB of RAM on a 24 GiB card.
+pub const BO_CAPACITY: usize = 16384;
+pub const EXTENT_CAPACITY: usize = 131072;
+pub const MAPPING_CAPACITY: usize = 65536;
+pub const DIRECTORY_CAPACITY: usize = 1024;
+pub const METADATA_CAPACITY: usize = 1024;
+pub const FILE_CAPACITY: usize = 256;
+
+/// How long page-table changes that remove translations wait for the VM's jobs, and
+/// how long a move waits for a buffer to go idle.
+pub const VM_IDLE_WAIT_MS: u64 = 10_000;
+pub const MOVE_IDLE_WAIT_MS: u64 = 10_000;
+
+/// Storage types the kernel layer (kernel buffers) or the tests (Vecs) provide.
+pub trait MemoryStorage {
+    type Words: DerefMut<Target = [u64]>;
+    type Extents: DerefMut<Target = [Extent]>;
+    type Bos: DerefMut<Target = [BoRecord]>;
+    type Metadata: DerefMut<Target = [Metadata]>;
+    type Mappings: DerefMut<Target = [Mapping]>;
+    type Directories: DerefMut<Target = [Directory]>;
+    type Files: DerefMut<Target = [FileRecord]>;
+    type Clients: DerefMut<Target = [Client]>;
+}
+
+/// The storage handed to MemoryManager::new.
+pub struct MemoryParts<S: MemoryStorage> {
+    pub vram_words: S::Words,
+    pub gtt_words: S::Words,
+    /// One bit per VRAM page known to be zero (clean::CleanMap::storage_words).
+    pub clean_words: S::Words,
+    /// Doorbell page bitmap (doorbell::DoorbellPool::storage_words).
+    pub doorbell_words: S::Words,
+    /// GDS, GWS and OA bitmaps (onchip::ONCHIP_WORDS words).
+    pub onchip_words: S::Words,
+    pub extents: S::Extents,
+    pub bos: S::Bos,
+    pub metadata: S::Metadata,
+    pub mappings: S::Mappings,
+    pub directories: S::Directories,
+    pub files: S::Files,
+    /// The reserve ledger's clients (reserve::ledger::CLIENT_CAPACITY at most).
+    pub clients: S::Clients,
+}
+
+/// Facts about the device the manager needs, from GMC and the probe layout.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryConfig<'a> {
+    pub vram_bytes: u64,
+    pub visible_bytes: u64,
+    /// Byte ranges of VRAM already taken by firmware and the kernel floor.
+    pub reserved: &'a [(u64, u64)],
+    /// MC address of VRAM and its physical base (vram_start, vram_base_offset).
+    pub vram_start: u64,
+    pub vram_base_offset: u64,
+    /// VM size in GPU pages (vm_manager.max_pfn).
+    pub max_pfn: u64,
+    pub gart: GartLayout,
+    /// Bus address and size of the doorbell BAR, for DOORBELL-domain buffers.
+    pub doorbell_bus: u64,
+    pub doorbell_bytes: u64,
+    pub gtt_limit_bytes: u64,
+    /// The kernel VRAM floor and its scanout window (RS02), and the reserved VRAM
+    /// minimum (reserve::ledger, which includes the kernel floor).
+    pub floor: KernelFloor,
+    pub reserved_vram: u64,
+}
+
+/// One open DRM file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileRecord {
+    pub open: bool,
+    /// The struct drm_file the bridge passes for handle calls.
+    pub drm_file: u64,
+    pub vm: Vm,
+    /// The ledger client of the process that opened the file (index plus one).
+    pub client: u16,
+}
+
+/// A buffer pinned for one job; returned to unpin_job when the job's fence retires.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct JobPin {
+    id: BoId,
+}
+
+/// A buffer in a CS reservation and what the job does with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReserveEntry {
+    pub bo: BoRef,
+    pub usage: Usage,
+}
+
+/// A reserved buffer list. With one memory lock, reserving checks the list and keeps
+/// its buffers from being released; validate and attach_fence take the same entries.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reservation {
+    count: usize,
+}
+
+/// Counters for the debugfs memory file and the leak checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub live_bos: u32,
+    pub released_bos: u32,
+    pub job_pins: u64,
+    pub open_files: u32,
+    pub mappings: u32,
+    pub directories: u32,
+    pub page_tables: u32,
+    pub vram_used_pages: u64,
+    pub vram_visible_used_pages: u64,
+    pub gtt_used_pages: u64,
+}
+
+/// The memory manager of one device.
+pub struct MemoryManager<S: MemoryStorage> {
+    pub(crate) vram: VramManager<S::Words, S::Extents>,
+    pub(crate) gtt: GttManager<S::Words>,
+    pub(crate) bos: S::Bos,
+    pub(crate) metadata: S::Metadata,
+    pub(crate) mappings: MappingArena<S::Mappings>,
+    pub(crate) directories: Directories<S::Directories>,
+    pub(crate) files: S::Files,
+    pub(crate) vram_start: u64,
+    pub(crate) vram_base_offset: u64,
+    pub(crate) max_pfn: u64,
+    pub(crate) job_pins: u64,
+    /// Advances on every use; BoRecord::last_use samples it.
+    pub(crate) use_clock: u64,
+    /// The current CS reservation, 0 when none is active.
+    pub(crate) active_epoch: u64,
+    pub(crate) next_epoch: u64,
+    /// Buffers moved or dropped to make room, for statistics.
+    pub(crate) evictions: u64,
+    /// Set while an eviction moves a buffer out of visible VRAM into invisible VRAM.
+    pub(crate) invisible_only: bool,
+    /// Staging pages for page-table writes on the copy engine, made on first use.
+    pub(crate) pt_staging: Option<crate::memory::vm_update::PtStaging>,
+    /// The newest page-table write on the engine, waited for when an update commits.
+    pub(crate) pt_last: Option<FenceRef>,
+    /// Set while page tables must be written by CPU (rebuild after VRAM loss).
+    pub(crate) pt_force_cpu: bool,
+    /// Free VRAM pages known to be zero, and the newest engine clear that made some so.
+    pub(crate) clean: crate::memory::clean::CleanMap<S::Words>,
+    pub(crate) clear_fence: Option<FenceRef>,
+    pub(crate) doorbells: crate::memory::doorbell::DoorbellPool<S::Words>,
+    pub(crate) doorbell_bus: u64,
+    /// Set while a move places the new backing, which the copy overwrites anyway.
+    pub(crate) moving: bool,
+    /// The LRU list of buffers, oldest use first (slot + 1, 0 for none).
+    pub(crate) lru_head: u32,
+    pub(crate) lru_tail: u32,
+    pub(crate) onchip: crate::memory::onchip::OnChipPools<S::Words>,
+    /// The protected-VRAM ledger, the move throttle and the kernel floor (M06).
+    pub(crate) ledger: Ledger<S::Clients>,
+    pub(crate) throttle: Throttle,
+    pub(crate) floor: KernelFloor,
+    /// Bytes moved since start, and the total a running CS validation may reach.
+    pub(crate) moved_bytes: u64,
+    pub(crate) validate_limit: u64,
+    /// Set by evictions and pressure fallbacks; the restore work runs while it is set.
+    pub(crate) restore_armed: bool,
+    /// Set while a buffer moves into the scanout window; VRAM pages it holds there.
+    pub(crate) scanout_move: bool,
+    pub(crate) scanout_pages: u64,
+    /// Set while an eviction moves a victim, which may take emergency bounce pages.
+    pub(crate) evicting: bool,
+    /// Set while the restore work moves a buffer: its copies run at low priority.
+    pub(crate) background_move: bool,
+    /// Set when restore skipped buffers only their owners' context may move back.
+    pub(crate) owner_restore_pending: bool,
+    bo_hint: usize,
+}
+
+impl<S: MemoryStorage> MemoryManager<S> {
+    /// Kept out of line so its frame never adds to the callers' stack (kernel budget).
+    #[inline(never)]
+    pub fn new(mut parts: MemoryParts<S>, config: &MemoryConfig) -> Result<Self> {
+        if parts.bos.is_empty() || parts.files.is_empty() || parts.metadata.len() < 2 {
+            return Err(Error::InvalidArgument);
+        }
+
+        for record in parts.bos.iter_mut() {
+            *record = BoRecord::default();
+        }
+
+        for record in parts.metadata.iter_mut() {
+            *record = Metadata::default();
+        }
+
+        for record in parts.files.iter_mut() {
+            *record = FileRecord::default();
+        }
+
+        let vram = VramManager::new(
+            parts.vram_words,
+            parts.extents,
+            config.vram_bytes,
+            config.visible_bytes,
+            config.reserved,
+        )?;
+        let gtt = GttManager::new(parts.gtt_words, config.gart, config.gtt_limit_bytes)?;
+        let ledger = Ledger::new(parts.clients, config.vram_bytes, config.floor.total(), config.reserved_vram)?;
+
+        Ok(MemoryManager {
+            vram,
+            gtt,
+            bos: parts.bos,
+            metadata: parts.metadata,
+            mappings: MappingArena::new(parts.mappings)?,
+            directories: Directories::new(parts.directories)?,
+            files: parts.files,
+            vram_start: config.vram_start,
+            vram_base_offset: config.vram_base_offset,
+            max_pfn: config.max_pfn,
+            job_pins: 0,
+            use_clock: 0,
+            active_epoch: 0,
+            next_epoch: 0,
+            evictions: 0,
+            invisible_only: false,
+            pt_staging: None,
+            pt_last: None,
+            pt_force_cpu: false,
+            clean: crate::memory::clean::CleanMap::new(parts.clean_words, config.vram_bytes >> VRAM_PAGE_SHIFT)?,
+            clear_fence: None,
+            doorbells: crate::memory::doorbell::DoorbellPool::new(parts.doorbell_words, config.doorbell_bytes)?,
+            doorbell_bus: config.doorbell_bus,
+            moving: false,
+            lru_head: 0,
+            lru_tail: 0,
+            onchip: crate::memory::onchip::OnChipPools::new(parts.onchip_words)?,
+            ledger,
+            throttle: Throttle::default(),
+            floor: config.floor,
+            moved_bytes: 0,
+            validate_limit: u64::MAX,
+            restore_armed: false,
+            scanout_move: false,
+            scanout_pages: 0,
+            evicting: false,
+            background_move: false,
+            owner_restore_pending: false,
+            bo_hint: 0,
+        })
+    }
+
+    pub fn stats(&self) -> MemoryStats {
+        let mut stats = MemoryStats {
+            job_pins: self.job_pins,
+            mappings: self.mappings.used(),
+            directories: self.directories.used(),
+            vram_used_pages: self.vram.used_pages(),
+            vram_visible_used_pages: self.vram.visible_used_pages(),
+            gtt_used_pages: self.gtt.used_pages(),
+            ..MemoryStats::default()
+        };
+
+        for record in self.bos.iter() {
+            match record.state {
+                BoState::Live => stats.live_bos += 1,
+                BoState::Released => stats.released_bos += 1,
+                BoState::Free => {}
+            }
+        }
+
+        for file in self.files.iter().filter(|file| file.open) {
+            stats.open_files += 1;
+            stats.page_tables += file.vm.page_tables;
+        }
+
+        stats
+    }
+
+    pub fn vram(&self) -> &VramManager<S::Words, S::Extents> {
+        &self.vram
+    }
+
+    /// RAS page retirement (OB03): see VramManager::retire_page.
+    pub fn retire_vram_page(&mut self, page: u64) -> Result<bool> {
+        self.vram.retire_page(page)
+    }
+
+    pub fn gtt(&self) -> &GttManager<S::Words> {
+        &self.gtt
+    }
+
+    // ---- files
+
+    /// Opens a file and creates its VM with a root directory (amdgpu_driver_open_kms).
+    pub fn file_open<B: MemoryBridge>(&mut self, bridge: &mut B, drm_file: u64) -> Result<FileId> {
+        let index = self.files.iter().position(|file| !file.open).ok_or(Error::OutOfMemory)?;
+        let file = FileId(index as u32);
+        let mut vm = Vm { valid: true, ..Vm::default() };
+
+        self.create_root(bridge, &mut vm)?;
+        self.files[index] = FileRecord { open: true, drm_file, vm, client: 0 };
+
+        Ok(file)
+    }
+
+    pub(crate) fn file(&self, file: FileId) -> Result<&FileRecord> {
+        self.files.get(file.index()).filter(|record| record.open).ok_or(Error::NoEntry)
+    }
+
+    pub(crate) fn file_mut(&mut self, file: FileId) -> Result<&mut FileRecord> {
+        self.files.get_mut(file.index()).filter(|record| record.open).ok_or(Error::NoEntry)
+    }
+
+    /// Closes a file: waits for its jobs, drops every mapping and frees its tables
+    /// (amdgpu_driver_postclose_kms then amdgpu_vm_fini). Never fails part-way.
+    pub fn file_close<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, file: FileId) {
+        if self.file(file).is_err() {
+            return;
+        }
+
+        let _ = self.files[file.index()].vm.fences.wait(fences, Usage::Read, VM_IDLE_WAIT_MS);
+
+        let mut root = self.files[file.index()].vm.mappings;
+
+        while root != NIL {
+            let index = self.mappings.first(root);
+            self.drop_mapping(&mut root, index);
+        }
+
+        self.files[file.index()].vm.mappings = NIL;
+        self.destroy_tables(bridge, file);
+        self.detach_client(file);
+        self.files[file.index()] = FileRecord::default();
+    }
+
+    /// The struct drm_file of an open file, for handle and syncobj calls.
+    pub fn drm_file(&self, file: FileId) -> Result<u64> {
+        Ok(self.file(file)?.drm_file)
+    }
+
+    /// The VM of an open file.
+    pub fn vm(&self, file: FileId) -> Result<&Vm> {
+        Ok(&self.file(file)?.vm)
+    }
+
+    // ---- buffer records
+
+    pub(crate) fn record(&self, id: BoId) -> Result<&BoRecord> {
+        let record = self.bos.get(id.slot as usize).ok_or(Error::NoEntry)?;
+
+        if record.generation != id.generation || record.state == BoState::Free {
+            return Err(Error::NoEntry);
+        }
+
+        Ok(record)
+    }
+
+    pub(crate) fn record_mut(&mut self, id: BoId) -> Result<&mut BoRecord> {
+        let record = self.bos.get_mut(id.slot as usize).ok_or(Error::NoEntry)?;
+
+        if record.generation != id.generation || record.state == BoState::Free {
+            return Err(Error::NoEntry);
+        }
+
+        Ok(record)
+    }
+
+    /// Takes a free record slot; the record stays Free until create fills it.
+    pub(crate) fn take_slot(&mut self) -> Result<BoId> {
+        let count = self.bos.len();
+
+        for step in 0..count {
+            let slot = (self.bo_hint + step) % count;
+
+            if self.bos[slot].state == BoState::Free {
+                self.bo_hint = slot + 1;
+                let generation = self.bos[slot].generation.wrapping_add(1);
+                self.bos[slot] = BoRecord { generation, ..BoRecord::default() };
+
+                return Ok(BoId { slot: slot as u32, generation });
+            }
+        }
+
+        Err(Error::OutOfMemory)
+    }
+
+    /// Empties a record whose backing and mappings are gone; the generation stays so
+    /// old ids never match the next buffer in the slot.
+    pub(crate) fn clear_slot(&mut self, id: BoId) {
+        let metadata = self.bos[id.slot as usize].metadata;
+
+        if metadata != 0 {
+            self.metadata[metadata as usize] = Metadata::default();
+        }
+
+        self.lru_unlink(id.slot as usize);
+        self.bos[id.slot as usize] = BoRecord { generation: id.generation, ..BoRecord::default() };
+    }
+
+    /// Takes a record out of the LRU list.
+    pub(crate) fn lru_unlink(&mut self, slot: usize) {
+        if !self.bos[slot].in_lru {
+            return;
+        }
+
+        let (prev, next) = (self.bos[slot].lru_prev, self.bos[slot].lru_next);
+
+        if prev == 0 {
+            self.lru_head = next;
+        } else {
+            self.bos[prev as usize - 1].lru_next = next;
+        }
+
+        if next == 0 {
+            self.lru_tail = prev;
+        } else {
+            self.bos[next as usize - 1].lru_prev = prev;
+        }
+
+        let record = &mut self.bos[slot];
+        record.lru_prev = 0;
+        record.lru_next = 0;
+        record.in_lru = false;
+    }
+
+    /// Puts a record at the young end of the LRU list.
+    fn lru_append(&mut self, slot: usize) {
+        let link = slot as u32 + 1;
+
+        self.bos[slot].lru_prev = self.lru_tail;
+        self.bos[slot].lru_next = 0;
+        self.bos[slot].in_lru = true;
+
+        if self.lru_tail == 0 {
+            self.lru_head = link;
+        } else {
+            self.bos[self.lru_tail as usize - 1].lru_next = link;
+        }
+
+        self.lru_tail = link;
+    }
+
+    /// The creation alignment in bytes (GEM_OP GET_GEM_CREATE_INFO).
+    pub fn alignment(&self, id: BoId) -> Result<u64> {
+        Ok(self.record(id)?.alignment)
+    }
+
+    /// The id of the live buffer in a table slot, for queued GEM free notifications.
+    pub fn live_id(&self, slot: usize) -> Option<BoId> {
+        let record = self.bos.get(slot)?;
+
+        (record.state == BoState::Live).then_some(BoId { slot: slot as u32, generation: record.generation })
+    }
+
+    /// Prepares teardown while files may still hold buffers: every CPU mapping is
+    /// zapped, so dropping the manager frees no page a process can still reach.
+    pub fn shutdown<B: MemoryBridge>(&mut self, bridge: &mut B) {
+        // The staging window must not stay in the GART after its pages are freed.
+        if let Some(mut staging) = self.pt_staging.take() {
+            let _ = self.gtt.unbind(bridge, &mut staging.gart);
+        }
+
+        for record in self.bos.iter() {
+            if let (BoState::Live, Some(gem)) = (record.state, record.gem.as_ref()) {
+                bridge.gem_unmap_cpu(gem.handle());
+            }
+        }
+    }
+
+    /// What callers see of a live buffer.
+    pub fn bo_ref(&self, id: BoId) -> Result<BoRef> {
+        let record = self.record(id)?;
+
+        if record.state != BoState::Live {
+            return Err(Error::NoEntry);
+        }
+
+        Ok(self.describe(id, record))
+    }
+
+    fn describe(&self, id: BoId, record: &BoRecord) -> BoRef {
+        let mut placement = Placement { domain: record.domain, offset: 0, contiguous: false };
+        let mut gpu_address = None;
+
+        match record.domain {
+            Domain::Vram => {
+                if let Some((first, _)) = self.vram.extents().first(&record.vram) {
+                    placement.offset = first << VRAM_PAGE_SHIFT;
+                    placement.contiguous = self.vram.extents().is_contiguous(&record.vram);
+
+                    if placement.contiguous {
+                        gpu_address = Some(self.vram_start + placement.offset);
+                    }
+                }
+            }
+            // amdgpu_bo_gpu_offset of an on-chip buffer is its first unit << PAGE_SHIFT.
+            // The byte offset in the doorbell BAR; user queues derive doorbell indices.
+            Domain::Doorbell => {
+                placement.offset = (record.onchip_start as u64) * crate::memory::doorbell::DOORBELL_PAGE_BYTES;
+                placement.contiguous = true;
+                gpu_address = Some(self.doorbell_bus + placement.offset);
+            }
+            Domain::OnChip(_) => {
+                placement.offset = (record.onchip_start as u64) << VRAM_PAGE_SHIFT;
+                placement.contiguous = true;
+                gpu_address = Some(placement.offset);
+            }
+            Domain::Gtt if record.gart.pages > 0 => {
+                gpu_address = Some(self.gtt.gpu_address(&record.gart));
+            }
+            _ => {}
+        }
+
+        BoRef::new(id, record, placement, gpu_address)
+    }
+
+    /// Resolves a userspace handle of a file to its buffer (drm_gem_object_lookup).
+    pub fn lookup<B: MemoryBridge>(&self, bridge: &mut B, file: FileId, handle: u32) -> Result<BoRef> {
+        let drm_file = self.file(file)?.drm_file;
+        let raw = bridge.gem_lookup(drm_file, handle)?;
+        let id = BoId::from_raw(raw).ok_or(Error::NoEntry)?;
+
+        self.bo_ref(id)
+    }
+
+    /// The GEM object's last reference is gone (drm_gem_object_funcs.free, noted by the
+    /// bridge without the lock). Its C object goes now; the memory goes once no job
+    /// holds or uses it (amdgpu_bo_release_notify, then TTM's delayed destroy).
+    pub fn gem_released<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, id: BoId) {
+        let mut head = match self.record_mut(id) {
+            Ok(record) if record.state == BoState::Live => {
+                record.state = BoState::Released;
+                record.gem = None;
+
+                // An import's permanent pin only kept it in place while it was in use.
+                if record.imported {
+                    record.pins = record.pins.saturating_sub(1);
+                }
+
+                record.mappings
+            }
+            _ => return,
+        };
+
+        // Handles are gone, so no VM may keep a translation to this buffer.
+        while head != NIL {
+            let index = head;
+            let file = self.mappings.get(index).file;
+            head = self.mappings.next_of_bo(index);
+            let _ = self.unmap_one(bridge, fences, file, index);
+        }
+
+        self.try_destroy(bridge, fences, id);
+    }
+
+    /// A userspace handle of a file was closed (amdgpu_gem_object_close): the file's
+    /// mappings of that buffer go. A file holding a second handle to the same buffer
+    /// loses them too; Mesa keeps one handle per buffer.
+    pub fn gem_closed<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, file: FileId, id: BoId) {
+        let mut cursor = match self.record(id) {
+            Ok(record) => record.mappings,
+            Err(_) => return,
+        };
+
+        while cursor != NIL {
+            let index = cursor;
+            cursor = self.mappings.next_of_bo(index);
+
+            if self.mappings.get(index).file == file {
+                let _ = self.unmap_one(bridge, fences, file, index);
+            }
+        }
+    }
+
+    /// Frees a released buffer once nothing holds or uses it; false when it must wait.
+    pub(crate) fn try_destroy<B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        id: BoId,
+    ) -> bool {
+        let idle = match self.record_mut(id) {
+            Ok(record) if record.state == BoState::Released && !record.is_pinned() => {
+                record.fences.is_idle(fences, Usage::Read)
+            }
+            _ => false,
+        };
+
+        if !idle {
+            return false;
+        }
+
+        self.free_backing(bridge, id);
+        self.clear_slot(id);
+
+        true
+    }
+
+    /// Frees released buffers whose jobs have finished; called before each locked
+    /// operation, like TTM's delayed-destroy worker.
+    pub fn reap<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F) -> u32 {
+        let mut freed = 0;
+
+        for slot in 0..self.bos.len() {
+            if self.bos[slot].state != BoState::Released {
+                continue;
+            }
+
+            let id = BoId { slot: slot as u32, generation: self.bos[slot].generation };
+
+            if self.try_destroy(bridge, fences, id) {
+                freed += 1;
+            }
+        }
+
+        freed
+    }
+
+    // ---- job pins and reservations
+
+    /// Keeps a buffer alive and in place until the job that uses it retires.
+    pub fn pin_for_job(&mut self, bo: &BoRef) -> Result<JobPin> {
+        let record = self.record_mut(bo.id)?;
+
+        if record.state != BoState::Live {
+            return Err(Error::NoEntry);
+        }
+
+        record.job_pins += 1;
+        self.job_pins += 1;
+
+        Ok(JobPin { id: bo.id })
+    }
+
+    /// Releases a job pin; a buffer whose handles are gone is freed when idle.
+    pub fn unpin_job<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, pin: JobPin) {
+        if let Ok(record) = self.record_mut(pin.id) {
+            record.job_pins = record.job_pins.saturating_sub(1);
+            self.job_pins = self.job_pins.saturating_sub(1);
+        }
+
+        self.try_destroy(bridge, fences, pin.id);
+    }
+
+    /// Checks that every listed buffer is still live (amdgpu_cs_parser_bos) and marks
+    /// them, so validating one entry never evicts another entry of the same job.
+    pub fn reserve(&mut self, entries: &[ReserveEntry]) -> Result<Reservation> {
+        for entry in entries {
+            self.bo_ref(entry.bo.id)?;
+        }
+
+        self.next_epoch += 1;
+        self.active_epoch = self.next_epoch;
+
+        for entry in entries {
+            self.record_mut(entry.bo.id)?.reserved_epoch = self.active_epoch;
+        }
+
+        Ok(Reservation { count: entries.len() })
+    }
+
+    /// Advances the use clock and stamps a buffer with it.
+    pub(crate) fn touch(&mut self, id: BoId) {
+        self.use_clock += 1;
+        let clock = self.use_clock;
+
+        let slot = id.slot as usize;
+
+        if self.bos.get(slot).is_some_and(|record| record.generation == id.generation) {
+            self.bos[slot].last_use = clock;
+
+            // ttm_bo_move_to_lru_tail: used buffers go to the young end in O(1).
+            self.lru_unlink(slot);
+            self.lru_append(slot);
+        }
+    }
+
+    pub(crate) fn check_reservation(reservation: &Reservation, entries: &[ReserveEntry]) -> Result<()> {
+        if reservation.count != entries.len() {
+            return Err(Error::InvalidArgument);
+        }
+
+        Ok(())
+    }
+
+    /// Adds a job fence to every reserved buffer and to the file's VM, which also
+    /// covers VM_ALWAYS_VALID buffers (amdgpu_cs_submit adds it to each resv).
+    pub fn attach_fence<F: FenceOps>(
+        &mut self,
+        fences: &mut F,
+        reservation: &Reservation,
+        entries: &[ReserveEntry],
+        file: FileId,
+        fence: &FenceRef,
+    ) -> Result<()> {
+        Self::check_reservation(reservation, entries)?;
+
+        for entry in entries {
+            let record = self.record_mut(entry.bo.id)?;
+            record.fences.add(fences, fence, entry.usage)?;
+        }
+
+        self.file_mut(file)?.vm.fences.add(fences, fence, Usage::Read)
+    }
+
+    /// Ends a reservation. Nothing is held besides the lock, so this only consumes it.
+    pub fn release(&mut self, reservation: Reservation) {
+        let _ = reservation;
+        self.active_epoch = 0;
+    }
+
+    /// Calls visit with each pending fence of a buffer, for job dependencies.
+    pub fn for_each_fence<V: FnMut(&FenceRef, bool)>(&self, id: BoId, visit: V) -> Result<()> {
+        self.record(id)?.fences.for_each(visit);
+
+        Ok(())
+    }
+
+    /// Bytes moved between domains and buffers evicted since start (INFO NUM_BYTES_MOVED
+    /// and NUM_EVICTIONS).
+    pub fn move_counters(&self) -> (u64, u64) {
+        (self.moved_bytes, self.evictions)
+    }
+
+    // ---- CS view of a VM
+
+    /// The mapping containing va: its buffer, the byte offset of va in the buffer and
+    /// the mapping flags (amdgpu_cs_find_mapping). PRT mappings have no buffer.
+    pub fn find_mapping(&self, file: FileId, va: u64) -> Result<Option<(Option<BoRef>, u64, u32)>> {
+        let vm = &self.file(file)?.vm;
+        let page = (va & VA_HOLE_MASK) >> GPU_PAGE_SHIFT;
+        let index = match self.mappings.find(vm.mappings, page) {
+            Some(index) => index,
+            None => return Ok(None),
+        };
+
+        let mapping = self.mappings.get(index);
+        let offset = mapping.offset + ((va & VA_HOLE_MASK) - mapping.start * GPU_PAGE_BYTES);
+        let bo = match mapping.bo {
+            Some(id) => Some(self.record(id).map(|record| self.describe(id, record))?),
+            None => None,
+        };
+
+        Ok(Some((bo, offset, mapping.flags)))
+    }
+
+    /// Bytes from va to the end of the mapping holding it (amdgpu_cs_find_mapping's
+    /// (map->last + 1) * AMDGPU_GPU_PAGE_SIZE - va); EINVAL when nothing is mapped there.
+    pub fn mapped_bytes_from(&self, file: FileId, va: u64) -> Result<u64> {
+        let vm = &self.file(file)?.vm;
+        let va = va & VA_HOLE_MASK;
+        let index = self.mappings.find(vm.mappings, va >> GPU_PAGE_SHIFT).ok_or(Error::InvalidArgument)?;
+        let mapping = self.mappings.get(index);
+        Ok((mapping.last + 1) * GPU_PAGE_BYTES - va)
+    }
+
+    /// Reads a mapped buffer through the CPU at a GPU VA (amdgpu_cs_find_mapping, then
+    /// amdgpu_bo_kmap): the video CS checks read IBs and decode messages this way. The
+    /// range must lie inside one mapping of a buffer in VRAM or system pages.
+    pub fn read_va<B: MemoryBridge>(&self, bridge: &mut B, file: FileId, va: u64, out: &mut [u8]) -> Result<()> {
+        let vm = &self.file(file)?.vm;
+        let va = va & VA_HOLE_MASK;
+        let index = self.mappings.find(vm.mappings, va >> GPU_PAGE_SHIFT).ok_or(Error::InvalidArgument)?;
+        let mapping = self.mappings.get(index);
+        let end = va.checked_add(out.len() as u64).ok_or(Error::InvalidArgument)?;
+        if end > (mapping.last + 1) * GPU_PAGE_BYTES {
+            return Err(Error::InvalidArgument);
+        }
+
+        let id = mapping.bo.ok_or(Error::InvalidArgument)?;
+        let record = self.record(id)?;
+        let mut offset = mapping.offset + (va - mapping.start * GPU_PAGE_BYTES);
+        let mut done = 0;
+        let page_bytes = 1u64 << VRAM_PAGE_SHIFT;
+
+        while done < out.len() {
+            let within = offset & (page_bytes - 1);
+            let chunk = ((page_bytes - within) as usize).min(out.len() - done);
+            let target = &mut out[done..done + chunk];
+            match (record.domain, record.pages.as_ref()) {
+                (Domain::Vram, _) => {
+                    let (vram_page, _) =
+                        self.vram.page_at(&record.vram, offset >> VRAM_PAGE_SHIFT).ok_or(Error::InvalidArgument)?;
+                    bridge.vram_read((vram_page << VRAM_PAGE_SHIFT) + within, target)?;
+                }
+                (Domain::Gtt | Domain::Cpu, Some(pages)) => bridge.pages_read(pages.handle(), offset, target)?,
+                _ => return Err(Error::InvalidArgument),
+            }
+            offset += chunk as u64;
+            done += chunk;
+        }
+
+        Ok(())
+    }
+
+    /// Page-table updates still owed before a job may run; None while tables are
+    /// written by CPU, which completes them inside the ioctl.
+    pub fn update_pending(&self, file: FileId) -> Result<Option<FenceRef>> {
+        self.file(file)?;
+
+        Ok(None)
+    }
+
+    // ---- metadata
+
+    /// GEM_METADATA SET (amdgpu_bo_set_tiling_flags and amdgpu_bo_set_metadata).
+    pub fn set_metadata(&mut self, id: BoId, tiling: u64, flags: u64, data: &[u32], size_bytes: u32) -> Result<()> {
+        crate::memory::bo::check_metadata_size(size_bytes)?;
+
+        let slot = self.record(id)?.metadata;
+
+        if size_bytes == 0 {
+            if slot != 0 {
+                self.metadata[slot as usize] = Metadata::default();
+            }
+
+            let record = self.record_mut(id)?;
+            record.metadata = 0;
+            record.tiling = tiling;
+
+            return Ok(());
+        }
+
+        let slot = if slot != 0 {
+            slot
+        } else {
+            let free = (1..self.metadata.len()).find(|&index| !self.metadata[index].in_use);
+            free.ok_or(Error::OutOfMemory)? as u32
+        };
+
+        let entry = &mut self.metadata[slot as usize];
+        *entry = Metadata { in_use: true, flags, size_bytes, ..Metadata::default() };
+        let dwords = (size_bytes as usize).div_ceil(4).min(entry.data.len()).min(data.len());
+        entry.data[..dwords].copy_from_slice(&data[..dwords]);
+
+        let record = self.record_mut(id)?;
+        record.metadata = slot;
+        record.tiling = tiling;
+
+        Ok(())
+    }
+
+    /// GEM_METADATA GET: tiling, flags, size and the stored bytes.
+    pub fn metadata(&self, id: BoId) -> Result<(u64, Metadata)> {
+        let record = self.record(id)?;
+        let metadata = if record.metadata == 0 { Metadata::default() } else { self.metadata[record.metadata as usize] };
+
+        Ok((record.tiling, metadata))
+    }
+
+    // ---- waits
+
+    /// The fences GEM_WAIT_IDLE waits for (DMA_RESV_USAGE_READ): the buffer's, plus its
+    /// VM's for a VM_ALWAYS_VALID buffer, which shares the VM's reservation. They are
+    /// copied out so the wait runs without the memory lock.
+    pub fn idle_fences(&self, id: BoId) -> Result<(FenceSet, FenceSet)> {
+        let record = self.record(id)?;
+        let vm = match record.vm_owner {
+            Some(file) => self.file(file).map(|file| file.vm.fences.clone()).unwrap_or_default(),
+            None => FenceSet::EMPTY,
+        };
+
+        Ok((record.fences.clone(), vm))
+    }
+}
+
+/// Waits for fence sets taken with idle_fences; true when still busy at the timeout.
+pub fn wait_fence_sets<F: FenceOps>(fences: &mut F, sets: &mut [FenceSet], timeout_ms: u64) -> Result<bool> {
+    for set in sets.iter_mut() {
+        match set.wait(fences, Usage::Read, timeout_ms) {
+            Ok(()) => {}
+            Err(Error::TimedOut) => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(false)
+}
+
+impl BoRef {
+    pub(crate) fn new(id: BoId, record: &BoRecord, placement: Placement, gpu_address: Option<u64>) -> BoRef {
+        BoRef::from_parts(id, record.size, record.preferred, record.allowed, record.flags, placement, gpu_address)
+    }
+}

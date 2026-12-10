@@ -1,0 +1,678 @@
+//! Module: slate_xtx_kernel::submit
+//! Purpose: kernel side of submission: sync-object bridge calls, the fence operations
+//! memory uses, BO list storage and the CTX, CS, BO_LIST, WAIT_CS, WAIT_FENCES and
+//! FENCE_TO_HANDLE ioctls.
+//! Created: 2026-12-09
+//! Architecture: lock order is memory, then device. User copies happen before either
+//! lock; waits hold at most the memory lock and take the device lock per poll.
+
+use core::cell::UnsafeCell;
+
+use slate_xtx::device::probe::{service_jobs, with_submission};
+use slate_xtx::error::{Error, Result};
+use slate_xtx::memory::bo::BoId;
+use slate_xtx::memory::fences::FenceOps;
+use slate_xtx::memory::manager::ReserveEntry;
+use slate_xtx::owners::{OwnerKind, ReleaseFn};
+use slate_xtx::submit::bo_list::{self, BoListEntry, BoLists, ListHeader, BO_LIST_ARG_BYTES, MAX_LISTS};
+use slate_xtx::submit::cs::{self, BoSource, CsBuffers, CsDep, CsIb, FOREIGN_KEEP, MAX_CS_DEPS, MAX_CS_IBS};
+use slate_xtx::submit::ctx::{self, Caller, NoPstate};
+use slate_xtx::submit::fence::FenceRef;
+use slate_xtx::submit::sched::Dependency;
+use slate_xtx::submit::sync::{self as syncobj, FenceHold, PostDep, SyncBridge};
+use slate_xtx::uapi::file::FileId;
+use slate_xtx::uapi::AmdgpuIoctl;
+
+use crate::memory::{with_memory, KernelSlice, KernelUser};
+use crate::objects::KernelObjects;
+use crate::{device_index, with_device, MAX_DEVICES};
+use crate::{
+    slate_xtx_bridge_copy_to_user, slate_xtx_bridge_current_tgid, slate_xtx_bridge_fence_error,
+    slate_xtx_bridge_fence_get, slate_xtx_bridge_fence_is_signaled, slate_xtx_bridge_fence_ref_put,
+    slate_xtx_bridge_fence_stub, slate_xtx_bridge_fence_unwatch, slate_xtx_bridge_fence_wait,
+    slate_xtx_bridge_fence_watch, slate_xtx_bridge_may_raise_priority, slate_xtx_bridge_monotonic_ns,
+    slate_xtx_bridge_sync_file_fd, slate_xtx_bridge_syncobj_add_point, slate_xtx_bridge_syncobj_check,
+    slate_xtx_bridge_syncobj_create_fd, slate_xtx_bridge_syncobj_create_handle, slate_xtx_bridge_syncobj_fence,
+    slate_xtx_bridge_syncobj_replace,
+};
+
+/// Entries every BO list of a device shares, and the fences one WAIT_FENCES may name.
+const BO_LIST_POOL_ENTRIES: usize = 65536;
+const MAX_WAIT_FENCES: u32 = 4096;
+/// Nanoseconds per millisecond, for memory's millisecond timeouts.
+const NS_PER_MS: u64 = 1_000_000;
+
+fn status(code: i32) -> Result<()> {
+    if code < 0 {
+        Err(Error::from_errno(code as i64))
+    } else {
+        Ok(())
+    }
+}
+
+/// Frees the sync owner kinds; everything else goes to the crate's release function.
+fn release(kind: OwnerKind, handle: u64) {
+    // SAFETY: handle came from the matching bridge call; its owner releases it once.
+    unsafe {
+        match kind {
+            OwnerKind::FenceReference => slate_xtx_bridge_fence_ref_put(handle),
+            OwnerKind::FenceWatch => slate_xtx_bridge_fence_unwatch(handle),
+            _ => crate::release(kind, handle),
+        }
+    }
+}
+
+/// SyncBridge with one bridge call per method.
+pub struct KernelSync;
+
+impl SyncBridge for KernelSync {
+    fn syncobj_fence(&mut self, drm_file: u64, handle: u32, point: u64, flags: u32) -> Result<u64> {
+        let mut fence = 0;
+        // SAFETY: drm_file is the calling ioctl's open file; process context may sleep.
+        status(unsafe { slate_xtx_bridge_syncobj_fence(drm_file, handle, point, flags, &mut fence) })?;
+        Ok(fence)
+    }
+
+    fn syncobj_exists(&mut self, drm_file: u64, handle: u32) -> Result<()> {
+        // SAFETY: as above.
+        status(unsafe { slate_xtx_bridge_syncobj_check(drm_file, handle) })
+    }
+
+    fn syncobj_replace(&mut self, drm_file: u64, handle: u32, fence: u64) -> Result<()> {
+        // SAFETY: as above; fence is a live reference this crate holds.
+        status(unsafe { slate_xtx_bridge_syncobj_replace(drm_file, handle, fence) })
+    }
+
+    fn syncobj_add_point(&mut self, drm_file: u64, handle: u32, point: u64, fence: u64) -> Result<()> {
+        // SAFETY: as above.
+        status(unsafe { slate_xtx_bridge_syncobj_add_point(drm_file, handle, point, fence) })
+    }
+
+    fn fence_get(&mut self, fence: u64) -> u64 {
+        // SAFETY: fence is live while its owner (the scheduler job or a hold) exists.
+        unsafe { slate_xtx_bridge_fence_get(fence) }
+    }
+
+    fn fence_stub(&mut self) -> u64 {
+        // SAFETY: returns a new reference to the signalled stub fence.
+        unsafe { slate_xtx_bridge_fence_stub() }
+    }
+
+    fn fence_watch(&mut self, fence: u64, token: u64) -> Result<u64> {
+        let mut watch = 0;
+        // SAFETY: fence is a live reference; the watch takes its own.
+        status(unsafe { slate_xtx_bridge_fence_watch(fence, token, &mut watch) })?;
+        Ok(watch)
+    }
+
+    fn fence_wait(&mut self, fence: u64, timeout_ns: u64) -> Result<bool> {
+        // SAFETY: fence is a live reference; process context may sleep.
+        let result = unsafe { slate_xtx_bridge_fence_wait(fence, timeout_ns) };
+        status(result)?;
+        Ok(result > 0)
+    }
+
+    fn fence_signaled(&mut self, fence: u64) -> bool {
+        // SAFETY: fence is a live reference.
+        unsafe { slate_xtx_bridge_fence_is_signaled(fence) != 0 }
+    }
+
+    fn fence_error(&mut self, fence: u64) -> i32 {
+        // SAFETY: fence is a live reference.
+        unsafe { slate_xtx_bridge_fence_error(fence) }
+    }
+
+    fn now_ns(&mut self) -> u64 {
+        // SAFETY: reads the monotonic clock.
+        unsafe { slate_xtx_bridge_monotonic_ns() }
+    }
+
+    fn syncobj_create(&mut self, drm_file: u64, fence: u64) -> Result<u32> {
+        let mut handle = 0;
+        // SAFETY: drm_file is the calling ioctl's file; fence is a live reference.
+        status(unsafe { slate_xtx_bridge_syncobj_create_handle(drm_file, fence, &mut handle) })?;
+        Ok(handle)
+    }
+
+    fn syncobj_create_fd(&mut self, fence: u64) -> Result<u32> {
+        let mut fd = 0;
+        // SAFETY: fence is a live reference.
+        status(unsafe { slate_xtx_bridge_syncobj_create_fd(fence, &mut fd) })?;
+        Ok(fd)
+    }
+
+    fn sync_file_fd(&mut self, fence: u64) -> Result<u32> {
+        let mut fd = 0;
+        // SAFETY: fence is a live reference.
+        status(unsafe { slate_xtx_bridge_sync_file_fd(fence, &mut fd) })?;
+        Ok(fd)
+    }
+
+    fn release_fn(&self) -> ReleaseFn {
+        release
+    }
+}
+
+/// Runs the scheduler once for a device: reads ring fences, retires, starts jobs. Waits
+/// call it between slices, so fences move even without interrupts.
+fn poll_device(index: usize) {
+    let _ = with_device(index, |bridge, device| {
+        let serviced = service_jobs(bridge, device, &mut |_| {});
+        crate::video::begin_use(bridge, device);
+        crate::video::poll(index, device);
+        serviced
+    });
+}
+
+/// A held reference to the dma_fence of a device fence; None once it signalled.
+fn hold_device_fence(index: usize, fence: &FenceRef) -> Option<FenceHold> {
+    with_device(index, |_, device| cs::hold_fence(&mut KernelSync, &device.sched, Some(*fence)).ok().flatten())
+        .flatten()
+}
+
+/// The fence operations memory uses (GEM_WAIT_IDLE, moves, unmaps): job fences of the
+/// device's scheduler. Called with the memory lock held, never the device lock.
+pub struct JobFences {
+    pub index: usize,
+}
+
+impl FenceOps for JobFences {
+    fn is_signaled(&mut self, fence: &FenceRef) -> bool {
+        if let Some(signaled) = crate::userq::fence_signaled(self.index, fence) {
+            return signaled;
+        }
+        with_device(self.index, |_, device| device.sched.is_signaled(fence)).unwrap_or(true)
+    }
+
+    fn wait(&mut self, fence: &FenceRef, timeout_ms: u64) -> Result<()> {
+        if let Some(result) = crate::userq::fence_wait(self.index, fence, timeout_ms) {
+            return result;
+        }
+        let hold = hold_device_fence(self.index, fence);
+        let mut sync = KernelSync;
+        let deadline = match timeout_ms {
+            u64::MAX => None,
+            ms => Some(sync.now_ns().saturating_add(ms.saturating_mul(NS_PER_MS))),
+        };
+        let index = self.index;
+        let outcome = cs::wait_holds(&mut sync, &[hold], true, deadline, &mut || poll_device(index))?;
+
+        if outcome.signaled {
+            Ok(())
+        } else {
+            Err(Error::TimedOut)
+        }
+    }
+}
+
+/// True when the device's SDMA0 ring takes memory moves and clears (CS08).
+pub fn engine_ready(cookie: u64) -> bool {
+    device_index(cookie)
+        .and_then(|index| with_device(index, |_, device| slate_xtx::submit::copy::engine_ready(&device.submit)))
+        .unwrap_or(false)
+}
+
+/// Runs a copy or fill on SDMA0 for the memory manager; called with the memory lock
+/// held, so the device lock nests inside it as everywhere.
+pub fn engine_submit(cookie: u64, op: slate_xtx::submit::copy::EngineOp, bytes: u64) -> Result<FenceRef> {
+    let index = device_index(cookie).ok_or(Error::NoDevice)?;
+    // SAFETY: a plain clock read.
+    let deadline = unsafe { crate::slate_xtx_bridge_monotonic_ms() }.saturating_add(ENGINE_BACKPRESSURE_MS);
+
+    // A full kernel entity or IB pool is back-pressure, not failure (upstream's queue is
+    // unbounded and its suballocator waits): finished jobs are retired here, the way the
+    // interrupt work would, and the submit is tried again until the deadline.
+    loop {
+        match engine_submit_once(index, op, bytes) {
+            // SAFETY: a plain clock read.
+            Err(Error::Busy) if unsafe { crate::slate_xtx_bridge_monotonic_ms() } < deadline => {
+                poll_device(index);
+                // SAFETY: a plain delay in process context.
+                unsafe { crate::slate_xtx_bridge_delay_us(ENGINE_BACKPRESSURE_STEP_US) };
+            }
+            other => return other,
+        }
+    }
+}
+
+/// One attempt of engine_submit, in its own frame so the retry loop stays small.
+#[inline(never)]
+fn engine_submit_once(index: usize, op: slate_xtx::submit::copy::EngineOp, bytes: u64) -> Result<FenceRef> {
+    with_device(index, |bridge, device| {
+        with_submission(bridge, device, |hw, s, sched, _, objects| {
+            slate_xtx::submit::copy::submit_engine(sched, s, hw, objects, op, bytes)
+        })?
+    })
+    .ok_or(Error::NoDevice)?
+}
+
+/// How long a memory-manager copy or fill waits for room on SDMA0, and the poll step.
+const ENGINE_BACKPRESSURE_MS: u64 = 2_000;
+const ENGINE_BACKPRESSURE_STEP_US: u32 = 50;
+
+/// engine_submit on the low-priority background entity (the reserve's restore copies).
+pub fn engine_submit_background(cookie: u64, op: slate_xtx::submit::copy::EngineOp, bytes: u64) -> Result<FenceRef> {
+    let index = device_index(cookie).ok_or(Error::NoDevice)?;
+    with_device(index, |bridge, device| {
+        with_submission(bridge, device, |hw, s, sched, _, objects| {
+            slate_xtx::submit::copy::submit_engine_background(sched, s, hw, objects, op, bytes)
+        })?
+    })
+    .ok_or(Error::NoDevice)?
+}
+
+/// BO lists of one device. Touched only with the device's memory lock held.
+struct ListSlot {
+    lists: UnsafeCell<Option<BoLists<KernelSlice<ListHeader>, KernelSlice<BoListEntry>>>>,
+}
+
+// SAFETY: the cell is used only inside with_memory for the same index (memory lock),
+// or by detach after the memory manager of the index is gone.
+unsafe impl Sync for ListSlot {}
+
+static LISTS: [ListSlot; MAX_DEVICES] = [const { ListSlot { lists: UnsafeCell::new(None) } }; MAX_DEVICES];
+
+/// The device's BO lists, created on first use. Call only with the memory lock held.
+fn lists(index: usize) -> Result<&'static mut BoLists<KernelSlice<ListHeader>, KernelSlice<BoListEntry>>> {
+    let slot = LISTS.get(index).ok_or(Error::NoDevice)?;
+    // SAFETY: the caller holds the memory lock of index, which serialises every use.
+    let cell = unsafe { &mut *slot.lists.get() };
+
+    if cell.is_none() {
+        let headers = KernelSlice::<ListHeader>::new(MAX_LISTS)?;
+        let pool = KernelSlice::<BoListEntry>::new(BO_LIST_POOL_ENTRIES)?;
+        *cell = Some(BoLists::new(headers, pool));
+    }
+    cell.as_mut().ok_or(Error::NoDevice)
+}
+
+/// Frees the device's BO lists at remove, after the memory manager is gone.
+pub fn detach(index: usize) {
+    if let Some(slot) = LISTS.get(index) {
+        // SAFETY: memory::detach already ran, so no with_memory reaches this cell.
+        unsafe { *slot.lists.get() = None };
+    }
+}
+
+/// A file closes: its contexts (and their queued jobs) and BO lists go.
+pub fn file_close(cookie: u64, file: u32) {
+    let index = match device_index(cookie) {
+        Some(index) => index,
+        None => return,
+    };
+
+    let _ = with_device(index, |bridge, device| {
+        let mut objects = KernelObjects { pdev: bridge.pdev, release: crate::release };
+        device.contexts.close_file(&mut device.sched, &mut objects, file, &mut |_| {});
+    });
+    let _ = with_memory(index, |_| {
+        if let Ok(lists) = lists(index) {
+            lists.close_file(file);
+        }
+    });
+}
+
+/// Runs a submission ioctl; None when the number belongs to another subsystem.
+pub fn ioctl(cookie: u64, file: u32, drm_file: u64, number: u32, arg: &mut [u8]) -> Option<i32> {
+    let ioctl = AmdgpuIoctl::from_number(number)?;
+    let index = match device_index(cookie) {
+        Some(index) => index,
+        None => return Some(Error::NoDevice.to_errno()),
+    };
+
+    let result = match ioctl {
+        AmdgpuIoctl::Ctx => ctx_ioctl(index, file, drm_file, arg),
+        AmdgpuIoctl::Cs => cs_ioctl(index, cookie, file, drm_file, arg),
+        AmdgpuIoctl::BoList => bo_list_ioctl(index, file, arg),
+        AmdgpuIoctl::WaitCs => wait_cs_ioctl(index, file, arg),
+        AmdgpuIoctl::WaitFences => wait_fences_ioctl(index, file, arg),
+        AmdgpuIoctl::FenceToHandle => fence_to_handle_ioctl(index, file, drm_file, arg),
+        AmdgpuIoctl::Info if slate_xtx::uapi::is_vram_lost_info(ioctl, arg) => vram_lost_info_ioctl(index, arg),
+        _ => return None,
+    };
+
+    Some(match result {
+        Ok(()) => 0,
+        Err(error) => error.to_errno(),
+    })
+}
+
+fn caller(file: u32, drm_file: u64) -> Caller {
+    // SAFETY: drm_file is the calling ioctl's open file.
+    let may_raise_priority = unsafe { slate_xtx_bridge_may_raise_priority(drm_file) } != 0;
+    Caller { file, may_raise_priority }
+}
+
+fn ctx_ioctl(index: usize, file: u32, drm_file: u64, arg: &mut [u8]) -> Result<()> {
+    let caller = caller(file, drm_file);
+    let op = if arg.len() >= 4 { get32(arg, 0) } else { 0 };
+    // SAFETY: reads current->tgid in ioctl process context.
+    let pid = unsafe { slate_xtx_bridge_current_tgid() };
+
+    with_device(index, |bridge, device| {
+        let mut objects = KernelObjects { pdev: bridge.pdev, release: crate::release };
+        ctx::ioctl(&mut device.contexts, &mut device.sched, &mut objects, &caller, arg, &mut NoPstate, &mut |_| {})?;
+        if op == ctx::OP_ALLOC_CTX && arg.len() >= 4 {
+            device.contexts.set_owner_pid(file, get32(arg, 0), pid);
+        }
+        Ok(())
+    })
+    .unwrap_or(Err(Error::NoDevice))
+}
+
+/// AMDGPU_INFO_VRAM_LOST_COUNTER (RC11): returns the live vram_lost counter to Mesa.
+fn vram_lost_info_ioctl(index: usize, arg: &mut [u8]) -> Result<()> {
+    let (pointer, size) = slate_xtx::uapi::info_return_target(arg)?;
+    let count = with_device(index, |_, device| device.contexts.counters.vram_lost).ok_or(Error::NoDevice)?;
+    let bytes = count.to_le_bytes();
+    let copy_len = (size as usize).min(bytes.len());
+
+    if copy_len > 0 {
+        // SAFETY: user pointer copy outside any lock.
+        status(unsafe { slate_xtx_bridge_copy_to_user(pointer, bytes.as_ptr(), copy_len as u64) })?;
+    }
+
+    Ok(())
+}
+
+/// The per-submit buffers, in kernel memory so nothing submit-sized is on the stack.
+struct CsStorage {
+    ibs: KernelSlice<CsIb>,
+    deps: KernelSlice<CsDep>,
+    post: KernelSlice<PostDep>,
+    foreign: KernelSlice<Option<Dependency>>,
+    prepared: KernelSlice<cs::Prepared>,
+    plan: KernelSlice<cs::Plan>,
+}
+
+impl CsStorage {
+    fn new() -> Result<CsStorage> {
+        Ok(CsStorage {
+            ibs: KernelSlice::new(MAX_CS_IBS)?,
+            deps: KernelSlice::new(MAX_CS_DEPS)?,
+            post: KernelSlice::new(cs::MAX_CS_POST_DEPS)?,
+            foreign: KernelSlice::new(FOREIGN_KEEP)?,
+            prepared: KernelSlice::new(1)?,
+            plan: KernelSlice::new(1)?,
+        })
+    }
+
+    fn parts(&mut self) -> (CsBuffers<'_>, &mut cs::Prepared, &mut cs::Plan) {
+        let bufs = CsBuffers {
+            ibs: &mut self.ibs,
+            deps: &mut self.deps,
+            post: &mut self.post,
+            foreign: &mut self.foreign,
+            staged: &mut [],
+        };
+        (bufs, &mut self.prepared[0], &mut self.plan[0])
+    }
+}
+
+/// amdgpu_cs_ioctl: parse, buffers and plan under the memory lock with the device
+/// lock nested for planning and pushing, then the syncobj signals without locks.
+#[inline(never)]
+fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8]) -> Result<()> {
+    let caller = caller(file, drm_file);
+    let mut staged: Option<KernelSlice<u32>>;
+    let mut storage = CsStorage::new()?;
+    let (mut bufs, prepared, plan) = storage.parts();
+    let mut user = KernelUser;
+    let mut sync = KernelSync;
+
+    let parsed = cs::parse(&mut user, &mut sync, drm_file, cookie, arg, &mut bufs)?;
+
+    // The JPEG IBs are copied and checked under the memory lock (parse_cs).
+    staged = jpeg_staging(&parsed, bufs.ibs)?;
+    if let Some(words) = staged.as_mut() {
+        bufs.staged = &mut words[..];
+    }
+
+    let handles = parsed.bo_handles.map(|(count, _)| count).unwrap_or(0) as usize;
+    let mut bos = KernelSlice::<BoListEntry>::new(handles.max(1))?;
+    if let Some((count, pointer)) = parsed.bo_handles {
+        cs::read_bo_handles(&mut user, count, pointer, &mut bos)?;
+    }
+
+    let leader = with_memory(index, |state| -> Result<Option<FenceHold>> {
+        let list_len = match (parsed.bo_handles, parsed.bo_list_handle) {
+            (None, handle) if handle != 0 => lists(index)?.entries(file, handle)?.len(),
+            _ => handles,
+        };
+        let mut entries = KernelSlice::<ReserveEntry>::new(list_len + 1)?;
+        let source = match (parsed.bo_handles, parsed.bo_list_handle) {
+            (Some(_), _) => BoSource::Handles(&bos[..handles]),
+            (None, 0) => BoSource::None,
+            (None, handle) => BoSource::Ids(lists(index)?.entries(file, handle)?),
+        };
+
+        let reservation = cs::prepare_buffers(
+            &mut state.manager,
+            &mut state.bridge,
+            &mut state.fences,
+            FileId(file),
+            &parsed,
+            source,
+            &mut entries,
+            prepared,
+        )?;
+
+        let video = cs::prepare_video(&state.manager, &mut state.bridge, FileId(file), &parsed, &mut bufs, prepared);
+        if let Err(error) = video {
+            state.manager.release(reservation);
+            return Err(error);
+        }
+
+        let submitted = plan_and_push(index, &caller, &parsed, &mut bufs, prepared, plan, &mut state.fences);
+        let result = submitted.and_then(|(submitted, hold)| {
+            cs::attach_submit(
+                &mut state.manager,
+                &mut state.fences,
+                &reservation,
+                &mut entries[..prepared.entries],
+                FileId(file),
+                plan,
+                &submitted,
+            )?;
+            cs::write_cs_out(arg, &submitted);
+            Ok(hold)
+        });
+
+        state.manager.release(reservation);
+        result
+    })
+    .ok_or(Error::NoDevice)??;
+
+    let post = &bufs.post[..parsed.num_post];
+    if !post.is_empty() {
+        let fence = match leader {
+            Some(hold) => hold,
+            None => {
+                let stub = sync.fence_stub();
+                FenceHold::adopt(&sync, stub)?
+            }
+        };
+        syncobj::signal_post_deps(&mut sync, drm_file, post, fence.handle())?;
+    }
+
+    crate::recovery::refresh_watchdog(index);
+    Ok(())
+}
+
+/// Room for the copies of a submit's JPEG IBs, if it has any.
+#[inline(never)]
+fn jpeg_staging(parsed: &cs::CsParsed, ibs: &[CsIb]) -> Result<Option<KernelSlice<u32>>> {
+    match cs::jpeg_staged_dwords(parsed, ibs)? {
+        0 => Ok(None),
+        dwords => KernelSlice::new(dwords).map(Some),
+    }
+}
+
+#[inline(never)]
+/// Plans under the device lock, waits for dependencies beyond the kept ones without
+/// it, then pushes under it again and takes a reference to the leader's dma_fence.
+fn plan_and_push(
+    index: usize,
+    caller: &Caller,
+    parsed: &cs::CsParsed,
+    bufs: &mut CsBuffers<'_>,
+    prepared: &cs::Prepared,
+    plan: &mut cs::Plan,
+    fences: &mut JobFences,
+) -> Result<(cs::Submitted, Option<FenceHold>)> {
+    // User-queue fences on the buffers are no scheduler dependency: CS waits for them on
+    // the CPU first (amdgpu_sync_resv would add them as foreign fences).
+    for fence in prepared.implicit.iter().flatten() {
+        if let Some(result) = crate::userq::fence_wait(index, fence, u64::MAX) {
+            result?;
+        }
+    }
+
+    with_device(index, |bridge, device| {
+        let mut objects = KernelObjects { pdev: bridge.pdev, release: crate::release };
+        cs::plan_submit(&mut device.sched, &mut device.contexts, &mut objects, caller, parsed, bufs, prepared, plan)
+    })
+    .ok_or(Error::NoDevice)??;
+    let plan = &*plan;
+
+    for fence in plan.waits.iter().flatten() {
+        fences.wait(fence, u64::MAX)?;
+    }
+
+    with_device(index, |bridge, device| {
+        let submitted = with_submission(bridge, device, |hw, s, sched, contexts, objects| {
+            let submitted = cs::push_submit(sched, contexts, s, hw, objects, caller, parsed, bufs, prepared, plan)?;
+            let hold = cs::hold_fence(&mut KernelSync, sched, submitted.leader)?;
+            Ok::<_, Error>((submitted, hold))
+        })??;
+
+        // begin_use for jobs on a gated video instance, then end_use arms the idle work.
+        crate::video::begin_use(bridge, device);
+        crate::video::poll(index, device);
+        Ok(submitted)
+    })
+    .ok_or(Error::NoDevice)?
+}
+
+fn get32(arg: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([arg[offset], arg[offset + 1], arg[offset + 2], arg[offset + 3]])
+}
+
+/// amdgpu_bo_list_ioctl: handles are resolved to buffer ids under the memory lock.
+fn bo_list_ioctl(index: usize, file: u32, arg: &mut [u8]) -> Result<()> {
+    if arg.len() < BO_LIST_ARG_BYTES {
+        return Err(Error::InvalidArgument);
+    }
+
+    let (operation, handle, number, info_size) = (get32(arg, 0), get32(arg, 4), get32(arg, 8), get32(arg, 12));
+    let pointer = u64::from_le_bytes([arg[16], arg[17], arg[18], arg[19], arg[20], arg[21], arg[22], arg[23]]);
+
+    let mut entries = match operation {
+        bo_list::OP_CREATE | bo_list::OP_UPDATE => {
+            bo_list::check_user_array(number, info_size)?;
+            let mut entries = KernelSlice::<BoListEntry>::new((number as usize).max(1))?;
+            cs::read_bo_handles(&mut KernelUser, number, pointer, &mut entries)?;
+            Some(entries)
+        }
+        bo_list::OP_DESTROY => None,
+        _ => return Err(Error::InvalidArgument),
+    };
+
+    let out = with_memory(index, |state| -> Result<u32> {
+        let lists = lists(index)?;
+        match entries.as_mut() {
+            Some(entries) => {
+                for entry in entries.iter_mut().take(number as usize) {
+                    let bo = state.manager.lookup(&mut state.bridge, FileId(file), entry.raw_id as u32)?;
+                    entry.raw_id = BoId::to_raw(bo.id);
+                }
+                let list = &entries[..number as usize];
+                if operation == bo_list::OP_CREATE {
+                    lists.create(file, list)
+                } else {
+                    lists.update(file, handle, list).map(|()| handle)
+                }
+            }
+            None => {
+                lists.destroy(file, handle);
+                Ok(0)
+            }
+        }
+    })
+    .ok_or(Error::NoDevice)??;
+
+    arg[..BO_LIST_ARG_BYTES].fill(0);
+    arg[..4].copy_from_slice(&out.to_le_bytes());
+    Ok(())
+}
+
+/// Finds a context's fence under the device lock and holds its dma_fence.
+fn hold_ctx_fence(index: usize, file: u32, fence: cs::UserFence) -> Result<Option<FenceHold>> {
+    with_device(index, |bridge, device| {
+        let mut objects = KernelObjects { pdev: bridge.pdev, release: crate::release };
+        let (ctx_id, engine, seq) = fence;
+        let found = device.contexts.fence(&mut device.sched, &mut objects, file, ctx_id, engine, seq)?;
+        cs::hold_fence(&mut KernelSync, &device.sched, found)
+    })
+    .ok_or(Error::NoDevice)?
+}
+
+fn wait_cs_ioctl(index: usize, file: u32, arg: &mut [u8]) -> Result<()> {
+    let (handle, timeout, engine, ctx_id) = cs::decode_wait_cs(arg)?;
+    let hold = hold_ctx_fence(index, file, (ctx_id, engine, handle))?;
+    let holds = [hold];
+
+    let mut sync = KernelSync;
+    let outcome = cs::wait_holds(&mut sync, &holds, true, cs::deadline(timeout), &mut || poll_device(index))?;
+    if outcome.signaled {
+        cs::fence_status(&mut sync, &holds[0])?;
+    }
+
+    cs::write_wait_cs(arg, outcome.signaled);
+    Ok(())
+}
+
+fn wait_fences_ioctl(index: usize, file: u32, arg: &mut [u8]) -> Result<()> {
+    let (array, count, wait_all, timeout) = cs::decode_wait_fences(arg)?;
+    if count == 0 || count > MAX_WAIT_FENCES {
+        return Err(Error::InvalidArgument);
+    }
+
+    // The user array is read before any lock: a copy may fault on one of our mappings.
+    let mut fences = KernelSlice::<cs::UserFence>::new(count as usize)?;
+    for (position, fence) in fences.iter_mut().enumerate() {
+        *fence = cs::read_user_fence(&mut KernelUser, array, position as u32)?;
+    }
+
+    let mut holds = KernelSlice::<Option<FenceHold>>::new(count as usize)?;
+    for (hold, fence) in holds.iter_mut().zip(fences.iter()) {
+        *hold = hold_ctx_fence(index, file, *fence)?;
+    }
+
+    let mut sync = KernelSync;
+    let outcome = cs::wait_holds(&mut sync, &holds, wait_all, cs::deadline(timeout), &mut || poll_device(index))?;
+
+    cs::write_wait_fences(arg, &outcome);
+    match (wait_all, outcome.first) {
+        (true, _) if outcome.signaled => holds.iter().try_for_each(|hold| cs::fence_status(&mut sync, hold)),
+        (false, Some(first)) => cs::fence_status(&mut sync, &holds[first]),
+        _ => Ok(()),
+    }
+}
+
+fn fence_to_handle_ioctl(index: usize, file: u32, drm_file: u64, arg: &mut [u8]) -> Result<()> {
+    let (fence, what) = cs::decode_fence_to_handle(arg)?;
+    let mut sync = KernelSync;
+
+    let hold = match hold_ctx_fence(index, file, fence)? {
+        Some(hold) => hold,
+        None => {
+            let stub = sync.fence_stub();
+            FenceHold::adopt(&sync, stub)?
+        }
+    };
+
+    let handle = syncobj::fence_to_handle(&mut sync, drm_file, hold.handle(), what)?;
+    cs::write_fence_to_handle(arg, handle);
+    Ok(())
+}

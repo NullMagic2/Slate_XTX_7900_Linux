@@ -1,0 +1,412 @@
+//! Module: slate_xtx::reserve::protect
+//! Purpose: the memory manager's reserve rules: clients per file, VRAM charged to
+//! clients, the scanout window, which buffers eviction may take, and the CS move budget.
+//! Created: 2026-12-09
+//! Ported from: amdgpu_cs.c amdgpu_cs_bo_validate (preferred versus allowed domains by
+//! the move threshold) and ttm_bo.c ttm_bo_evict_first with dmem protection, 7.4-rc6.
+//! Architecture: an impl block on MemoryManager that placement.rs and evict.rs call at
+//! fixed points; it owns no locking. The kernel layer calls the client and scanout
+//! entry points from file open, DRM master changes, the reserve ioctl and display.
+
+use crate::error::{Error, Result};
+use crate::memory::bo::{BoId, BoState, Domain, DOMAIN_VRAM};
+use crate::memory::bridge::MemoryBridge;
+use crate::memory::extents::Chain;
+use crate::memory::fences::FenceOps;
+use crate::memory::manager::{MemoryManager, MemoryStorage};
+use crate::memory::vram::{VM_RESERVED_VRAM, VRAM_PAGE_SHIFT};
+use crate::reserve::dmem::DmemCharge;
+use crate::reserve::ledger::{ClientId, LedgerTotals, ProtectedSet};
+use crate::uapi::file::FileId;
+
+/// Copies on the copy engine, on the background entity while the restore work moves.
+pub(crate) fn engine_copy<B: MemoryBridge>(
+    bridge: &mut B,
+    background: bool,
+    source: u64,
+    destination: u64,
+    bytes: u64,
+) -> Result<crate::submit::fence::FenceRef> {
+    if background {
+        bridge.engine_copy_background(source, destination, bytes)
+    } else {
+        bridge.engine_copy(source, destination, bytes)
+    }
+}
+
+/// What a victim scan may take, decided once per eviction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VictimFilter {
+    protected: ProtectedSet,
+    requester: Option<ClientId>,
+    now_ns: u64,
+}
+
+impl<S: MemoryStorage> MemoryManager<S> {
+    // ---- clients
+
+    /// Ties an open file to the client of process key (its tgid).
+    pub fn attach_client(&mut self, file: FileId, key: u64) -> Result<ClientId> {
+        self.file(file)?;
+
+        let client = self.ledger.client_open(key)?;
+        self.files[file.index()].client = client.to_raw();
+
+        Ok(client)
+    }
+
+    /// Drops a closing file from its client; called by file_close.
+    pub(crate) fn detach_client(&mut self, file: FileId) {
+        let raw = match self.files.get(file.index()) {
+            Some(record) => record.client,
+            None => return,
+        };
+
+        if let Some(client) = ClientId::from_raw(raw) {
+            self.ledger.client_close(client);
+        }
+
+        if let Some(record) = self.files.get_mut(file.index()) {
+            record.client = 0;
+        }
+    }
+
+    /// The live client of process key (tgid), for restores in the owner's context.
+    pub fn client_of_process(&self, key: u64) -> Option<ClientId> {
+        self.ledger.clients().find(|(_, client)| client.key == key).map(|(id, _)| id)
+    }
+
+    /// The client of an open file.
+    pub fn client_of(&self, file: FileId) -> Result<ClientId> {
+        ClientId::from_raw(self.file(file)?.client).ok_or(Error::NoEntry)
+    }
+
+    /// A file took (on) or dropped DRM master: its client counts as desktop meanwhile.
+    pub fn set_master(&mut self, file: FileId, on: bool) -> Result<()> {
+        let client = self.client_of(file)?;
+        self.ledger.set_master(client, on);
+
+        Ok(())
+    }
+
+    /// Registers the file's client as a desktop client (reserve ioctl).
+    pub fn register_desktop(&mut self, file: FileId) -> Result<()> {
+        let client = self.client_of(file)?;
+        self.ledger.register_desktop(client)
+    }
+
+    /// Sets the file's client's application reservation (reserve ioctl); NoSpace when
+    /// admission refuses. Nothing moves either way.
+    pub fn reserve_vram(&mut self, file: FileId, bytes: u64) -> Result<()> {
+        let client = self.client_of(file)?;
+        self.ledger.reserve(client, bytes)
+    }
+
+    /// Changes the reserved VRAM minimum (sysfs or reserve ioctl): InvalidArgument
+    /// below 512 MiB, NoSpace when admission refuses.
+    pub fn set_reserved_vram(&mut self, bytes: u64) -> Result<()> {
+        self.ledger.set_reserved_vram(bytes)
+    }
+
+    /// The ledger's totals and the reservation of one file's client (0 without one).
+    pub fn reserve_totals(&self, file: Option<FileId>) -> (LedgerTotals, u64) {
+        let own = file
+            .and_then(|file| self.client_of(file).ok())
+            .and_then(|client| self.ledger.get(client))
+            .map(|client| client.reserved_pages << VRAM_PAGE_SHIFT)
+            .unwrap_or(0);
+
+        (self.ledger.totals(), own)
+    }
+
+    pub fn ledger(&self) -> &crate::reserve::ledger::Ledger<S::Clients> {
+        &self.ledger
+    }
+
+    pub fn throttle(&self) -> &crate::reserve::throttle::Throttle {
+        &self.throttle
+    }
+
+    pub fn floor(&self) -> &crate::reserve::floor::KernelFloor {
+        &self.floor
+    }
+
+    /// The client the next created buffer belongs to.
+    pub(crate) fn creating_client(&self, file: FileId) -> u16 {
+        self.file(file).map(|record| record.client).unwrap_or(0)
+    }
+
+    // ---- VRAM accounting
+
+    fn window_pages(&self) -> (u64, u64) {
+        (self.floor.window_start >> VRAM_PAGE_SHIFT, self.floor.window_end >> VRAM_PAGE_SHIFT)
+    }
+
+    fn in_window(&self, chain: &Chain) -> bool {
+        let (start, end) = self.window_pages();
+
+        match self.vram.extents().first(chain) {
+            Some((first, _)) => first >= start && first < end,
+            None => false,
+        }
+    }
+
+    /// Page bounds of a VRAM request: ordinary buffers stay above the scanout window,
+    /// a buffer moving in for scanout stays inside it.
+    pub(crate) fn vram_bounds(&self, scanout: bool, low: u64, high: u64) -> (u64, u64) {
+        let (start, end) = self.window_pages();
+
+        if scanout && self.scanout_move {
+            (start, end)
+        } else {
+            (low.max(end), high)
+        }
+    }
+
+    /// Free VRAM ordinary buffers may use: everything but the unused scanout window.
+    pub fn ordinary_free_pages(&self) -> u64 {
+        let (start, end) = self.window_pages();
+        let window_free = (end - start).saturating_sub(self.scanout_pages);
+
+        self.vram.free_pages().saturating_sub(window_free)
+    }
+
+    /// The ledger's admission for a VRAM placement: other clients' unused protection
+    /// is off limits (OutOfMemory, so placement evicts or falls back), then the dmem
+    /// cgroup is charged (NoSpace at its dmem.max, so placement falls back).
+    pub(crate) fn admit_vram<B: MemoryBridge>(
+        &mut self,
+        bridge: &mut B,
+        id: BoId,
+        pages: u64,
+    ) -> Result<Option<DmemCharge>> {
+        let record = &self.bos[id.slot as usize];
+        let client = ClientId::from_raw(record.client);
+
+        // Ordinary buffers leave the page-table headroom and the scanout window alone;
+        // the VRAM manager's own check counts the free window as room.
+        if !(record.scanout && self.scanout_move) {
+            let free = self.ordinary_free_pages().saturating_sub(VM_RESERVED_VRAM >> VRAM_PAGE_SHIFT);
+
+            if !self.ledger.may_place(client, pages, free) {
+                return Err(Error::OutOfMemory);
+            }
+        }
+
+        DmemCharge::charge(bridge, pages << VRAM_PAGE_SHIFT).map_err(|_| Error::NoSpace)
+    }
+
+    /// Counts a record's new VRAM chain for its client and keeps its dmem charge.
+    pub(crate) fn vram_attached(&mut self, id: BoId, charge: Option<DmemCharge>) {
+        let slot = id.slot as usize;
+        let pages = self.bos[slot].vram.pages();
+
+        if self.in_window(&self.bos[slot].vram) {
+            self.scanout_pages += pages;
+        }
+
+        self.ledger.charge(ClientId::from_raw(self.bos[slot].client), pages);
+        self.bos[slot].dmem = charge;
+    }
+
+    /// Uncounts a VRAM chain of id that is about to be freed.
+    pub(crate) fn vram_detached(&mut self, id: BoId, chain: &Chain) {
+        let pages = chain.pages();
+
+        if self.in_window(chain) {
+            self.scanout_pages -= pages;
+        }
+
+        self.ledger.uncharge(ClientId::from_raw(self.bos[id.slot as usize].client), pages);
+    }
+
+    // ---- eviction
+
+    /// System pages for a buffer; an eviction the general allocator cannot serve takes
+    /// cached bounce pages from the emergency pool instead (RS01).
+    pub(crate) fn system_pages<B: MemoryBridge>(
+        &mut self,
+        bridge: &mut B,
+        pages: u64,
+        cached: bool,
+    ) -> Result<crate::memory::bridge::SystemPages> {
+        use crate::memory::bridge::SystemPages;
+
+        match SystemPages::alloc(bridge, pages, cached) {
+            Err(Error::OutOfMemory) if self.evicting && cached => {
+                SystemPages::alloc_reserve(bridge, pages, crate::reserve::pool::ReserveUse::Bounce)
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn victim_filter<B: MemoryBridge>(&self, bridge: &mut B, keep: BoId) -> VictimFilter {
+        let requester = self.bos.get(keep.slot as usize).and_then(|record| ClientId::from_raw(record.client));
+
+        VictimFilter { protected: self.ledger.protected_set(), requester, now_ns: bridge.now_ns() }
+    }
+
+    /// May eviction take the buffer in slot for the requester? Not a protected
+    /// client's buffer (ledger or dmem) unless it is the requester's own, not one that
+    /// moved within the hold interval (RS03, RS07), and not one of running user queues.
+    pub(crate) fn may_evict<B: MemoryBridge>(&self, bridge: &mut B, slot: usize, filter: &VictimFilter) -> bool {
+        let record = &self.bos[slot];
+        let client = ClientId::from_raw(record.client);
+
+        if self.throttle.recently_moved(record.moved_ns, filter.now_ns) {
+            return false;
+        }
+
+        if client.is_some() && client == filter.requester {
+            return true;
+        }
+
+        if filter.protected.contains(client) {
+            return false;
+        }
+
+        if record.dmem.as_ref().is_some_and(|charge| charge.protected(bridge)) {
+            return false;
+        }
+
+        // UQ03: a buffer of a process whose user queues run stays until they are off the
+        // hardware; asking starts that, and a later eviction can take it.
+        !self.user_queues_running(bridge, BoId { slot: slot as u32, generation: record.generation })
+    }
+
+    /// Records a finished eviction: the hold time starts and pressure is on; a buffer
+    /// that left VRAM but prefers it is marked for the restore work, and for its owner's
+    /// context when its VRAM was charged to a dmem cgroup (charged).
+    pub(crate) fn note_evicted<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId, charged: bool) {
+        let now = bridge.now_ns();
+        let slot = id.slot as usize;
+
+        self.bos[slot].moved_ns = now;
+
+        if self.bos[slot].domain != Domain::Vram && self.bos[slot].preferred & DOMAIN_VRAM != 0 {
+            self.bos[slot].evicted = true;
+            self.bos[slot].restore_in_owner = charged;
+            self.restore_armed = true;
+        }
+
+        self.throttle.note_eviction(now);
+    }
+
+    /// Records that every victim was protected or held, so the placement falls back.
+    pub(crate) fn note_refused(&mut self) {
+        self.throttle.stats.refused += 1;
+    }
+
+    /// A new buffer that prefers VRAM but did not get it is pressure too: restore it
+    /// once pressure ends.
+    pub(crate) fn note_created<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) {
+        let slot = id.slot as usize;
+
+        if self.bos[slot].preferred & DOMAIN_VRAM != 0 && self.bos[slot].domain != Domain::Vram {
+            self.bos[slot].evicted = true;
+            self.restore_armed = true;
+            self.throttle.note_pressure(bridge.now_ns());
+        }
+    }
+
+    // ---- CS move budget
+
+    /// Opens a validation: the bytes this submission may move (RS07).
+    pub(crate) fn begin_validate<B: MemoryBridge>(&mut self, bridge: &mut B) -> u64 {
+        let now = bridge.now_ns();
+        let total = self.vram.total_pages() << VRAM_PAGE_SHIFT;
+        let free = self.ordinary_free_pages() << VRAM_PAGE_SHIFT;
+        let threshold = self.throttle.threshold(now, total, free);
+
+        self.validate_limit = self.moved_bytes.saturating_add(threshold);
+        self.moved_bytes
+    }
+
+    /// Closes a validation started when moved_bytes was start.
+    pub(crate) fn end_validate(&mut self, start: u64) {
+        self.throttle.report_moved(self.moved_bytes - start);
+        self.validate_limit = u64::MAX;
+    }
+
+    /// True when validation should leave a buffer in its allowed domain instead of
+    /// moving it to the preferred one: the budget is spent or the buffer is held.
+    pub(crate) fn hold_in_allowed<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) -> bool {
+        let moved_ns = self.bos[id.slot as usize].moved_ns;
+        let held = self.moved_bytes >= self.validate_limit || self.throttle.recently_moved(moved_ns, bridge.now_ns());
+
+        if held {
+            self.throttle.stats.throttled += 1;
+        }
+
+        held
+    }
+
+    /// A move into VRAM finished: the hold time starts and the buffer is no longer
+    /// waiting for restore.
+    pub(crate) fn note_moved_in<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) {
+        let slot = id.slot as usize;
+
+        if self.bos[slot].domain == Domain::Vram && self.bos[slot].evicted {
+            self.bos[slot].evicted = false;
+            self.bos[slot].restore_in_owner = false;
+            self.bos[slot].moved_ns = bridge.now_ns();
+        }
+    }
+
+    // ---- scanout window
+
+    /// Pins a buffer for scanout inside the kernel floor's window, moving it there when
+    /// it lives elsewhere, so a modeset or a re-pin after reset never waits for user
+    /// buffers to leave (RS02). Returns its VRAM byte offset.
+    pub fn pin_scanout<B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        id: BoId,
+    ) -> Result<u64> {
+        let record = self.record(id)?;
+
+        if record.state != BoState::Live || record.imported || record.preferred & DOMAIN_VRAM == 0 {
+            return Err(Error::InvalidArgument);
+        }
+
+        if !(record.scanout && record.domain == Domain::Vram && self.in_window(&record.vram)) {
+            if record.is_pinned() {
+                return Err(Error::Busy);
+            }
+
+            self.bos[id.slot as usize].scanout = true;
+            self.scanout_move = true;
+            let moved = self.move_with::<false, B, F>(bridge, fences, id, Domain::Vram);
+            self.scanout_move = false;
+
+            if let Err(error) = moved {
+                self.bos[id.slot as usize].scanout = false;
+                return Err(error);
+            }
+        }
+
+        let record = &mut self.bos[id.slot as usize];
+        record.pins += 1;
+
+        let first = self.vram.extents().first(&self.bos[id.slot as usize].vram).map(|(first, _)| first);
+        first.map(|first| first << VRAM_PAGE_SHIFT).ok_or(Error::InvalidArgument)
+    }
+
+    /// Drops a scanout pin; the last one lets the buffer move again.
+    pub fn unpin_scanout(&mut self, id: BoId) -> Result<()> {
+        let record = self.record_mut(id)?;
+
+        if !record.scanout || record.pins == 0 {
+            return Err(Error::InvalidArgument);
+        }
+
+        record.pins -= 1;
+
+        if record.pins == 0 {
+            record.scanout = false;
+        }
+
+        Ok(())
+    }
+}

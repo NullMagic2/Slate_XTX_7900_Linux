@@ -1,0 +1,36 @@
+#!/bin/sh
+# Module: packaging.deb.postinst
+# Purpose: Register the DKMS source and build the module for every kernel with headers.
+# Created: 2026-12-10
+# Architecture: dpkg runs this after unpacking. It only builds and installs the module
+# file; nothing is loaded, bound or blacklisted, so the running GPUs are untouched.
+
+set -e
+[ "$1" = configure ] || exit 0
+name=slate-xtx-7900
+version=@VERSION@
+running=$(uname -r)
+
+if ! dkms status -m "$name" -v "$version" | grep -q .; then
+    dkms add -m "$name" -v "$version"
+fi
+built_running=0
+for headers in /lib/modules/*/build; do
+    [ -f "$headers/Makefile" ] || continue
+    kernel=${headers%/build}
+    kernel=${kernel##*/}
+    if dkms build --force -m "$name" -v "$version" -k "$kernel" &&
+       dkms install --force -m "$name" -v "$version" -k "$kernel"; then
+        [ "$kernel" = "$running" ] && built_running=1
+    else
+        echo "Slate XTX 7900: the build for $kernel failed; see /var/lib/dkms/$name/$version/build/make.log" >&2
+        [ "$kernel" = "$running" ] && exit 1
+    fi
+done
+if [ "$built_running" -eq 0 ]; then
+    echo "Slate XTX 7900: install linux-headers-$running, then run: sudo dpkg-reconfigure $name" >&2
+fi
+if command -v udevadm >/dev/null 2>&1 && [ -d /run/udev ]; then
+    udevadm control --reload-rules || true
+fi
+echo 'Slate XTX 7900 is installed but not bound. See /usr/share/doc/slate-xtx-7900/README.Debian.'

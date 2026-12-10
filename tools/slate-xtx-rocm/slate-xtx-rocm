@@ -1,0 +1,59 @@
+#!/bin/bash
+# Module: tools.slate_xtx_rocm
+# Purpose: Run one program with ROCm pointed at Slate's KFD (/dev/slate_kfd) instead of
+# amdgpu's /dev/kfd, in a private mount namespace, as the invoking user.
+# Created: 2026-12-09
+# Architecture: amdgpu owns /dev/kfd and the kfd sysfs class while it drives the other
+# GPUs; ROCm only looks there. Run with sudo: the namespace bind-mounts Slate's device and
+# topology over amdgpu's, then the program runs with the caller's ids. Nothing outside
+# the namespace changes. When Slate took /dev/kfd itself (kfd_name=auto without amdgpu,
+# or kfd_name=kfd) the program simply runs as the caller.
+
+set -euo pipefail
+
+name=slate_kfd
+usage() {
+    echo "usage: sudo slate-xtx-rocm [--name NAME] [--] PROGRAM [ARGUMENTS...]" >&2
+    exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --name) name=${2:?}; shift 2 ;;
+        --) shift; break ;;
+        -h|--help) usage ;;
+        *) break ;;
+    esac
+done
+[[ $# -gt 0 ]] || usage
+
+if [[ $(id -u) -ne 0 || -z "${SUDO_UID:-}" ]]; then
+    echo "error: run through sudo so the program can run as you afterwards" >&2
+    exit 1
+fi
+
+device=/dev/$name
+topology=/sys/devices/virtual/$name/$name
+if [[ ! -e $device && -e /dev/kfd && $name == slate_kfd ]]; then
+    # Slate holds /dev/kfd (no amdgpu KFD on this system): nothing to mount over.
+    exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups -- "$@"
+fi
+for path in "$device" "$topology/topology"; do
+    if [[ ! -e $path ]]; then
+        echo "error: $path is missing; is slate_xtx_7900 bound to the card?" >&2
+        exit 1
+    fi
+done
+
+# The bind targets must exist; without amdgpu, Slate can take the kfd name itself.
+if [[ ! -e /dev/kfd || ! -d /sys/devices/virtual/kfd/kfd ]]; then
+    echo "error: amdgpu's /dev/kfd is absent; load slate_xtx_7900 with kfd_name=auto or kfd instead" >&2
+    exit 1
+fi
+
+exec unshare --mount --propagation private -- /bin/bash -euc '
+    mount --bind "$1" /dev/kfd
+    mount --bind "$2" /sys/devices/virtual/kfd/kfd
+    shift 2
+    exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups -- "$@"
+' slate-xtx-rocm "$device" "$topology" "$@"

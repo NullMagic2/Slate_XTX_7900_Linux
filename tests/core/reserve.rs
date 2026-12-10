@@ -1,0 +1,712 @@
+//! Module: tests::core::reserve
+//! Purpose: unit suite for slate_xtx::reserve: the emergency pool, the kernel floor,
+//! the protected-VRAM ledger, the move throttle, restore, telemetry and the ioctl.
+//! Created: 2026-12-09
+//! Architecture: pure types are tested directly; the manager rules run the real
+//! MemoryManager over the model bridge of support/memory_model.rs, as the memory suite
+//! does. Selected with test.sh core:unit reserve [FILTER]; tests take SERIAL because
+//! owner counters are global.
+
+#[path = "support/memory_model.rs"]
+mod memory_model;
+
+use std::sync::Mutex;
+
+use memory_model::*;
+use slate_xtx::error::Error;
+use slate_xtx::memory::bo::{create, BoId, Domain, DOMAIN_GTT, DOMAIN_VRAM};
+use slate_xtx::memory::fences::Usage;
+use slate_xtx::memory::layout::KernelVram;
+use slate_xtx::memory::manager::{MemoryConfig, MemoryManager, ReserveEntry};
+use slate_xtx::memory::placement::CreateRequest;
+use slate_xtx::owners::{live_count, OwnerKind};
+use slate_xtx::reserve::floor::{KernelFloor, SCANOUT_SURFACE_BYTES, SCANOUT_WINDOW_BYTES};
+use slate_xtx::reserve::ledger::{Client, Ledger, MIB, MIN_RESERVED_VRAM_MB};
+use slate_xtx::reserve::pool::{reserve_pages, EmergencyPool, ReserveUse, DEFAULT_RESERVE_MB, PAGES_PER_MIB};
+use slate_xtx::reserve::restore::RESTORE_BATCH_BYTES;
+use slate_xtx::reserve::telemetry::{write_attribute, write_clients, Attribute, Snapshot};
+use slate_xtx::reserve::throttle::{Throttle, ACCUM_US_UPPER_BOUND, CALM_NS, LOG2_MAX_MBPS, MOVE_INTERVAL_NS};
+use slate_xtx::uapi::file::FileId;
+use slate_xtx::uapi::reserve::{handle, op, privilege, RESERVE_ARGS_BYTES};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+const GIB: u64 = 1 << 30;
+const SECOND: u64 = 1_000_000_000;
+/// Model time starts here, so a move at "now" never reads as "never moved" (0).
+const START_NS: u64 = 10 * SECOND;
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn request(size: u64, domains: u32) -> CreateRequest {
+    CreateRequest { size, alignment: 0, domains, flags: create::VRAM_CLEARED }
+}
+
+/// A model manager with a reserved VRAM minimum and a kernel floor.
+fn manager_with(reserved_vram: u64, floor: KernelFloor) -> (Manager, ModelBridge, ModelFences) {
+    let config = MemoryConfig { reserved_vram, floor, ..config(&RESERVED) };
+    let manager = MemoryManager::new(parts(256, 4096), &config).unwrap();
+    let bridge = ModelBridge { now_ns: START_NS, ..ModelBridge::new() };
+
+    (manager, bridge, ModelFences::default())
+}
+
+/// Opens a file for process key.
+fn open(manager: &mut Manager, bridge: &mut ModelBridge, key: u64) -> FileId {
+    let file = manager.file_open(bridge, 0xf000 + key).unwrap();
+    manager.attach_client(file, key).unwrap();
+
+    file
+}
+
+fn domain(manager: &Manager, id: BoId) -> Domain {
+    manager.bo_ref(id).unwrap().placement().domain
+}
+
+fn ledger(vram: u64, kernel: u64, reserved: u64) -> Ledger<Vec<Client>> {
+    Ledger::new(vec![Client::default(); 8], vram, kernel, reserved).unwrap()
+}
+
+fn validate(manager: &mut Manager, bridge: &mut ModelBridge, fences: &mut ModelFences, id: BoId) {
+    let entries = [ReserveEntry { bo: manager.bo_ref(id).unwrap(), usage: Usage::Read }];
+    let reservation = manager.reserve(&entries).unwrap();
+    manager.validate(bridge, fences, &reservation, &entries).unwrap();
+    manager.release(reservation);
+}
+
+// ---- emergency pool (RS01)
+
+#[test]
+fn pool_quotas_split_the_target_and_a_full_budget_takes_nothing() {
+    let target = reserve_pages(DEFAULT_RESERVE_MB);
+    let mut pool = EmergencyPool::new(vec![0u64; target as usize], target).unwrap();
+    let fresh: Vec<u64> = (1..=target).collect();
+
+    assert_eq!(pool.refill(&fresh), target as usize);
+    let stats = pool.stats();
+    assert_eq!(stats.budgets.iter().map(|budget| budget.quota).sum::<u64>(), target);
+    assert_eq!(stats.budgets[ReserveUse::Recovery.index()].quota, 36 * PAGES_PER_MIB);
+    assert_eq!(stats.budgets[ReserveUse::Bounce.index()].quota, 30 * PAGES_PER_MIB);
+
+    // A coredump may hold its 15 MiB, not a page more; the refusal takes nothing.
+    let quota = stats.budgets[ReserveUse::Coredump.index()].quota as usize;
+    let mut pages = vec![0u64; quota];
+    let grant = pool.take(ReserveUse::Coredump, &mut pages).unwrap();
+    assert_eq!(pool.take(ReserveUse::Coredump, &mut [0u64; 1]), Err(Error::OutOfMemory));
+    assert_eq!(pool.available(), target - quota as u64);
+    assert_eq!(pool.stats().budgets[ReserveUse::Coredump.index()].failures, 1);
+
+    // Recovery still has its own pages while coredumps are exhausted.
+    let recovery = pool.take(ReserveUse::Recovery, &mut [0u64; 16]).unwrap();
+    pool.consume(recovery);
+    pool.give(grant, &pages).unwrap();
+    assert_eq!(pool.held(), 0);
+    assert_eq!(pool.deficit(), 16);
+}
+
+#[test]
+fn pool_refill_replaces_only_consumed_pages_and_parameters_are_clamped() {
+    let mut pool = EmergencyPool::new(vec![0u64; 64], 64).unwrap();
+    pool.refill(&(100..164).collect::<Vec<u64>>());
+
+    let mut pages = [0u64; 10];
+    let grant = pool.take(ReserveUse::Recovery, &mut pages).unwrap();
+    assert_eq!(pool.deficit(), 0, "lent pages are not missing");
+
+    // Four come back, six stay with their user: the refill adds six and frees the rest.
+    pool.give(grant, &pages[..4]).unwrap();
+    assert_eq!(pool.deficit(), 6);
+    assert_eq!(pool.refill(&[1, 2, 3, 4, 5, 6, 7, 8]), 6);
+    assert_eq!(pool.available(), 64);
+    assert_eq!(pool.stats().budgets[ReserveUse::Recovery.index()].consumed, 6);
+
+    // A refill failure is counted; nothing panics.
+    pool.note_refill_failure();
+    assert_eq!(pool.stats().refill_failures, 1);
+
+    assert_eq!(reserve_pages(1), 16 * PAGES_PER_MIB);
+    assert_eq!(reserve_pages(1 << 20), 1024 * PAGES_PER_MIB);
+    assert!(EmergencyPool::new(vec![0u64; 8], 16).is_err());
+}
+
+#[test]
+fn an_eviction_the_allocator_cannot_serve_takes_bounce_pages() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let file = open(&mut manager, &mut bridge, 1);
+    let size = 24 * MIB;
+
+    let (old, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM | DOMAIN_GTT)).unwrap();
+    let (_, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM | DOMAIN_GTT)).unwrap();
+
+    // System memory is exhausted; only the reserve's bounce budget can take the victim.
+    bridge.fail_pages = true;
+    bridge.reserve_pages = size / PAGE;
+    let (new, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM)).unwrap();
+
+    assert_eq!(domain(&manager, new), Domain::Vram);
+    assert_eq!(domain(&manager, old), Domain::Gtt);
+    assert_eq!(bridge.reserve_taken, vec![(ReserveUse::Bounce, size / PAGE)]);
+
+    // Outside an eviction the reserve is never used: a GTT buffer just fails.
+    assert!(manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_GTT)).is_err());
+
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+const PAGE: u64 = 4096;
+
+// ---- kernel floor (RS02)
+
+#[test]
+fn floor_has_a_window_for_every_pipe_and_shrinks_on_small_cards() {
+    let mut layout = KernelVram::new(24 * GIB, 24 * GIB, None).unwrap();
+    layout.reserve(64 * MIB, 1 << 20).unwrap();
+    let floor = KernelFloor::plan(&layout, 24 * GIB).unwrap();
+
+    assert_eq!(floor.window(), SCANOUT_WINDOW_BYTES);
+    assert_eq!(floor.window_start % (2 * MIB), 0);
+    assert!(floor.kernel_ranges >= 64 * MIB && floor.kernel_ranges < 66 * MIB, "ranges plus alignment");
+    assert!(!floor.shrunk);
+    assert_eq!(floor.total(), floor.firmware + floor.kernel_ranges + SCANOUT_WINDOW_BYTES + 8 * MIB);
+
+    // A 1 GiB card keeps the floor under 1/16 of VRAM by shrinking the window.
+    let small = KernelVram::new(GIB, 256 * MIB, None).unwrap();
+    let floor = KernelFloor::plan(&small, GIB).unwrap();
+    assert!(floor.shrunk);
+    assert!(floor.window() >= SCANOUT_SURFACE_BYTES);
+    assert!(floor.window() < SCANOUT_WINDOW_BYTES);
+}
+
+#[test]
+fn ordinary_buffers_stay_out_of_the_scanout_window_and_pins_land_in_it() {
+    let _guard = serial();
+    let floor = KernelFloor { window_start: 2 * MIB, window_end: 10 * MIB, ..KernelFloor::default() };
+    let (mut manager, mut bridge, mut fences) = manager_with(0, floor);
+    let file = open(&mut manager, &mut bridge, 1);
+
+    // Fill VRAM with ordinary buffers; none may touch [2 MiB, 10 MiB).
+    let mut held = Vec::new();
+    while manager.evictions() == 0 {
+        let (id, _) = manager.create(&mut bridge, &mut fences, file, &request(2 * MIB, DOMAIN_VRAM)).unwrap();
+        held.push(id);
+    }
+    for id in held.iter().filter(|id| domain(&manager, **id) == Domain::Vram) {
+        let offset = manager.bo_ref(*id).unwrap().placement().offset;
+        assert!(offset >= 10 * MIB || offset + 2 * MIB <= 2 * MIB, "buffer at {offset:#x} in the window");
+    }
+
+    // VRAM is full of user buffers, yet a scanout pin still finds its place.
+    let created = manager.create(&mut bridge, &mut fences, file, &request(4 * MIB, DOMAIN_VRAM | DOMAIN_GTT));
+    let (surface, _) = created.unwrap_or_else(|error| panic!("surface: {error:?}, {} held", held.len()));
+    let offset = manager.pin_scanout(&mut bridge, &mut fences, surface).unwrap();
+    assert!((2 * MIB..10 * MIB).contains(&offset));
+    assert_eq!(domain(&manager, surface), Domain::Vram);
+    assert!(manager.bo_ref(surface).unwrap().placement().contiguous);
+
+    manager.unpin_scanout(surface).unwrap();
+    assert_eq!(manager.unpin_scanout(surface), Err(Error::InvalidArgument));
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+// ---- ledger and admission (RS03, RS04, RS05)
+
+#[test]
+fn an_app_reservation_is_counted_once() {
+    let mut ledger = ledger(24 * GIB, 200 * MIB, 2 * GIB);
+    let app = ledger.client_open(42).unwrap();
+
+    ledger.reserve(app, 4 * GIB).unwrap();
+    ledger.reserve(app, 4 * GIB).unwrap();
+    let totals = ledger.totals();
+
+    assert_eq!(totals.app_reserved, 4 * GIB, "asking twice does not double count");
+    assert_eq!(totals.protected_total, 6 * GIB, "the reported floor rises by 4 GiB, not 8");
+    assert_eq!(totals.desktop_floor, 2 * GIB - 200 * MIB);
+
+    // A second file of the same process is the same client; closing both releases it.
+    let again = ledger.client_open(42).unwrap();
+    assert_eq!(again, app);
+    ledger.client_close(app);
+    assert_eq!(ledger.totals().app_reserved, 4 * GIB);
+    ledger.client_close(app);
+    assert_eq!(ledger.totals().app_reserved, 0);
+}
+
+#[test]
+fn admission_refuses_what_does_not_fit_and_changes_nothing() {
+    let mut ledger = ledger(24 * GIB, 200 * MIB, 2 * GIB);
+    let app = ledger.client_open(7).unwrap();
+    ledger.reserve(app, 20 * GIB).unwrap();
+    let before = ledger.totals();
+
+    assert_eq!(ledger.reserve(app, 23 * GIB), Err(Error::NoSpace));
+    assert_eq!(ledger.set_reserved_vram(5 * GIB), Err(Error::NoSpace));
+    assert_eq!(ledger.set_reserved_vram((MIN_RESERVED_VRAM_MB - 1) * MIB), Err(Error::InvalidArgument));
+    assert_eq!(ledger.totals(), before);
+
+    // Exactly full is allowed; the minimum itself is allowed.
+    ledger.set_reserved_vram(4 * GIB).unwrap();
+    ledger.set_reserved_vram(MIN_RESERVED_VRAM_MB * MIB).unwrap();
+    assert_eq!(ledger.totals().reserved_vram, 512 * MIB);
+    assert!(Ledger::new(vec![Client::default(); 4], GIB, 0, 2 * GIB).is_err());
+}
+
+#[test]
+fn desktop_buffers_are_never_evicted_for_a_background_app() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let app = open(&mut manager, &mut bridge, 2);
+    let other = open(&mut manager, &mut bridge, 3);
+    manager.set_master(desktop, true).unwrap();
+
+    let (frame, _) = manager.create(&mut bridge, &mut fences, desktop, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+    let (big, _) = manager.create(&mut bridge, &mut fences, other, &request(30 * MIB, DOMAIN_VRAM)).unwrap();
+    let pin = manager.pin_for_job(&manager.bo_ref(big).unwrap()).unwrap();
+
+    // The only unpinned buffer in VRAM is the compositor's: the app falls back to GTT.
+    let (hog, _) = manager.create(&mut bridge, &mut fences, app, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, hog), Domain::Gtt);
+    assert_eq!(domain(&manager, frame), Domain::Vram);
+    assert!(manager.throttle().stats.refused >= 1);
+
+    // Without DRM master the same buffer is ordinary and goes first. The app still
+    // lands in GTT: the reserved minimum stays held back with no compositor at all.
+    manager.set_master(desktop, false).unwrap();
+    let (next, _) = manager.create(&mut bridge, &mut fences, app, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, frame), Domain::Gtt);
+    assert_eq!(domain(&manager, next), Domain::Gtt);
+    assert!(manager.ordinary_free_pages() * PAGE >= 20 * MIB);
+
+    manager.unpin_job(&mut bridge, &mut fences, pin);
+    for file in [desktop, app, other] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn unused_reservations_are_kept_free_and_the_owner_gets_them() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let reserving = open(&mut manager, &mut bridge, 1);
+    let background = open(&mut manager, &mut bridge, 2);
+    manager.reserve_vram(reserving, 24 * MIB).unwrap();
+
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (id, _) = manager.create(&mut bridge, &mut fences, background, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+        ids.push(id);
+        bridge.now_ns += 2 * SECOND;
+    }
+    let background_vram = ids.iter().filter(|id| domain(&manager, **id) == Domain::Vram).count() as u64 * 16 * MIB;
+    let free = manager.ordinary_free_pages() * PAGE;
+    assert!(free >= 24 * MIB, "the reservation stays free ({free} bytes)");
+    assert!(background_vram <= 32 * MIB);
+
+    let (own, _) = manager.create(&mut bridge, &mut fences, reserving, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, own), Domain::Vram);
+    let (totals, mine) = manager.reserve_totals(Some(reserving));
+    assert_eq!(mine, 24 * MIB);
+    assert_eq!(totals.protected_unused, 0);
+
+    manager.file_close(&mut bridge, &mut fences, reserving);
+    manager.file_close(&mut bridge, &mut fences, background);
+}
+
+#[test]
+fn dmem_protection_spares_victims_and_a_dmem_limit_falls_back_to_gtt() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    bridge.dmem = true;
+    let first = open(&mut manager, &mut bridge, 1);
+    let second = open(&mut manager, &mut bridge, 2);
+
+    let (kept, _) = manager.create(&mut bridge, &mut fences, first, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    let charge = *bridge.dmem_charges.keys().max().unwrap();
+    bridge.dmem_protected.push(charge);
+    let (_, _) = manager.create(&mut bridge, &mut fences, second, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    let (third, _) = manager.create(&mut bridge, &mut fences, second, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+
+    assert_eq!(domain(&manager, kept), Domain::Vram, "a cgroup under dmem.min keeps its buffers");
+    assert_eq!(domain(&manager, third), Domain::Vram);
+
+    // At dmem.max new VRAM placements are refused, so the buffer lands in GTT.
+    bridge.dmem_limit = Some(bridge.dmem_charges.values().sum());
+    let (capped, _) = manager.create(&mut bridge, &mut fences, second, &request(PAGE, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, capped), Domain::Gtt);
+
+    // Freeing the buffer drops its charge with its VRAM.
+    let live = live_count(OwnerKind::DmemCharge);
+    manager.gem_released(&mut bridge, &mut fences, kept);
+    manager.reap(&mut bridge, &mut fences);
+    assert_eq!(live_count(OwnerKind::DmemCharge), live - 1, "the charge goes with the backing");
+
+    manager.file_close(&mut bridge, &mut fences, first);
+    manager.file_close(&mut bridge, &mut fences, second);
+}
+
+// ---- anti-thrash (RS07)
+
+#[test]
+fn move_threshold_follows_upstream_credit() {
+    let mut throttle = Throttle::default();
+    let bound = (ACCUM_US_UPPER_BOUND as u64) << LOG2_MAX_MBPS;
+
+    // VRAM full: credit is time only, capped at 200 ms worth.
+    assert_eq!(throttle.threshold(START_NS, 24 * GIB, 0), bound);
+    throttle.report_moved(bound);
+    assert_eq!(throttle.threshold(START_NS, 24 * GIB, 0), 0, "spent credit blocks optional moves");
+    assert_eq!(throttle.threshold(START_NS + 100_000_000, 24 * GIB, 0), bound / 2);
+
+    // A mostly free VRAM may fill a quarter of its free space at once.
+    let mut fresh = Throttle::default();
+    assert_eq!(fresh.threshold(START_NS, 24 * GIB, 8 * GIB), 2 * GIB);
+}
+
+#[test]
+fn an_evicted_buffer_stays_in_gtt_for_the_hold_interval() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let file = open(&mut manager, &mut bridge, 1);
+    let size = 24 * MIB;
+
+    let (victim, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM)).unwrap();
+    let (other, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM)).unwrap();
+    let (_, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, victim), Domain::Gtt);
+
+    // A submission right after the eviction leaves it where it is (no ping-pong).
+    validate(&mut manager, &mut bridge, &mut fences, victim);
+    assert_eq!(domain(&manager, victim), Domain::Gtt);
+    assert_eq!(manager.throttle().stats.throttled, 1);
+
+    // The buffer it would have pushed out was not moved either.
+    assert_eq!(domain(&manager, other), Domain::Vram);
+    assert_eq!(manager.throttle().stats.evictions, 1);
+
+    // After the interval, with room, the next submission brings it back.
+    bridge.now_ns += MOVE_INTERVAL_NS;
+    manager.set_placement(other, DOMAIN_GTT as u64).unwrap();
+    validate(&mut manager, &mut bridge, &mut fences, other);
+    validate(&mut manager, &mut bridge, &mut fences, victim);
+    assert_eq!(domain(&manager, victim), Domain::Vram);
+
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn a_buffer_moved_within_the_interval_is_not_a_victim() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let file = open(&mut manager, &mut bridge, 1);
+    let size = 24 * MIB;
+
+    let (first, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM)).unwrap();
+    let (second, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM)).unwrap();
+    let (third, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, first), Domain::Gtt);
+
+    // first comes back after its hold; at once the others may not push it out again.
+    bridge.now_ns += MOVE_INTERVAL_NS;
+    manager.set_placement(third, DOMAIN_GTT as u64).unwrap();
+    validate(&mut manager, &mut bridge, &mut fences, third);
+    validate(&mut manager, &mut bridge, &mut fences, first);
+    assert_eq!(domain(&manager, first), Domain::Vram);
+
+    manager.set_placement(third, DOMAIN_VRAM as u64).unwrap();
+    bridge.now_ns += MOVE_INTERVAL_NS;
+    validate(&mut manager, &mut bridge, &mut fences, third);
+    assert_eq!(domain(&manager, first), Domain::Vram, "moved within the interval: spared");
+    assert_eq!(domain(&manager, second), Domain::Gtt, "the other buffer went instead");
+
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+// ---- restore (RS08)
+
+#[test]
+fn buffers_come_back_once_pressure_ends_protected_first() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+    let game = open(&mut manager, &mut bridge, 2);
+    let hog = open(&mut manager, &mut bridge, 3);
+    manager.reserve_vram(game, 8 * MIB).unwrap();
+
+    let (texture, _) = manager.create(&mut bridge, &mut fences, app, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    let (level, _) = manager.create(&mut bridge, &mut fences, game, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    // The game is over its reservation while the hog fills VRAM, so both may go.
+    manager.reserve_vram(game, 0).unwrap();
+    let (fill, _) = manager.create(&mut bridge, &mut fences, hog, &request(48 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, texture), Domain::Gtt);
+    assert_eq!(domain(&manager, level), Domain::Gtt);
+    assert!(manager.restore_wanted());
+
+    // Under pressure nothing moves.
+    assert_eq!(manager.restore_tick(&mut bridge, &mut fences).moved_buffers, 0);
+
+    // The hog exits; after the calm period the game (protected again) comes back first.
+    manager.gem_released(&mut bridge, &mut fences, fill);
+    manager.reap(&mut bridge, &mut fences);
+    manager.reserve_vram(game, 8 * MIB).unwrap();
+    bridge.now_ns += CALM_NS;
+
+    let outcome = manager.restore_tick(&mut bridge, &mut fences);
+    assert!(outcome.moved_bytes <= RESTORE_BATCH_BYTES);
+    assert_eq!(domain(&manager, level), Domain::Vram);
+    assert_eq!(manager.throttle().stats.restores, outcome.moved_buffers as u64);
+
+    while manager.restore_wanted() {
+        bridge.now_ns += SECOND;
+        manager.restore_tick(&mut bridge, &mut fences);
+    }
+    assert_eq!(domain(&manager, texture), Domain::Vram);
+
+    for file in [app, game, hog] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+// ---- telemetry and the ioctl (RS06, RS04)
+
+fn ioctl(
+    manager: &mut Manager,
+    file: FileId,
+    privileges: u32,
+    operation: u32,
+    bytes: u64,
+) -> (Result<(), Error>, [u64; 6]) {
+    let mut args = [0u8; RESERVE_ARGS_BYTES];
+    args[0..4].copy_from_slice(&operation.to_le_bytes());
+    args[8..16].copy_from_slice(&bytes.to_le_bytes());
+
+    let result = handle(manager, file, privileges, &mut args);
+    let mut out = [0u64; 6];
+    for (index, value) in out.iter_mut().enumerate() {
+        *value = u64::from_le_bytes(args[16 + index * 8..24 + index * 8].try_into().unwrap());
+    }
+
+    (result, out)
+}
+
+fn text(attribute: Attribute, snapshot: &Snapshot) -> String {
+    let mut out = String::new();
+    write_attribute(&mut out, attribute, snapshot).unwrap();
+    out
+}
+
+#[test]
+fn ioctl_and_sysfs_report_the_ledger_after_each_step() {
+    let _guard = serial();
+    let floor = KernelFloor { firmware: 2 * MIB, ..KernelFloor::default() };
+    let (mut manager, mut bridge, mut fences) = manager_with(16 * MIB, floor);
+    let game = open(&mut manager, &mut bridge, 77);
+
+    let (result, before) = ioctl(&mut manager, game, 0, op::QUERY, 0);
+    result.unwrap();
+    assert_eq!(before, [VRAM_BYTES, 2 * MIB, 16 * MIB, 0, 16 * MIB, 0]);
+
+    let (result, after) = ioctl(&mut manager, game, 0, op::SET_APP, 4 * MIB);
+    result.unwrap();
+    assert_eq!(after[3], 4 * MIB);
+    assert_eq!(after[4], 20 * MIB, "protected total rises by the reservation once");
+    assert_eq!(after[5], 4 * MIB);
+
+    // Refusals still report the figures; privileged operations check privileges.
+    let (result, refused) = ioctl(&mut manager, game, 0, op::SET_APP, VRAM_BYTES);
+    assert_eq!(result, Err(Error::NoSpace));
+    assert_eq!(refused, after);
+    assert_eq!(ioctl(&mut manager, game, 0, op::REGISTER_DESKTOP, 0).0, Err(Error::PermissionDenied));
+    assert_eq!(ioctl(&mut manager, game, privilege::MASTER, op::SET_RESERVED_VRAM, GIB).0, Err(Error::NotPermitted));
+    assert_eq!(
+        ioctl(&mut manager, game, privilege::SYS_ADMIN, op::SET_RESERVED_VRAM, 256 * MIB).0,
+        Err(Error::InvalidArgument)
+    );
+    ioctl(&mut manager, game, privilege::MASTER, op::REGISTER_DESKTOP, 0).0.unwrap();
+    assert_eq!(ioctl(&mut manager, game, 0, 9, 0).0, Err(Error::InvalidArgument));
+
+    let (totals, _) = manager.reserve_totals(None);
+    let snapshot = Snapshot { totals, floor, ..Snapshot::default() };
+    assert_eq!(text(Attribute::AppReservedMb, &snapshot), "4\n");
+    assert_eq!(text(Attribute::ReservedVramMb, &snapshot), "16\n");
+    assert_eq!(text(Attribute::ProtectedTotalMb, &snapshot), "20\n");
+    assert_eq!(text(Attribute::KernelFloorMb, &snapshot), "2\n");
+
+    let mut clients = String::new();
+    write_clients(&mut clients, manager.ledger()).unwrap();
+    assert_eq!(clients.lines().nth(1).unwrap(), "77 1 1 4 0 1");
+
+    manager.file_close(&mut bridge, &mut fences, game);
+    let (totals, _) = manager.reserve_totals(None);
+    assert_eq!(totals.app_reserved, 0, "the reservation ends with the process's files");
+}
+
+#[test]
+fn pool_telemetry_counts_kib_and_every_budget() {
+    let mut pool = EmergencyPool::new(vec![0u64; 512], 512).unwrap();
+    pool.refill(&(1..=512).collect::<Vec<u64>>());
+    let grant = pool.take(ReserveUse::Bounce, &mut [0u64; 4]).unwrap();
+    pool.consume(grant);
+
+    let snapshot = Snapshot { pool: pool.stats(), ..Snapshot::default() };
+    assert_eq!(text(Attribute::ReserveSysramMb, &snapshot), "2\n");
+    assert_eq!(text(Attribute::ReservePoolUsedKb, &snapshot), "16\n");
+
+    let table = text(Attribute::ReservePool, &snapshot);
+    assert_eq!(table.lines().count(), 1 + ReserveUse::ALL.len() + 2);
+    assert!(table.contains("fences reserved=0 available=0"));
+    assert!(table.contains("bounce 640 0 16 0 16"));
+
+    for (index, attribute) in Attribute::ALL.iter().enumerate() {
+        assert_eq!(Attribute::from_index(index as u32), Some(*attribute));
+    }
+}
+
+// ---- values mirrored in C
+
+fn read(relative: &str) -> String {
+    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)).unwrap()
+}
+
+#[test]
+fn ioctl_layout_and_sysfs_names_match_the_bridge() {
+    let header = read("kernel/uapi/drm/slate_xtx_drm.h");
+    let bridge = read("kernel/reserve_bridge.c");
+
+    assert!(header.contains(&format!("#define DRM_SLATE_XTX_RESERVE {:#x}", slate_xtx::uapi::reserve::RESERVE_IOCTL)));
+    assert!(header.contains(&format!("#define SLATE_XTX_RESERVE_OP_SET_APP {}", op::SET_APP)));
+    assert!(header.contains(&format!("#define SLATE_XTX_RESERVE_OP_REGISTER_DESKTOP {}", op::REGISTER_DESKTOP)));
+    assert!(header.contains(&format!("#define SLATE_XTX_RESERVE_OP_SET_RESERVED_VRAM {}", op::SET_RESERVED_VRAM)));
+
+    // Two 32-bit fields, then eight 64-bit ones.
+    let fields = header.split("struct drm_slate_xtx_reserve {").nth(1).unwrap().split("};").next().unwrap();
+    let bytes: usize = fields
+        .lines()
+        .map(|line| {
+            if line.contains("__u64") {
+                8
+            } else if line.contains("__u32") {
+                4
+            } else {
+                0
+            }
+        })
+        .sum();
+    assert_eq!(bytes, RESERVE_ARGS_BYTES);
+
+    // The attribute table lists the files in the order of telemetry::Attribute.
+    let table = bridge.split("slate_xtx_reserve_attrs[] = {").nth(1).unwrap();
+    for (index, attribute) in Attribute::ALL.iter().enumerate() {
+        let line = table.lines().nth(index + 1).unwrap();
+        assert!(line.contains(&format!("slate_xtx_attr_{}.", attribute.name())), "{} out of order", attribute.name());
+    }
+
+    assert!(bridge
+        .contains(&format!("slate_xtx_reserved_vram_mb = {};", slate_xtx::reserve::ledger::DEFAULT_RESERVED_VRAM_MB)));
+    assert!(bridge.contains(&format!("slate_xtx_reserve_sysram_mb = {};", DEFAULT_RESERVE_MB)));
+    assert!(bridge.contains(&format!("SLATE_XTX_PRIVILEGE_MASTER (1u << {})", privilege::MASTER.trailing_zeros())));
+    assert!(
+        bridge.contains(&format!("SLATE_XTX_PRIVILEGE_SYS_ADMIN (1u << {})", privilege::SYS_ADMIN.trailing_zeros()))
+    );
+}
+
+// ---- round two: loans in steps, owner-context restore, background copies
+
+#[test]
+fn a_grant_grows_in_steps_and_returns_pages_early() {
+    let mut pool = EmergencyPool::new(vec![0u64; 256], 256).unwrap();
+    pool.refill(&(1..=256).collect::<Vec<u64>>());
+
+    let mut first = [0u64; 16];
+    let mut grant = pool.take(ReserveUse::Coredump, &mut first).unwrap();
+    pool.take_more(&mut grant, &mut [0u64; 16]).unwrap();
+    assert_eq!(grant.count(), 32);
+    assert_eq!(pool.held(), 32);
+
+    // A step past the quota (40 pages of 256) fails and the grant stays as it was.
+    assert_eq!(pool.take_more(&mut grant, &mut [0u64; 16]), Err(Error::OutOfMemory));
+    assert_eq!(grant.count(), 32);
+
+    pool.return_pages(&mut grant, &first).unwrap();
+    assert_eq!(grant.count(), 16);
+    assert_eq!(pool.held(), 16);
+    assert_eq!(pool.return_pages(&mut grant, &[0u64; 17]), Err(Error::InvalidArgument));
+
+    pool.consume(grant);
+    assert_eq!(pool.deficit(), 16, "pages never returned are refilled");
+}
+
+#[test]
+fn dmem_charged_buffers_come_back_only_in_their_owners_context() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    bridge.dmem = true;
+    bridge.engine = true;
+    let app = open(&mut manager, &mut bridge, 1);
+    let hog = open(&mut manager, &mut bridge, 2);
+
+    let (texture, _) = manager.create(&mut bridge, &mut fences, app, &request(2 * MIB, DOMAIN_VRAM)).unwrap();
+    // The model GART is 4 MiB, so the engine moves a small buffer; 2 + 52 MiB overfills.
+    let (fill, _) = manager.create(&mut bridge, &mut fences, hog, &request(52 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, texture), Domain::Gtt);
+
+    fences.completed.insert(ENGINE_RING, bridge.engine_jobs);
+    manager.gem_released(&mut bridge, &mut fences, fill);
+    manager.reap(&mut bridge, &mut fences);
+    bridge.now_ns += CALM_NS;
+
+    // The worker leaves it: its charge must land on the app's cgroup, not the worker's.
+    let outcome = manager.restore_tick(&mut bridge, &mut fences);
+    assert_eq!(outcome.moved_buffers, 0);
+    assert!(manager.owner_restore_pending());
+    assert_eq!(domain(&manager, texture), Domain::Gtt);
+
+    // Another process's ioctl does not move it either; the app's own does.
+    let other = manager.client_of(hog).unwrap();
+    manager.restore_for_client(&mut bridge, &mut fences, other);
+    assert_eq!(domain(&manager, texture), Domain::Gtt);
+
+    let owner = manager.client_of_process(1).unwrap();
+    assert_eq!(owner, manager.client_of(app).unwrap());
+    let outcome = manager.restore_for_client(&mut bridge, &mut fences, owner);
+    assert_eq!(outcome.moved_buffers, 1);
+    assert_eq!(domain(&manager, texture), Domain::Vram);
+    assert!(bridge.engine_background_jobs >= 1, "restore copies run on the background entity");
+
+    manager.restore_tick(&mut bridge, &mut fences);
+    assert!(!manager.owner_restore_pending());
+    assert!(!manager.restore_wanted());
+
+    manager.file_close(&mut bridge, &mut fences, app);
+    manager.file_close(&mut bridge, &mut fences, hog);
+}
+
+#[test]
+fn worker_restores_use_the_background_entity_and_evictions_do_not() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    bridge.engine = true;
+    let app = open(&mut manager, &mut bridge, 1);
+    let hog = open(&mut manager, &mut bridge, 2);
+
+    let (texture, _) = manager.create(&mut bridge, &mut fences, app, &request(2 * MIB, DOMAIN_VRAM)).unwrap();
+    // The model GART is 4 MiB, so the engine moves a small buffer; 2 + 52 MiB overfills.
+    let (fill, _) = manager.create(&mut bridge, &mut fences, hog, &request(52 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, texture), Domain::Gtt);
+    assert_eq!(bridge.engine_background_jobs, 0, "evictions use the kernel entity");
+
+    fences.completed.insert(ENGINE_RING, bridge.engine_jobs);
+    manager.gem_released(&mut bridge, &mut fences, fill);
+    manager.reap(&mut bridge, &mut fences);
+    bridge.now_ns += CALM_NS;
+
+    assert_eq!(manager.restore_tick(&mut bridge, &mut fences).moved_buffers, 1);
+    assert_eq!(domain(&manager, texture), Domain::Vram);
+    assert!(bridge.engine_background_jobs >= 1);
+
+    manager.file_close(&mut bridge, &mut fences, app);
+    manager.file_close(&mut bridge, &mut fences, hog);
+}

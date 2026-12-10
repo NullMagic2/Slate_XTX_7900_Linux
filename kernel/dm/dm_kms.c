@@ -1,0 +1,1171 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+/*
+ * Module: kernel.dm.dm_kms
+ * Purpose: the display manager's lifecycle and atomic modesetting: DC and DMUB bring-up,
+ * KMS objects, atomic check with the validation arena, commit, S3 suspend and resume,
+ * and the freeze and replay around a full reset.
+ * Created: 2026-12-09
+ * Ported from: amdgpu_dm.c (amdgpu_dm_init, amdgpu_dm_fini, dm_hw_init, dm_suspend,
+ * dm_resume, amdgpu_dm_commit_zero_streams, dm_gpureset_commit_state,
+ * amdgpu_dm_initialize_drm_device, amdgpu_dm_atomic_check, amdgpu_dm_atomic_commit_tail,
+ * amdgpu_dm_commit_planes) and amdgpu_dm_crtc.c, Linux 7.4-rc6, without PSR, Replay,
+ * HDCP, writeback and CRC capture; MST and colour management have their own files.
+ * Architecture: kms_bridge.c runs the lifecycle steps on dm->wq; DRM calls the atomic
+ * hooks. A reset's freeze sets dm->frozen and commits wait on dm->thaw instead of a
+ * lock being held across the reset (DP05); the frozen copy is owned by Rust.
+ */
+
+#include <linux/slab.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_print.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
+
+#include <drm/drm_framebuffer.h>
+
+#include "dm.h"
+#include "inc/core_types.h"
+#include "modules/inc/mod_freesync.h"
+#include "modules/inc/mod_info_packet.h"
+
+/* amdgpu_device's family and revision constants DC decodes (amd_shared.h). */
+#define SLATE_DM_FAMILY_GC_11_0_0 145
+
+/* Colour LUT sizes: 4096-entry degamma and gamma, 256 for legacy gamma. */
+#define SLATE_DM_COLOR_LUT 4096
+#define SLATE_DM_LEGACY_GAMMA 256
+
+/* Navi 31 reports this many streams; DCN 3.2 has four OTGs. */
+#define SLATE_DM_STREAMS 4
+
+extern const struct cgs_ops slate_dm_cgs_ops;
+
+/* drm_device.dev_private carries the Rust cookie, which also names the manager. */
+static struct slate_dm *slate_dm_of(struct drm_device *drm)
+{
+    return slate_dm_lookup((u64)(uintptr_t)drm->dev_private);
+}
+
+/* amdgpu_dm_init's dc_create, with the facts Rust gathered for DCN 3.2. */
+static int slate_dm_create_dc(struct slate_dm *dm)
+{
+    struct dc_init_data init = { 0 };
+
+    init.asic_id.chip_family = SLATE_DM_FAMILY_GC_11_0_0;
+    init.asic_id.pci_revision_id = dm->setup.revision;
+    init.asic_id.hw_internal_rev = dm->setup.external_rev_id;
+    init.asic_id.chip_id = dm->setup.chip_id;
+    init.asic_id.atombios_base_address = (void *)dm->bios;
+    init.driver = &dm->adev;
+    init.cgs_device = &dm->cgs;
+    init.dce_environment = DCE_ENV_PRODUCTION_DRV;
+    init.num_virtual_links = 1;
+    init.flags.gpu_vm_support = false;
+    init.flags.enable_mipi_converter_optimization = true;
+    init.flags.disable_ips = DMUB_IPS_DISABLE_ALL;
+    init.dcn_reg_offsets = dm->setup.dcn_bases;
+    init.nbio_reg_offsets = dm->setup.nbio_bases;
+    init.clk_reg_offsets = dm->setup.clk_bases;
+
+    dm->dc = dc_create(&init);
+    if (!dm->dc)
+        return -ENODEV;
+
+    /* As amdgpu_dm_init: stutter stays on, the cable id check is skipped. */
+    dm->dc->debug.ignore_cable_id = true;
+    dm->dc->debug.fams2_imm_restore_drr = true;
+
+    return 0;
+}
+
+/* dm_hw_init: DC, then DMUB, then DCN's own init, then hotplug interrupts. Links are
+ * detected once connectors exist (slate_dm_kms_init), as amdgpu_dm does. */
+int slate_dm_hw_init(struct slate_dm *dm)
+{
+    int error;
+
+    mutex_lock(&dm->dc_lock);
+
+    if (!dm->dc) {
+        error = slate_dm_create_dc(dm);
+        if (error)
+            goto out;
+    }
+
+    error = slate_dm_dmub_hw_init(dm);
+    if (error)
+        goto out;
+
+    dc_hardware_init(dm->dc);
+
+    if (!dm->freesync)
+        dm->freesync = mod_freesync_create(dm->dc);
+
+    if (dc_is_dmub_outbox_supported(dm->dc))
+        dc_enable_dmub_outbox(dm->dc);
+
+    dm->hw_ready = true;
+    slate_dm_hpd_init(dm);
+    pr_info("slate_xtx_7900: Display Core v%s initialized on DCN 3.2\n", DC_VER);
+
+out:
+    mutex_unlock(&dm->dc_lock);
+    return error;
+}
+
+/* amdgpu_dm_fini: everything that points into DC goes first, then DMUB's DC side,
+ * then DC itself. DRM was unregistered and shut down before this runs. */
+void slate_dm_hw_fini(struct slate_dm *dm)
+{
+    int index;
+
+    cancel_work_sync(&dm->hotplug_work);
+    slate_dm_audio_fini(dm);
+    /* MST managers talk through DC's AUX engines; they stop while DC is still up. */
+    slate_dm_mst_teardown(dm);
+    mutex_lock(&dm->dc_lock);
+
+    if (dm->dc && dm->hw_ready)
+        slate_dm_irq_suspend(dm);
+
+    dm->hw_ready = false;
+
+    for (index = 0; index < dm->num_connectors; index++) {
+        struct slate_dm_connector *connector = dm->connectors[index];
+
+        if (!connector)
+            continue;
+
+        slate_dm_ddc_fini(connector);
+
+        if (connector->sink)
+            dc_sink_release(connector->sink);
+
+        connector->sink = NULL;
+        connector->link = NULL;
+        connector->dm = NULL;
+    }
+
+    if (dm->freesync)
+        mod_freesync_destroy(dm->freesync);
+
+    dm->freesync = NULL;
+
+    if (dm->dc) {
+        if (dm->dc->ctx->dmub_srv)
+            dc_dmub_srv_destroy(&dm->dc->ctx->dmub_srv);
+
+        dc_destroy(&dm->dc);
+    }
+
+    mutex_unlock(&dm->dc_lock);
+}
+
+/* amdgpu_dm_commit_zero_streams: every stream off, the planes with them. */
+static void slate_dm_commit_zero_streams(struct slate_dm *dm)
+{
+    struct dc_commit_streams_params params = { 0 };
+
+    params.streams = NULL;
+    params.stream_count = 0;
+    params.power_source = DC_POWER_SOURCE_AC;
+
+    if (dc_commit_streams(dm->dc, &params) != DC_OK)
+        drm_warn(dm->drm, "committing zero streams failed\n");
+}
+
+/* dm_suspend before a reset (DP05): copy DC's state, turn every stream off and the
+ * interrupts with them. Commits wait on dm->thaw until replay or device loss. */
+int slate_dm_freeze(struct slate_dm *dm, u64 *copy)
+{
+    struct dc_state *state;
+
+    *copy = 0;
+    mutex_lock(&dm->dc_lock);
+    dm->frozen = true;
+
+    if (!dm->dc || !dm->hw_ready) {
+        mutex_unlock(&dm->dc_lock);
+        return 0;
+    }
+
+    state = dc_state_create_copy(dm->dc->current_state);
+    if (!state) {
+        mutex_unlock(&dm->dc_lock);
+        return -ENOMEM;
+    }
+
+    dc_allow_idle_optimizations(dm->dc, false);
+    slate_dm_commit_zero_streams(dm);
+    slate_dm_irq_suspend(dm);
+    mutex_unlock(&dm->dc_lock);
+
+    *copy = (u64)(uintptr_t)state;
+    return 0;
+}
+
+/* dm_resume after a reset: restart DMUB and DC, commit the frozen streams again with
+ * full updates for their planes (dm_gpureset_commit_state), then thaw. The copy stays
+ * Rust's; Rust frees it once this returns, whatever the result. */
+int slate_dm_replay(struct slate_dm *dm, u64 copy)
+{
+    struct dc_state *state = (struct dc_state *)(uintptr_t)copy;
+    int error = 0;
+    int index;
+
+    mutex_lock(&dm->dc_lock);
+
+    if (!dm->dc || dm->lost)
+        goto thaw;
+
+    error = slate_dm_dmub_hw_init(dm);
+    if (error)
+        goto thaw;
+
+    dc_resume(dm->dc);
+    slate_dm_irq_resume(dm);
+
+    if (state && state->stream_count) {
+        struct dc_commit_streams_params params = { 0 };
+
+        for (index = 0; index < state->stream_count; index++) {
+            int plane;
+
+            state->streams[index]->mode_changed = true;
+
+            for (plane = 0; plane < state->stream_status[index].plane_count; plane++)
+                dc_pipe_update_bits_set_full(&state->stream_status[index].plane_states[plane]->update_bits);
+        }
+
+        params.streams = state->streams;
+        params.stream_count = state->stream_count;
+        params.power_source = DC_POWER_SOURCE_AC;
+
+        if (dc_commit_streams(dm->dc, &params) != DC_OK)
+            error = -EIO;
+
+        for (index = 0; !error && index < state->stream_count; index++) {
+            struct dc_surface_update updates[MAX_SURFACES] = { 0 };
+            struct dc_stream_status *status = &state->stream_status[index];
+            int plane;
+
+            for (plane = 0; plane < status->plane_count && plane < MAX_SURFACES; plane++) {
+                updates[plane].surface = status->plane_states[plane];
+                updates[plane].surface->force_full_update = true;
+            }
+
+            dc_update_planes_and_stream(dm->dc, updates, status->plane_count, state->streams[index], NULL);
+        }
+    }
+
+thaw:
+    dm->frozen = false;
+    mutex_unlock(&dm->dc_lock);
+    wake_up_all(&dm->thaw);
+
+    if (dm->drm && !error)
+        drm_kms_helper_hotplug_event(dm->drm);
+
+    return error;
+}
+
+/* RC14: the device is lost. Nothing touches DCN again, so whatever it scans out stays
+ * up; waiting commits wake and complete without programming anything. */
+void slate_dm_hold_static(struct slate_dm *dm)
+{
+    mutex_lock(&dm->dc_lock);
+    dm->lost = true;
+    dm->frozen = false;
+    mutex_unlock(&dm->dc_lock);
+    wake_up_all(&dm->thaw);
+}
+
+/* dm_suspend for S3 (DP06): save the atomic state (which turns every CRTC off), then
+ * interrupts off and DC to D3. The saved state is handed to Rust. */
+int slate_dm_suspend(struct slate_dm *dm, u64 *saved)
+{
+    struct drm_atomic_state *state = NULL;
+
+    *saved = 0;
+
+    if (dm->drm) {
+        state = drm_atomic_helper_suspend(dm->drm);
+        if (IS_ERR(state))
+            return PTR_ERR(state);
+
+        slate_dm_cec_suspend(dm, true);
+        slate_dm_mst_suspend(dm);
+    }
+
+    mutex_lock(&dm->dc_lock);
+
+    if (dm->dc && dm->hw_ready) {
+        slate_dm_irq_suspend(dm);
+        dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D3);
+    }
+
+    mutex_unlock(&dm->dc_lock);
+
+    *saved = (u64)(uintptr_t)state;
+    return 0;
+}
+
+/* dm_resume for S3: DMUB and DC up again, every link re-detected (a monitor may have
+ * changed while asleep), then the saved state committed back. */
+int slate_dm_resume(struct slate_dm *dm, u64 saved)
+{
+    struct drm_atomic_state *state = (struct drm_atomic_state *)(uintptr_t)saved;
+    int error;
+    int index;
+
+    mutex_lock(&dm->dc_lock);
+    error = slate_dm_dmub_hw_init(dm);
+
+    if (!error) {
+        dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D0);
+        dc_resume(dm->dc);
+        slate_dm_irq_resume(dm);
+
+        for (index = 0; index < dm->dc->link_count && index < SLATE_DM_MAX_LINKS; index++) {
+            struct dc_link *link = dc_get_link_at_index(dm->dc, index);
+
+            if (link && link->priv)
+                dc_link_detect(link, DETECT_REASON_RESUMEFROMS3S4);
+        }
+    }
+
+    mutex_unlock(&dm->dc_lock);
+
+    if (error || !dm->drm)
+        return error;
+
+    slate_dm_connector_detect_all(dm);
+    slate_dm_cec_suspend(dm, false);
+    /* Hub topologies come back before the saved state needs their payloads. */
+    slate_dm_mst_resume(dm);
+
+    /* drm_atomic_helper_resume puts the state; Rust's owner keeps its own reference. */
+    if (state) {
+        drm_atomic_state_get(state);
+        error = drm_atomic_helper_resume(dm->drm, state);
+    }
+
+    drm_kms_helper_hotplug_event(dm->drm);
+    return error;
+}
+
+/* The primary plane must be on while its CRTC is active (amdgpu_dm_crtc_helper_atomic_check). */
+static int slate_dm_crtc_check_state(struct drm_crtc *crtc, struct drm_crtc_state *state)
+{
+    if (state->active && !(state->plane_mask & drm_plane_mask(crtc->primary)))
+        return -EINVAL;
+
+    return slate_dm_color_verify(state);
+}
+
+#ifdef SLATE_XTX_HAVE_CRTC_HELPER_ATOMIC_STATE
+static int slate_dm_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+    return slate_dm_crtc_check_state(crtc, drm_atomic_get_new_crtc_state(state, crtc));
+}
+#else
+static int slate_dm_crtc_atomic_check(struct drm_crtc *crtc, struct drm_crtc_state *state)
+{
+    return slate_dm_crtc_check_state(crtc, state);
+}
+#endif
+
+/* dm_crtc_get_scanoutpos and amdgpu_display_get_crtc_scanoutpos: negative lines count
+ * down to the end of vblank, as DRM's timestamping expects. */
+static bool slate_dm_crtc_scanout_position(struct drm_crtc *crtc, bool in_vblank_irq, int *vpos, int *hpos,
+                                           ktime_t *stime, ktime_t *etime, const struct drm_display_mode *mode)
+{
+    struct slate_dm_crtc_state *state = to_slate_crtc_state(crtc->state);
+    u32 v_blank_start, v_blank_end, h_position, v_position;
+
+    if (stime)
+        *stime = ktime_get();
+
+    if (!state->stream ||
+        !dc_stream_get_scanoutpos(state->stream, &v_blank_start, &v_blank_end, &h_position, &v_position))
+        return false;
+
+    if (etime)
+        *etime = ktime_get();
+
+    *vpos = v_position;
+    *hpos = h_position;
+
+    if (*vpos >= v_blank_start || *vpos < v_blank_end) {
+        if (*vpos >= v_blank_start)
+            *vpos -= mode->crtc_vtotal;
+
+        *vpos -= v_blank_end;
+    } else {
+        *vpos -= v_blank_end;
+    }
+
+    return true;
+}
+
+static const struct drm_crtc_helper_funcs slate_dm_crtc_helper_funcs = {
+    .atomic_check = slate_dm_crtc_atomic_check,
+    .get_scanout_position = slate_dm_crtc_scanout_position,
+};
+
+/* amdgpu_dm_get_freesync_config_for_crtc through Rust's rule (src/display/vrr.rs). */
+static void slate_dm_vrr_config(struct slate_dm_crtc_state *state, struct slate_dm_connector *connector)
+{
+    struct slate_display_vrr_config config = { 0 };
+    int mode_hz = drm_mode_vrefresh(&state->base.mode);
+    u64 fixed_uhz = 0;
+
+    memset(&state->freesync_config, 0, sizeof(state->freesync_config));
+    state->vrr_supported = false;
+
+    if (!connector || !connector->freesync_capable) {
+        state->freesync_config.state = VRR_STATE_UNSUPPORTED;
+        return;
+    }
+
+    /* A FreeSync video mode below the base rate asks for that rate, fixed. */
+    if (slate_dm_is_freesync_video_mode(connector, &state->base.mode) &&
+        !drm_mode_equal(&state->base.mode, &connector->fs_base))
+        fixed_uhz = slate_xtx_rust_display_fixed_uhz(state->base.mode.clock, state->base.mode.htotal,
+                                                     state->base.mode.vtotal);
+
+    slate_xtx_rust_display_vrr(connector->min_vfreq, connector->max_vfreq, mode_hz, state->base.vrr_enabled,
+                               fixed_uhz, &config);
+
+    state->vrr_supported = config.supported;
+    state->freesync_config.state = config.state;
+    state->freesync_config.min_refresh_in_uhz = config.min_uhz;
+    state->freesync_config.max_refresh_in_uhz = config.max_uhz;
+    state->freesync_config.fixed_refresh_in_uhz = config.fixed_uhz;
+    state->freesync_config.btr = config.btr;
+    state->freesync_config.vsif_supported = config.vsif;
+
+    if (state->stream) {
+        state->stream->allow_freesync = config.supported;
+        state->stream->ignore_msa_timing_param = config.supported;
+    }
+}
+
+static struct slate_dm_connector *slate_dm_crtc_connector(struct drm_atomic_state *state, struct drm_crtc *crtc,
+                                                          struct drm_connector_state **connector_state)
+{
+    struct drm_connector_state *new_state;
+    struct drm_connector *connector;
+    int index;
+
+    for_each_new_connector_in_state(state, connector, new_state, index) {
+        if (new_state->crtc == crtc) {
+            *connector_state = new_state;
+            return to_slate_connector(connector);
+        }
+    }
+
+    return NULL;
+}
+
+/* A plane needs DC's global validation when anything but its address changes. */
+static bool slate_dm_plane_changed(const struct drm_plane_state *old, const struct drm_plane_state *new)
+{
+    if (!old->fb != !new->fb || old->crtc != new->crtc)
+        return true;
+
+    if (!new->fb)
+        return false;
+
+    return old->fb->format != new->fb->format || old->fb->modifier != new->fb->modifier ||
+           old->fb->width != new->fb->width || old->fb->height != new->fb->height ||
+           old->fb->pitches[0] != new->fb->pitches[0] || old->src_x != new->src_x || old->src_y != new->src_y ||
+           old->src_w != new->src_w || old->src_h != new->src_h || old->crtc_x != new->crtc_x ||
+           old->crtc_y != new->crtc_y || old->crtc_w != new->crtc_w || old->crtc_h != new->crtc_h ||
+           old->alpha != new->alpha || old->pixel_blend_mode != new->pixel_blend_mode ||
+           old->normalized_zpos != new->normalized_zpos;
+}
+
+/* Every CRTC and its planes join a commit that DC must validate as a whole. */
+static int slate_dm_add_all(struct drm_device *drm, struct drm_atomic_state *state)
+{
+    struct drm_crtc *crtc;
+
+    drm_for_each_crtc(crtc, drm) {
+        struct drm_crtc_state *crtc_state = drm_atomic_get_crtc_state(state, crtc);
+        int error;
+
+        if (IS_ERR(crtc_state))
+            return PTR_ERR(crtc_state);
+
+        error = drm_atomic_add_affected_planes(state, crtc);
+        if (error)
+            return error;
+    }
+
+    return 0;
+}
+
+/* New streams for CRTCs needing a modeset; each fresh stream goes to the arena. */
+static int slate_dm_check_streams(struct slate_dm *dm, struct drm_atomic_state *state, int arena)
+{
+    struct drm_crtc_state *old_base, *new_base;
+    struct drm_crtc *crtc;
+    int index;
+
+    for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
+        struct slate_dm_crtc_state *new_state = to_slate_crtc_state(new_base);
+        struct drm_connector_state *connector_state = NULL;
+        struct slate_dm_connector *connector = slate_dm_crtc_connector(state, crtc, &connector_state);
+        struct dc_stream_state *stream;
+        int error;
+
+        /* amdgpu_dm_is_timing_unchanged_for_freesync: switching between FreeSync video
+         * modes only moves the front porch, so the stream stays and VRR fixes the rate. */
+        if (new_state->stream && connector && new_base->enable && new_base->active && old_base->active &&
+            !new_base->active_changed && !new_base->connectors_changed &&
+            slate_dm_is_freesync_video_mode(connector, &new_base->mode) &&
+            slate_dm_is_freesync_video_mode(connector, &old_base->mode))
+            new_base->mode_changed = false;
+
+        if (drm_atomic_crtc_needs_modeset(new_base)) {
+            if (new_state->stream)
+                dc_stream_release(new_state->stream);
+
+            new_state->stream = NULL;
+
+            if (new_base->enable) {
+                if (!connector)
+                    return -EINVAL;
+
+                stream = slate_dm_create_stream(connector, &new_base->mode, connector_state);
+                if (!stream)
+                    return -EINVAL;
+
+                error = slate_dm_arena_hold(dm, arena, SLATE_DM_DC_STREAM, stream);
+                if (error)
+                    return error;
+
+                if (dc_validate_stream(dm->dc, stream) != DC_OK)
+                    return -EINVAL;
+
+                dc_stream_retain(stream);
+                new_state->stream = stream;
+
+                /* A new stream is not shared yet: its colour is set here. */
+                error = slate_dm_color_update_crtc(new_state);
+                if (error)
+                    return error;
+            }
+        }
+
+        if (new_state->stream)
+            slate_dm_vrr_config(new_state, connector);
+    }
+
+    return 0;
+}
+
+/* New DC planes for primary planes whose attributes changed; flips keep theirs. */
+static int slate_dm_check_planes(struct slate_dm *dm, struct drm_atomic_state *state, int arena, bool *changed)
+{
+    struct drm_plane_state *old_base, *new_base;
+    struct drm_plane *plane;
+    int index;
+
+    for_each_oldnew_plane_in_state(state, plane, old_base, new_base, index) {
+        struct slate_dm_plane_state *new_state = to_slate_plane_state(new_base);
+        struct drm_crtc_state *crtc_state;
+        struct dc_plane_state *dc_plane;
+        int error;
+
+        if (plane->type == DRM_PLANE_TYPE_CURSOR)
+            continue;
+
+        crtc_state = new_base->crtc ? drm_atomic_get_new_crtc_state(state, new_base->crtc) : NULL;
+
+        if (!slate_dm_plane_changed(old_base, new_base) && new_state->dc_state &&
+            !(crtc_state && drm_atomic_crtc_needs_modeset(crtc_state)))
+            continue;
+
+        *changed = true;
+
+        if (new_state->dc_state)
+            dc_plane_state_release(new_state->dc_state);
+
+        new_state->dc_state = NULL;
+
+        if (!new_base->fb || !new_base->visible || !crtc_state || !crtc_state->enable)
+            continue;
+
+        dc_plane = dc_create_plane_state(dm->dc);
+        if (!dc_plane)
+            return -ENOMEM;
+
+        error = slate_dm_arena_hold(dm, arena, SLATE_DM_DC_PLANE, dc_plane);
+        if (error)
+            return error;
+
+        error = slate_dm_fill_plane(dm, new_state, dc_plane, to_slate_crtc_state(crtc_state));
+        if (error)
+            return error;
+
+        if (dc_validate_plane(dm->dc, dc_plane) != DC_OK)
+            return -EINVAL;
+
+        dc_plane_state_retain(dc_plane);
+        new_state->dc_state = dc_plane;
+    }
+
+    return 0;
+}
+
+/* The DC state of the whole commit: every enabled stream with its primary plane. */
+static int slate_dm_check_context(struct slate_dm *dm, struct drm_atomic_state *state, int arena)
+{
+    struct slate_dm_atomic_state *dm_state = to_slate_atomic_state(state);
+    struct drm_crtc_state *new_base;
+    struct dc_state *context;
+    struct drm_plane *plane;
+    struct drm_crtc *crtc;
+    int error;
+    int index;
+
+    context = dc_state_create(dm->dc, NULL);
+    if (!context)
+        return -ENOMEM;
+
+    error = slate_dm_arena_hold(dm, arena, SLATE_DM_DC_STATE, context);
+    if (error)
+        return error;
+
+    for_each_new_crtc_in_state(state, crtc, new_base, index) {
+        struct slate_dm_crtc_state *crtc_state = to_slate_crtc_state(new_base);
+        struct drm_plane_state *plane_state;
+
+        if (!crtc_state->stream)
+            continue;
+
+        if (dc_state_add_stream(dm->dc, context, crtc_state->stream) != DC_OK)
+            return -EINVAL;
+
+        drm_for_each_plane_mask(plane, state->dev, new_base->plane_mask) {
+            if (plane->type == DRM_PLANE_TYPE_CURSOR)
+                continue;
+
+            plane_state = drm_atomic_get_new_plane_state(state, plane);
+            if (plane_state && to_slate_plane_state(plane_state)->dc_state &&
+                !dc_state_add_plane(dm->dc, crtc_state->stream, to_slate_plane_state(plane_state)->dc_state, context))
+                return -EINVAL;
+        }
+    }
+
+    if (dc_validate_global_state(dm->dc, context, DC_VALIDATE_MODE_AND_PROGRAMMING) != DC_OK)
+        return -EINVAL;
+
+    dc_state_retain(context);
+    dm_state->context = context;
+    return 0;
+}
+
+/* amdgpu_dm_atomic_check, reduced: DRM's own checks, then streams, planes and DC's
+ * global validation. Every DC object it creates is held by the arena, which Rust
+ * releases at the end; the states keep their own references (DP08). */
+static int slate_dm_atomic_check(struct drm_device *drm, struct drm_atomic_state *state)
+{
+    struct slate_dm *dm = slate_dm_of(drm);
+    struct drm_crtc_state *new_base;
+    struct drm_plane_state *old_plane, *new_plane;
+    struct drm_plane *plane;
+    struct drm_crtc *crtc;
+    bool global = false;
+    int arena;
+    int error;
+    int index;
+
+    if (dm->lost)
+        return -ENODEV;
+
+    error = drm_atomic_helper_check_modeset(drm, state);
+    if (error)
+        return error;
+
+    error = slate_dm_mst_add_affected(dm, state);
+    if (error)
+        return error;
+
+    for_each_new_crtc_in_state(state, crtc, new_base, index) {
+        if (drm_atomic_crtc_needs_modeset(new_base))
+            global = true;
+    }
+
+    for_each_oldnew_plane_in_state(state, plane, old_plane, new_plane, index) {
+        if (plane->type != DRM_PLANE_TYPE_CURSOR && slate_dm_plane_changed(old_plane, new_plane))
+            global = true;
+    }
+
+    if (global) {
+        error = slate_dm_add_all(drm, state);
+        if (error)
+            return error;
+    }
+
+    error = drm_atomic_helper_check_planes(drm, state);
+    if (error)
+        return error;
+
+    arena = slate_dm_arena_begin(dm);
+    if (arena < 0)
+        return arena;
+
+    error = slate_dm_check_streams(dm, state, arena);
+
+    /* MST time slots and DSC shares, then DRM's topology check, before DC's. */
+    if (!error)
+        error = slate_dm_mst_check(dm, state);
+
+    if (!error)
+        error = slate_dm_check_planes(dm, state, arena, &global);
+
+    if (!error && global)
+        error = slate_dm_check_context(dm, state, arena);
+
+    slate_dm_arena_end(dm, arena);
+    return error;
+}
+
+/* The page-flip or vblank event of one CRTC: armed for the flip interrupt when a
+ * surface was flipped on a running CRTC, sent at once otherwise. */
+static void slate_dm_arm_event(struct slate_dm *dm, struct drm_crtc *base, struct drm_crtc_state *state,
+                               bool flipped)
+{
+    struct slate_dm_crtc *crtc = to_slate_crtc(base);
+    unsigned long flags;
+
+    if (!state->event)
+        return;
+
+    spin_lock_irqsave(&dm->drm->event_lock, flags);
+
+    if (flipped && state->active && !dm->lost && drm_crtc_vblank_get(base) == 0) {
+        crtc->event = state->event;
+        crtc->flip_pending = true;
+    } else {
+        drm_crtc_send_vblank_event(base, state->event);
+    }
+
+    state->event = NULL;
+    spin_unlock_irqrestore(&dm->drm->event_lock, flags);
+}
+
+/* amdgpu_dm_update_stream_irq_parameters: FreeSync parameters for the vblank handler. */
+static void slate_dm_update_vrr(struct slate_dm *dm, struct slate_dm_crtc *crtc, struct slate_dm_crtc_state *state)
+{
+    struct slate_dm_connector *connector = state->stream ? state->stream->dm_stream_context : NULL;
+    struct mod_vrr_params params;
+    struct dc_info_packet packet = { 0 };
+    struct dc_info_packet vtem = { 0 };
+    unsigned long flags;
+
+    if (!state->stream || !dm->freesync || !state->stream->timing.h_total || !state->stream->timing.v_total)
+        return;
+
+    spin_lock_irqsave(&dm->drm->event_lock, flags);
+    params = crtc->vrr_params;
+    mod_freesync_build_vrr_params(dm->freesync, state->stream, &state->freesync_config, &params);
+    mod_freesync_build_vrr_infopacket(dm->freesync, state->stream, &params, PACKET_TYPE_VRR, TRANSFER_FUNC_UNKNOWN,
+                                      &packet, false);
+
+    /* A sink with HDMI Forum VRR and no FreeSync gets a VTEM packet instead. */
+    if (connector && connector->hdmi_vrr && dc_is_hdmi_signal(state->stream->signal)) {
+        mod_build_infopacket_vtem(state->stream, &params, 0, &vtem);
+        memset(&packet, 0, sizeof(packet));
+    }
+
+    state->stream->vtem_infopacket = vtem;
+    crtc->vrr_params = params;
+    crtc->freesync_config = state->freesync_config;
+    crtc->irq_stream = state->stream;
+    state->stream->vrr_infopacket = packet;
+    spin_unlock_irqrestore(&dm->drm->event_lock, flags);
+
+    dc_stream_adjust_vmin_vmax(dm->dc, state->stream, &params.adjust);
+}
+
+/* One surface update: the address always, everything else on a full update. */
+struct slate_dm_surface {
+    struct dc_surface_update update;
+    struct dc_flip_addrs flip;
+    struct dc_scaling_info scaling;
+    struct dc_plane_info info;
+};
+
+static bool slate_dm_fill_surface(struct slate_dm *dm, struct drm_plane_state *base, struct slate_dm_surface *surface,
+                                  bool full)
+{
+    struct slate_dm_plane_state *plane_state = to_slate_plane_state(base);
+    struct dc_plane_state *plane = plane_state->dc_state;
+    u64 address;
+
+    /* The address is only known once prepare_fb pinned the framebuffer. */
+    if (!plane || !base->fb || !base->crtc ||
+        slate_dm_fill_plane(dm, plane_state, plane, to_slate_crtc_state(base->crtc->state)))
+        return false;
+
+    memset(surface, 0, sizeof(*surface));
+    address = plane_state->address + base->fb->offsets[0];
+    surface->flip.address = plane->address;
+    surface->flip.address.grph.addr.low_part = lower_32_bits(address);
+    surface->flip.address.grph.addr.high_part = upper_32_bits(address);
+    surface->flip.flip_timestamp_in_us = ktime_to_us(ktime_get());
+    surface->update.surface = plane;
+    surface->update.flip_addr = &surface->flip;
+
+    if (full) {
+        surface->info.plane_size = plane->plane_size;
+        surface->info.tiling_info = plane->tiling_info;
+        surface->info.dcc = plane->dcc;
+        surface->info.format = plane->format;
+        surface->info.rotation = plane->rotation;
+        surface->info.stereo_format = plane->stereo_format;
+        surface->info.color_space = plane->color_space;
+        surface->info.visible = plane->visible;
+        surface->info.per_pixel_alpha = plane->per_pixel_alpha;
+        surface->info.pre_multiplied_alpha = plane->pre_multiplied_alpha;
+        surface->info.global_alpha = plane->global_alpha;
+        surface->info.global_alpha_value = plane->global_alpha_value;
+        surface->info.layer_index = plane->layer_index;
+        surface->scaling.src_rect = plane->src_rect;
+        surface->scaling.dst_rect = plane->dst_rect;
+        surface->scaling.clip_rect = plane->clip_rect;
+        surface->update.plane_info = &surface->info;
+        surface->update.scaling_info = &surface->scaling;
+        surface->update.in_transfer_func = &plane->in_transfer_func;
+    }
+
+    return true;
+}
+
+/* amdgpu_dm_commit_planes for one CRTC: every plane on it (primary and overlays, MPO),
+ * in z order, through dc_update_planes_and_stream. After the state swap plane->state
+ * is the new state of every plane, in the commit or not. */
+static bool slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, struct slate_dm_crtc_state *crtc_state,
+                                   bool full)
+{
+    struct slate_dm_surface *surfaces;
+    struct drm_plane *plane;
+    bool result;
+    int count = 0;
+
+    if (!crtc_state->stream)
+        return false;
+
+    surfaces = kcalloc(MAX_SURFACES, sizeof(*surfaces), GFP_KERNEL);
+    if (!surfaces)
+        return false;
+
+    drm_for_each_plane_mask(plane, crtc->dev, crtc_state->base.plane_mask) {
+        if (plane->type == DRM_PLANE_TYPE_CURSOR || count == MAX_SURFACES)
+            continue;
+
+        if (slate_dm_fill_surface(dm, plane->state, &surfaces[count], full))
+            count++;
+    }
+
+    if (!count) {
+        dc_update_planes_and_stream(dm->dc, NULL, 0, crtc_state->stream, NULL);
+        kfree(surfaces);
+        return false;
+    }
+
+    {
+        struct dc_surface_update updates[MAX_SURFACES];
+        struct dc_stream_update stream_update = { 0 };
+        int index;
+
+        for (index = 0; index < count; index++)
+            updates[index] = surfaces[index].update;
+
+
+        stream_update.stream = crtc_state->stream;
+        stream_update.out_transfer_func = &crtc_state->stream->out_transfer_func;
+        stream_update.gamut_remap = &crtc_state->stream->gamut_remap_matrix;
+        result = dc_update_planes_and_stream(dm->dc, updates, count, crtc_state->stream,
+                                             full && crtc_state->base.color_mgmt_changed ? &stream_update : NULL);
+    }
+
+    kfree(surfaces);
+    return result;
+}
+
+/* amdgpu_dm_atomic_commit_tail, reduced: wait out a reset, commit the validated
+ * streams, program planes, arm events, cursors, then the helpers' bookkeeping. */
+static void slate_dm_commit_tail(struct drm_atomic_state *state)
+{
+    struct drm_device *drm = state->dev;
+    struct slate_dm *dm = slate_dm_of(drm);
+    struct slate_dm_atomic_state *dm_state = to_slate_atomic_state(state);
+    struct drm_crtc_state *old_base, *new_base;
+    struct drm_plane_state *old_plane, *new_plane;
+    struct drm_plane *plane;
+    struct drm_crtc *crtc;
+    bool flipped[SLATE_DM_MAX_CRTCS] = { false };
+    int index;
+
+    slate_dm_mst_wait_for_dependencies(state);
+    wait_event(dm->thaw, !dm->frozen);
+
+    for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
+        if (old_base->active && (!new_base->active || drm_atomic_crtc_needs_modeset(new_base)))
+            drm_crtc_vblank_off(crtc);
+    }
+
+    mutex_lock(&dm->dc_lock);
+
+    if (!dm->lost && dm->hw_ready) {
+        if (dm_state->context) {
+            struct dc_commit_streams_params params = { 0 };
+
+            params.streams = dm_state->context->streams;
+            params.stream_count = dm_state->context->stream_count;
+            params.power_source = DC_POWER_SOURCE_AC;
+
+            if (dc_commit_streams(dm->dc, &params) != DC_OK)
+                drm_err(drm, "DC refused the commit's streams\n");
+        }
+
+        for_each_new_crtc_in_state(state, crtc, new_base, index) {
+            struct slate_dm_crtc_state *crtc_state = to_slate_crtc_state(new_base);
+            int inst = to_slate_crtc(crtc)->otg_inst;
+
+            if (!new_base->active || !crtc_state->stream)
+                continue;
+
+            /* A colour-only change rides a stream update (amdgpu_dm_commit_planes). */
+            if (new_base->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(new_base))
+                slate_dm_color_update_crtc(crtc_state);
+
+            flipped[inst] = slate_dm_commit_planes(dm, crtc, crtc_state,
+                                                   dm_state->context != NULL || new_base->color_mgmt_changed);
+            slate_dm_update_vrr(dm, to_slate_crtc(crtc), crtc_state);
+        }
+    }
+
+    mutex_unlock(&dm->dc_lock);
+
+    for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
+        if (new_base->active && (!old_base->active || drm_atomic_crtc_needs_modeset(new_base)))
+            drm_crtc_vblank_on(crtc);
+    }
+
+    for_each_oldnew_plane_in_state(state, plane, old_plane, new_plane, index) {
+        if (plane->type == DRM_PLANE_TYPE_CURSOR && !dm->lost)
+            slate_dm_cursor_update(dm, plane, old_plane);
+    }
+
+    /* A modeset's first frame has no flip interrupt to wait for; its event goes now. */
+    for_each_new_crtc_in_state(state, crtc, new_base, index) {
+        bool modeset = drm_atomic_crtc_needs_modeset(new_base);
+
+        slate_dm_arm_event(dm, crtc, new_base, flipped[to_slate_crtc(crtc)->otg_inst] && !modeset);
+    }
+
+    slate_dm_commit_audio(dm, state);
+    drm_atomic_helper_commit_hw_done(state);
+    drm_atomic_helper_wait_for_flip_done(drm, state);
+    drm_atomic_helper_cleanup_planes(drm, state);
+    slate_dm_report_timings(dm);
+}
+
+static const struct drm_mode_config_funcs slate_dm_mode_funcs = {
+    .fb_create = drm_gem_fb_create,
+    .atomic_check = slate_dm_atomic_check,
+    .atomic_commit = drm_atomic_helper_commit,
+    .atomic_state_alloc = slate_dm_atomic_state_alloc,
+    .atomic_state_clear = slate_dm_atomic_state_clear,
+    .atomic_state_free = slate_dm_atomic_state_free,
+};
+
+static const struct drm_mode_config_helper_funcs slate_dm_mode_helpers = {
+    .atomic_commit_tail = slate_dm_commit_tail,
+    .atomic_commit_setup = slate_dm_mst_setup_commit,
+};
+
+/* One CRTC with its primary and cursor planes (amdgpu_dm_crtc_init). */
+static int slate_dm_crtc_init(struct slate_dm *dm, int index)
+{
+    struct drm_plane *primary, *cursor;
+    struct slate_dm_crtc *crtc;
+    int error;
+
+    primary = slate_dm_plane_create(dm, DRM_PLANE_TYPE_PRIMARY, BIT(index));
+    if (IS_ERR(primary))
+        return PTR_ERR(primary);
+
+    cursor = slate_dm_plane_create(dm, DRM_PLANE_TYPE_CURSOR, BIT(index));
+    if (IS_ERR(cursor))
+        return PTR_ERR(cursor);
+
+    crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
+    if (!crtc)
+        return -ENOMEM;
+
+    crtc->dm = dm;
+    crtc->otg_inst = index;
+
+    error = drm_crtc_init_with_planes(dm->drm, &crtc->base, primary, cursor, &slate_dm_crtc_funcs, NULL);
+    if (error) {
+        kfree(crtc);
+        return error;
+    }
+
+    drm_crtc_helper_add(&crtc->base, &slate_dm_crtc_helper_funcs);
+    drm_mode_crtc_set_gamma_size(&crtc->base, SLATE_DM_LEGACY_GAMMA);
+    drm_crtc_enable_color_mgmt(&crtc->base, SLATE_DM_COLOR_LUT, true, SLATE_DM_COLOR_LUT);
+    dm->crtcs[index] = crtc;
+
+    return 0;
+}
+
+/* amdgpu_dm_initialize_drm_device: CRTCs, planes, connectors, the mode config, vblank;
+ * then every physical link is detected on the display thread. */
+int slate_dm_kms_init(struct slate_dm *dm, struct drm_device *drm)
+{
+    int index;
+    int error;
+
+    dm->drm = drm;
+    dm->adev.ddev = drm;
+    dm->num_crtcs = min_t(int, dm->dc->caps.max_streams, SLATE_DM_MAX_CRTCS);
+    dm->num_crtcs = min_t(int, dm->num_crtcs, SLATE_DM_STREAMS);
+
+    drm->mode_config.funcs = &slate_dm_mode_funcs;
+    drm->mode_config.helper_private = &slate_dm_mode_helpers;
+    drm->mode_config.cursor_width = SLATE_DM_CURSOR_SIZE;
+    drm->mode_config.cursor_height = SLATE_DM_CURSOR_SIZE;
+#ifdef SLATE_XTX_HAVE_ALLOW_FB_MODIFIERS
+    drm->mode_config.allow_fb_modifiers = true;
+#endif
+
+    for (index = 0; index < dm->num_crtcs; index++) {
+        error = slate_dm_crtc_init(dm, index);
+        if (error)
+            return error;
+    }
+
+    /* The DPMST encoders streams behind a hub use, one per CRTC. */
+    error = slate_dm_mst_encoders_init(dm);
+    if (error)
+        return error;
+
+    /* Overlay planes for MPO, as many as DCN 3.2 blends under a primary (max_slave_planes),
+     * usable on any CRTC; zpos orders them and DC validates each combination. */
+    drm->mode_config.normalize_zpos = true;
+
+    for (index = 0; index < min_t(int, dm->dc->caps.max_slave_planes, SLATE_DM_MAX_OVERLAYS); index++) {
+        struct drm_plane *overlay = slate_dm_plane_create(dm, DRM_PLANE_TYPE_OVERLAY, GENMASK(dm->num_crtcs - 1, 0));
+
+        if (IS_ERR(overlay))
+            return PTR_ERR(overlay);
+    }
+
+    for (index = 0; index < dm->dc->link_count && dm->num_connectors < SLATE_DM_MAX_LINKS; index++) {
+        struct dc_link *link = dc_get_link_at_index(dm->dc, index);
+
+        if (!link || link->ep_type != DISPLAY_ENDPOINT_PHY || link->connector_signal == SIGNAL_TYPE_VIRTUAL)
+            continue;
+
+        error = slate_dm_connector_init(dm, link, dm->num_connectors);
+        if (error)
+            return error;
+
+        dm->num_connectors++;
+    }
+
+    error = drm_vblank_init(drm, dm->num_crtcs);
+    if (error)
+        return error;
+
+    drm_mode_config_reset(drm);
+    return 0;
+}
+
+/* Boot detection of every connector's link (amdgpu_dm_initialize_drm_device's loop). */
+void slate_dm_detect_boot(struct slate_dm *dm)
+{
+    int index;
+
+    mutex_lock(&dm->dc_lock);
+
+    for (index = 0; index < dm->num_connectors; index++) {
+        struct slate_dm_connector *connector = dm->connectors[index];
+
+        if (connector && connector->link)
+            dc_link_detect(connector->link, DETECT_REASON_BOOT);
+    }
+
+    mutex_unlock(&dm->dc_lock);
+    slate_dm_connector_detect_all(dm);
+}
+
+u32 slate_dm_bpc(enum dc_color_depth depth)
+{
+    switch (depth) {
+    case COLOR_DEPTH_666:
+        return 6;
+    case COLOR_DEPTH_101010:
+        return 10;
+    case COLOR_DEPTH_121212:
+        return 12;
+    case COLOR_DEPTH_141414:
+        return 14;
+    case COLOR_DEPTH_161616:
+        return 16;
+    default:
+        return 8;
+    }
+}
+
+/* Every enabled CRTC's timing goes to Rust for the idle memory clock policy (PM10). */
+void slate_dm_report_timings(struct slate_dm *dm)
+{
+    struct slate_display_output_timing outputs[SLATE_XTX_DISPLAY_MAX_OUTPUTS] = { 0 };
+    u32 connected = 0;
+    int count = 0;
+    int index;
+
+    for (index = 0; index < dm->num_crtcs && count < SLATE_XTX_DISPLAY_MAX_OUTPUTS; index++) {
+        struct slate_dm_crtc *crtc = dm->crtcs[index];
+        struct slate_dm_crtc_state *state = to_slate_crtc_state(crtc->base.state);
+        struct slate_dm_connector *connector;
+        struct dc_stream_state *stream = state->stream;
+
+        if (!stream || !state->base.active)
+            continue;
+
+        connector = stream->dm_stream_context;
+        outputs[count].active = 1;
+        outputs[count].h_active = stream->timing.h_addressable;
+        outputs[count].v_active = stream->timing.v_addressable;
+        outputs[count].h_total = stream->timing.h_total;
+        outputs[count].v_total = stream->timing.v_total;
+        outputs[count].pixel_clock_khz = stream->timing.pix_clk_100hz / 10;
+        outputs[count].bpc = slate_dm_bpc(stream->timing.display_color_depth);
+        outputs[count].vrr_state = state->freesync_config.state;
+        outputs[count].vrr_min_hz = connector ? connector->min_vfreq : 0;
+        outputs[count].vrr_max_hz = connector ? connector->max_vfreq : 0;
+        count++;
+    }
+
+    for (index = 0; index < dm->num_connectors; index++) {
+        if (dm->connectors[index] && dm->connectors[index]->sink)
+            connected++;
+    }
+
+    slate_xtx_rust_display_timings(dm->setup.cookie, outputs, count, connected);
+    schedule_delayed_work(&dm->power_work, 0);
+}

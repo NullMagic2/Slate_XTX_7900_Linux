@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+/*
+ * Module: kernel.dm.dm_state
+ * Purpose: the DRM states that carry DC objects (the commit's DC state, each CRTC's
+ * stream), the CRTC functions, and the bridge to Rust's validation arena (DP08).
+ * Created: 2026-12-09
+ * Ported from: amdgpu_dm_crtc.c (dm_crtc_duplicate_state, dm_crtc_destroy_state,
+ * dm_enable_vblank, amdgpu_dm_crtc_funcs) and amdgpu_dm.c (dm_atomic_state handling),
+ * Linux 7.4-rc6.
+ * Architecture: every DC reference a DRM state keeps is taken here and dropped when
+ * the state is freed. Objects a check creates are also handed to the arena, which
+ * Rust owns and empties when the check ends, so no failure path leaks one.
+ */
+
+#include <linux/slab.h>
+
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_vblank.h>
+
+#include "dm.h"
+
+struct drm_atomic_state *slate_dm_atomic_state_alloc(struct drm_device *drm)
+{
+    struct slate_dm_atomic_state *state = kzalloc(sizeof(*state), GFP_KERNEL);
+
+    if (!state || drm_atomic_state_init(drm, &state->base) < 0) {
+        kfree(state);
+        return NULL;
+    }
+
+    return &state->base;
+}
+
+/* Clearing drops the validated context too: a retried commit validates again. */
+void slate_dm_atomic_state_clear(struct drm_atomic_state *base)
+{
+    struct slate_dm_atomic_state *state = to_slate_atomic_state(base);
+
+    if (state->context)
+        dc_state_release(state->context);
+
+    state->context = NULL;
+    drm_atomic_state_default_clear(base);
+}
+
+void slate_dm_atomic_state_free(struct drm_atomic_state *base)
+{
+    struct slate_dm_atomic_state *state = to_slate_atomic_state(base);
+
+    if (state->context)
+        dc_state_release(state->context);
+
+    drm_atomic_state_default_release(base);
+    kfree(state);
+}
+
+#ifdef SLATE_XTX_HAVE_ATOMIC_CREATE_STATE
+/* 7.4 replaced the reset hook with a side-effect-free constructor. */
+static struct drm_crtc_state *slate_dm_crtc_create_state(struct drm_crtc *crtc)
+{
+    struct slate_dm_crtc_state *state = kzalloc(sizeof(*state), GFP_KERNEL);
+
+    if (!state)
+        return ERR_PTR(-ENOMEM);
+
+    __drm_atomic_helper_crtc_state_init(&state->base, crtc);
+    return &state->base;
+}
+#else
+static void slate_dm_crtc_reset(struct drm_crtc *crtc)
+{
+    struct slate_dm_crtc_state *state;
+
+    if (crtc->state)
+        crtc->funcs->atomic_destroy_state(crtc, crtc->state);
+
+    crtc->state = NULL;
+    state = kzalloc(sizeof(*state), GFP_KERNEL);
+
+    if (state)
+        __drm_atomic_helper_crtc_reset(crtc, &state->base);
+}
+#endif
+
+static struct drm_crtc_state *slate_dm_crtc_duplicate_state(struct drm_crtc *crtc)
+{
+    struct slate_dm_crtc_state *old = to_slate_crtc_state(crtc->state);
+    struct slate_dm_crtc_state *state = kzalloc(sizeof(*state), GFP_KERNEL);
+
+    if (!state)
+        return NULL;
+
+    __drm_atomic_helper_crtc_duplicate_state(crtc, &state->base);
+    state->stream = old->stream;
+    state->freesync_config = old->freesync_config;
+    state->vrr_supported = old->vrr_supported;
+    state->cm_has_degamma = old->cm_has_degamma;
+    state->cm_is_degamma_srgb = old->cm_is_degamma_srgb;
+
+    if (state->stream)
+        dc_stream_retain(state->stream);
+
+    return &state->base;
+}
+
+static void slate_dm_crtc_destroy_state(struct drm_crtc *crtc, struct drm_crtc_state *base)
+{
+    struct slate_dm_crtc_state *state = to_slate_crtc_state(base);
+
+    if (state->stream)
+        dc_stream_release(state->stream);
+
+    __drm_atomic_helper_crtc_destroy_state(base);
+    kfree(state);
+}
+
+static void slate_dm_crtc_destroy(struct drm_crtc *crtc)
+{
+    drm_crtc_cleanup(crtc);
+    kfree(to_slate_crtc(crtc));
+}
+
+/* dm_enable_vblank: VBLANK drives the DRM counter, PFLIP sends flip events and
+ * VUPDATE latches VRR changes; all three follow vblank's use count. */
+static int slate_dm_crtc_set_vblank(struct drm_crtc *base, bool enable)
+{
+    struct slate_dm_crtc *crtc = to_slate_crtc(base);
+    struct slate_dm *dm = crtc->dm;
+
+    if (!dm->dc || dm->lost)
+        return enable ? -ENODEV : 0;
+
+    slate_dm_irq_set(dm, DC_IRQ_SOURCE_VBLANK1 + crtc->otg_inst, enable);
+    slate_dm_irq_set(dm, DC_IRQ_SOURCE_PFLIP1 + crtc->otg_inst, enable);
+    slate_dm_irq_set(dm, DC_IRQ_SOURCE_VUPDATE1 + crtc->otg_inst, enable);
+
+    return 0;
+}
+
+static int slate_dm_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+    return slate_dm_crtc_set_vblank(crtc, true);
+}
+
+static void slate_dm_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+    slate_dm_crtc_set_vblank(crtc, false);
+}
+
+/* dm_vblank_get_counter: the OTG's frame counter, once the CRTC has a stream. */
+static u32 slate_dm_crtc_get_vblank_counter(struct drm_crtc *crtc)
+{
+    struct slate_dm_crtc_state *state = to_slate_crtc_state(crtc->state);
+
+    if (!state->stream)
+        return 0;
+
+    return dc_stream_get_vblank_counter(state->stream);
+}
+
+const struct drm_crtc_funcs slate_dm_crtc_funcs = {
+#ifdef SLATE_XTX_HAVE_ATOMIC_CREATE_STATE
+    .atomic_create_state = slate_dm_crtc_create_state,
+#else
+    .reset = slate_dm_crtc_reset,
+#endif
+    .destroy = slate_dm_crtc_destroy,
+    .set_config = drm_atomic_helper_set_config,
+    .page_flip = drm_atomic_helper_page_flip,
+    .atomic_duplicate_state = slate_dm_crtc_duplicate_state,
+    .atomic_destroy_state = slate_dm_crtc_destroy_state,
+    .enable_vblank = slate_dm_crtc_enable_vblank,
+    .disable_vblank = slate_dm_crtc_disable_vblank,
+    .get_vblank_counter = slate_dm_crtc_get_vblank_counter,
+    .get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
+};
+
+/* The arena of one atomic check lives in Rust; these keep its use readable here. */
+int slate_dm_arena_begin(struct slate_dm *dm)
+{
+    return slate_xtx_rust_display_arena_begin(dm->setup.cookie);
+}
+
+/* Hands one fresh reference to the arena. On failure the reference is already gone
+ * (Rust released it) and the check must fail. */
+int slate_dm_arena_hold(struct slate_dm *dm, int arena, u32 kind, void *object)
+{
+    if (!object)
+        return -EINVAL;
+
+    return slate_xtx_rust_display_arena_hold(dm->setup.cookie, arena, kind, (u64)(uintptr_t)object);
+}
+
+void slate_dm_arena_end(struct slate_dm *dm, int arena)
+{
+    if (arena >= 0)
+        slate_xtx_rust_display_arena_end(dm->setup.cookie, arena);
+}
+
+/* The release for one arena or frozen-copy reference, by DC kind. */
+void slate_dm_release_dc_object(u32 kind, void *object)
+{
+    switch (kind) {
+    case SLATE_DM_DC_STATE:
+        dc_state_release(object);
+        break;
+    case SLATE_DM_DC_STREAM:
+        dc_stream_release(object);
+        break;
+    case SLATE_DM_DC_PLANE:
+        dc_plane_state_release(object);
+        break;
+    case SLATE_DM_DC_TRANSFER_FUNC:
+        dc_transfer_func_release(object);
+        break;
+    case SLATE_DM_DC_SINK:
+        dc_sink_release(object);
+        break;
+    default:
+        WARN_ONCE(1, "slate_xtx_7900: unknown DC object kind %u\n", kind);
+        break;
+    }
+}

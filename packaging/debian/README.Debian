@@ -1,0 +1,38 @@
+Slate XTX 7900 on Ubuntu 26.04
+==============================
+
+The package builds slate_xtx_7900.ko with DKMS for every kernel that has headers,
+and again on kernel updates. It never loads the module or binds a card by itself:
+the module has no PCI id table, and amdgpu is not blacklisted, so amdgpu keeps
+every GPU (including any iGPU) until you move one RX 7900 XT/XTX card over.
+
+Moving a card to Slate
+----------------------
+  sudo modprobe slate_xtx_7900
+  slate-xtx-bind bind 0000:03:00.0             # dry run: prints the steps
+  sudo slate-xtx-bind bind 0000:03:00.0 --yes
+
+slate-xtx-bind refuses a card that drives a connected display unless you add
+--allow-display. Before doing that, make sure you can still reach the machine:
+a monitor on another GPU, or SSH from another computer.
+
+Handing the card back
+---------------------
+  sudo slate-xtx-bind restore 0000:03:00.0 --yes
+  sudo rmmod slate_xtx_7900
+
+If the screen stays dark or the machine hangs, a reboot always returns the card
+to amdgpu, because nothing makes Slate load at boot.
+
+Options
+-------
+/etc/modprobe.d/slate-xtx-7900.conf lists the main options (reserved VRAM, the
+system RAM emergency pool, job timeout, KFD device name), commented out. The VRAM
+reserve can also be changed at runtime with slate-xtx-ctl.
+
+ROCm
+----
+While amdgpu holds /dev/kfd for other GPUs, Slate's KFD appears as
+/dev/slate_kfd. Run ROCm programs against it with:
+  sudo slate-xtx-rocm rocminfo
+The program runs as you inside a private mount namespace.
