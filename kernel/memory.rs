@@ -927,9 +927,9 @@ pub fn prepare_suspend(index: usize) -> Result<()> {
     .unwrap_or(Ok(()))
 }
 
-/// After resume, or a reset that lost VRAM: rewrites every VM's page tables.
+/// Rebuild GART bindings and VM page tables after GMC reinitialization.
 pub fn restore_page_tables(index: usize) -> Result<()> {
-    with_memory(index, |state| state.manager.rebuild_page_tables(&mut state.bridge)).unwrap_or(Ok(()))
+    with_memory(index, |state| state.manager.rebuild_after_vram_loss(&mut state.bridge)).unwrap_or(Ok(()))
 }
 
 /// Hibernation freeze: saves pinned VRAM (scanout and other pinned buffers) to RAM
@@ -946,10 +946,10 @@ pub fn freeze_pinned(index: usize) -> Result<()> {
 }
 
 /// For the power code (PM06) once the hardware is back after S3, S4 restore or a reset
-/// that lost VRAM: page tables first, then the saved pinned buffers.
+/// that lost VRAM: GART and VM tables first, then the saved pinned buffers.
 pub fn resume_memory(index: usize) -> Result<()> {
     with_memory(index, |state| {
-        state.manager.rebuild_page_tables(&mut state.bridge)?;
+        state.manager.rebuild_after_vram_loss(&mut state.bridge)?;
         state.manager.restore_pinned(&mut state.bridge, &mut state.fences).map(|_| ())
     })
     .unwrap_or(Ok(()))

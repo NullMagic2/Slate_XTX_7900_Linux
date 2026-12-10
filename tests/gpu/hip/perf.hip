@@ -63,14 +63,18 @@ constexpr int threads = 256, iterations = 4096, blocks_per_cu = 64;
 static int measure_fp32(float *out, int cu, hipEvent_t start, hipEvent_t stop, int launches) {
     const int blocks = cu * blocks_per_cu;
     const double flops = 2.0 * 8 * iterations * double(blocks) * threads * launches;
-    std::vector<double> rates;
+    std::vector<double> rates, wall_us;
     for (int r = 0; r < 6; ++r) {
+        // GPU timestamps can miss the delay before the first packet runs.
+        auto begin = std::chrono::steady_clock::now();
         CHECK(hipEventRecord(start));
         for (int j = 0; j < launches; ++j)
             hipLaunchKernelGGL(fma_kernel, dim3(blocks), dim3(threads), 0, 0, out, iterations);
         CHECK(hipGetLastError());
         CHECK(hipEventRecord(stop));
         CHECK(hipEventSynchronize(stop));
+        auto end = std::chrono::steady_clock::now();
+        if (r) wall_us.push_back(std::chrono::duration<double, std::micro>(end - begin).count());
         float ms;
         CHECK(hipEventElapsedTime(&ms, start, stop));
         if (!(ms > 0)) return 1;
@@ -78,6 +82,8 @@ static int measure_fp32(float *out, int cu, hipEvent_t start, hipEvent_t stop, i
         if (launches > 1) std::printf("fp32_batch %d %.1f TFLOPS\n", r, rate);
         if (r) rates.push_back(rate);
     }
+    std::sort(wall_us.begin(), wall_us.end());
+    std::printf("fp32_%s_wall_median %.2f us\n", launches == 1 ? "single" : "batch", wall_us[wall_us.size() / 2]);
     std::sort(rates.begin(), rates.end());
     if (launches == 1) std::printf("fp32_fma %.1f TFLOPS\n", rates.back());
     else std::printf("fp32_sustained_median %.1f TFLOPS\n", rates[rates.size() / 2]);

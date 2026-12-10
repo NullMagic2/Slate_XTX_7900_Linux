@@ -181,6 +181,25 @@ pub(crate) struct AwakeGuard {
 }
 
 impl AwakeGuard {
+    /// Under the device lock, pin only an already active GPU. A flag check
+    /// before locking can race the entire suspend callback.
+    fn if_active(index: usize, pdev: u64) -> Result<Option<Self>> {
+        let slot = &SLOTS[index];
+        if !slot.attached.load(Ordering::Acquire) || slot.runtime_suspended.load(Ordering::Acquire) {
+            return Err(Error::Busy);
+        }
+        if !slot.runpm.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // SAFETY: with_device holds the bound PCI device. This nonblocking
+        // PM call returns a usage reference only on a positive result.
+        match unsafe { crate::slate_xtx_bridge_runpm_get_if_active(pdev) } {
+            0 => Err(Error::Busy),
+            error if error < 0 => Err(Error::from_errno(error as i64)),
+            _ => Ok(Some(Self { pdev })),
+        }
+    }
+
     pub(crate) fn take(index: usize) -> Result<Option<AwakeGuard>> {
         let Some(slot) = SLOTS.get(index).filter(|slot| slot.runpm.load(Ordering::Acquire)) else {
             return Ok(None);
@@ -249,12 +268,13 @@ fn with_power<R>(
     f: impl FnOnce(&mut crate::KernelProbe, &mut ProbedDevice, u64) -> Result<R>,
 ) -> Result<R> {
     let index = index_of(cookie).ok_or(Error::NoDevice)?;
-    if SLOTS[index].runtime_suspended.load(Ordering::Acquire) {
-        return Err(Error::Busy);
-    }
-    // SAFETY: a plain clock read.
-    let now = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
-    with_device(index, |bridge, device| f(bridge, device, now)).unwrap_or(Err(Error::NoDevice))
+    with_device(index, |bridge, device| {
+        let _active = AwakeGuard::if_active(index, bridge.pdev)?;
+        // SAFETY: a plain clock read.
+        let now = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
+        f(bridge, device, now)
+    })
+    .unwrap_or(Err(Error::NoDevice))
 }
 
 /// A power sysfs read into buffer; returns the length or a negative errno.
@@ -361,9 +381,15 @@ pub(crate) fn pm_resume(cookie: u64, from_s3: bool) -> i32 {
     .unwrap_or(Ok(()));
     slot.resuming_s3.store(false, Ordering::Release);
 
-    let result = result.and_then(|()| crate::memory::resume_memory(index));
+    let result = result.and_then(|()| {
+        trace_pm(format_args!("resume memory"));
+        crate::memory::resume_memory(index)
+    });
     // amdgpu_userq_resume once memory is back (M12).
-    let result = result.and_then(|()| crate::userq::resume(index, false));
+    let result = result.and_then(|()| {
+        trace_pm(format_args!("resume user queues"));
+        crate::userq::resume(index, false)
+    });
     match result {
         Ok(()) => 0,
         Err(error) => {
@@ -419,6 +445,14 @@ fn audio_enabled(index: usize) -> bool {
     unsafe { crate::slate_xtx_bridge_audio_enabled(pdev) != 0 }
 }
 
+/// Opt-in breadcrumbs for a stalled transition. Never probe a sleeping BAR to log it.
+pub(crate) fn trace_pm(stage: core::fmt::Arguments<'_>) {
+    // SAFETY: reads only the module's immutable trace flag.
+    if unsafe { crate::slate_xtx_bridge_trace_runpm() } != 0 {
+        log(LOG_INFO, format_args!("runpm: {}", stage));
+    }
+}
+
 /// dev_pm_ops runtime_suspend: the checks, no job in flight, VRAM evicted, the blocks
 /// suspended, then BACO (amdgpu_pmops_runtime_suspend).
 pub(crate) fn runtime_suspend(cookie: u64) -> i32 {
@@ -434,23 +468,29 @@ pub(crate) fn runtime_suspend(cookie: u64) -> i32 {
     if busy {
         return Error::Busy.to_errno();
     }
+    trace_pm(format_args!("device {} suspend memory", index));
     if let Err(error) = crate::memory::prepare_suspend(index) {
         return error.to_errno();
     }
+    trace_pm(format_args!("suspend cancel power work"));
     // SAFETY: the slot's own work.
     unsafe { slate_xtx_bridge_power_work_cancel(index as u32) };
 
     let mut suspended = false;
     let result = with_device(index, |bridge, device| {
+        trace_pm(format_args!("suspend IP blocks"));
         probe::suspend_blocks(bridge, device)?;
         suspended = true;
-        probe::baco_enter(bridge, device, audio_enabled(index))
+        let audio = audio_enabled(index);
+        trace_pm(format_args!("BACO enter, audio enabled {}", audio));
+        probe::baco_enter(bridge, device, audio)
     })
     .unwrap_or(Err(Error::NoDevice));
 
     match result {
         Ok(()) => {
             SLOTS[index].runtime_suspended.store(true, Ordering::Release);
+            trace_pm(format_args!("suspend complete"));
             0
         }
         Err(error) => {
@@ -476,12 +516,26 @@ pub(crate) fn runtime_resume(cookie: u64) -> i32 {
         return 0;
     }
 
-    let exited = with_device(index, |bridge, device| probe::baco_exit(bridge, device, audio_enabled(index)))
-        .unwrap_or(Err(Error::NoDevice));
+    trace_pm(format_args!("device {} resume callback", index));
+    let exited = with_device(index, |bridge, device| {
+        trace_pm(format_args!("resume check PCI presence"));
+        // SAFETY: the runtime callback holds the PCI device. Check config
+        // space before touching the BAR, as amdgpu_pmops_runtime_resume does.
+        if unsafe { crate::slate_xtx_bridge_pci_present(bridge.pdev) } == 0 {
+            return Err(Error::NoDevice);
+        }
+        trace_pm(format_args!("resume check audio function"));
+        let audio = audio_enabled(index);
+        trace_pm(format_args!("BACO exit, audio enabled {}", audio));
+        probe::baco_exit(bridge, device, audio)
+    })
+    .unwrap_or(Err(Error::NoDevice));
+    trace_pm(format_args!("BACO exit returned {:?}", exited));
     if let Err(error) = exited {
         return error.to_errno();
     }
     let status = pm_resume(cookie, false);
+    trace_pm(format_args!("resume returned {}", status));
     if status == 0 {
         SLOTS[index].runtime_suspended.store(false, Ordering::Release);
     }
@@ -492,6 +546,11 @@ pub(crate) fn runtime_resume(cookie: u64) -> i32 {
 pub(crate) fn report(bytes: &mut [u8]) -> usize {
     for index in 0..MAX_DEVICES {
         let written = with_device(index, |bridge, device| {
+            let Ok(_active) = AwakeGuard::if_active(index, bridge.pdev) else {
+                return crate::objects::format_report(bytes, |out| {
+                    writeln!(out, "device {}: power unavailable", index)
+                });
+            };
             let live = probe::clockgating_flags(bridge, device).unwrap_or(0);
             crate::objects::format_report(bytes, |out| {
                 writeln!(out, "device {}:", index)?;

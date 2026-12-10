@@ -187,19 +187,25 @@ pub fn parse<U: UserBridge, S: SyncBridge>(
         return Err(Error::InvalidArgument);
     }
 
-    for index in 0..num_chunks as u64 {
-        let mut pointer = [0u8; 8];
-        read_user(user, chunks + index * 8, &mut pointer)?;
-        let mut header = [0u8; CHUNK_HEADER_BYTES];
-        read_user(user, u64::from_le_bytes(pointer), &mut header)?;
+    // Like amdgpu_cs_pass1, copy the pointer array in bulk. Bound the
+    // temporary storage independently of the user-supplied chunk count.
+    let mut pointers = [0u8; 16 * 8];
+    for start in (0..num_chunks as usize).step_by(16) {
+        let bytes = (num_chunks as usize - start).min(16) * 8;
+        let address = chunks.checked_add((start * 8) as u64).ok_or(Error::Fault)?;
+        read_user(user, address, &mut pointers[..bytes])?;
+        for pointer in pointers[..bytes].as_chunks::<8>().0 {
+            let mut header = [0u8; CHUNK_HEADER_BYTES];
+            read_user(user, u64::from_le_bytes(*pointer), &mut header)?;
 
-        let (id, length_dw, data) = (get32(&header, 0), get32(&header, 4), get64(&header, 8));
-        if length_dw > MAX_CHUNK_DWORDS {
-            return Err(Error::InvalidArgument);
+            let (id, length_dw, data) = (get32(&header, 0), get32(&header, 4), get64(&header, 8));
+            if length_dw > MAX_CHUNK_DWORDS {
+                return Err(Error::InvalidArgument);
+            }
+            let size = length_dw as usize * 4;
+
+            parse_chunk(user, sync, drm_file, token, id, size, data, &mut parsed, bufs)?;
         }
-        let size = length_dw as usize * 4;
-
-        parse_chunk(user, sync, drm_file, token, id, size, data, &mut parsed, bufs)?;
     }
 
     if parsed.num_ibs == 0 {
@@ -361,10 +367,14 @@ pub fn read_bo_handles<U: UserBridge>(
         return Err(Error::InvalidArgument);
     }
 
-    for (index, entry) in entries.iter_mut().take(count as usize).enumerate() {
-        let mut raw = [0u8; USER_ENTRY_BYTES as usize];
-        read_user(user, pointer + index as u64 * USER_ENTRY_BYTES as u64, &mut raw)?;
-        *entry = BoListEntry { raw_id: get32(&raw, 0) as u64, priority: get32(&raw, 4) };
+    const STRIDE: usize = USER_ENTRY_BYTES as usize;
+    let mut raw = [0u8; 16 * STRIDE];
+    for (index, batch) in entries[..count as usize].chunks_mut(16).enumerate() {
+        let address = pointer.checked_add((index * raw.len()) as u64).ok_or(Error::Fault)?;
+        read_user(user, address, &mut raw[..batch.len() * STRIDE])?;
+        for (entry, bytes) in batch.iter_mut().zip(raw.as_chunks::<STRIDE>().0) {
+            *entry = BoListEntry { raw_id: get32(bytes, 0) as u64, priority: get32(bytes, 4) };
+        }
     }
     Ok(())
 }
@@ -453,12 +463,13 @@ pub fn prepare_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
     }
 
     if let Some((id, offset)) = user_fence {
-        // The GPU writes the user fence through the GART, so the page must be bound.
-        match mm.bo_ref(id).ok().and_then(|bo| bo.gpu_address()) {
-            Some(address) => prepared.uf_address = Some(address + offset as u64),
-            None => {
+        // Validation establishes GTT residency. The command processor also needs
+        // a GART address, which ordinary GEM buffers acquire only on demand.
+        match mm.alloc_gart(bridge, id) {
+            Ok(base) => prepared.uf_address = Some(base + u64::from(offset)),
+            Err(error) => {
                 mm.release(reservation);
-                return Err(Error::InvalidArgument);
+                return Err(error);
             }
         }
     }
@@ -640,6 +651,8 @@ pub struct Plan {
     /// Gang members: entity and IP type; the leader is the member of the last IB.
     pub gang: [Option<(usize, u32)>; GANG_SIZE],
     pub gang_size: usize,
+    /// IB counts checked against the per-engine limits during planning.
+    pub ib_counts: [usize; GANG_SIZE],
     pub leader: usize,
     /// Device fences every member's first job waits for (finished, or only scheduled).
     pub deps: [Option<(FenceRef, bool)>; JOB_DEPS_KEEP],
@@ -654,6 +667,7 @@ impl Default for Plan {
         Plan {
             gang: [None; GANG_SIZE],
             gang_size: 0,
+            ib_counts: [0; GANG_SIZE],
             leader: 0,
             deps: [None; JOB_DEPS_KEEP],
             waits: [None; MAX_PLAN_DEPS],
@@ -707,7 +721,6 @@ pub fn plan_submit<B: ObjectBridge>(
     ctx.check_submit(file, parsed.ctx_id)?;
 
     *plan = Plan::default();
-    let mut counts = [0usize; GANG_SIZE];
     let mut de_preempt = 0;
 
     for ib in &bufs.ibs[..parsed.num_ibs] {
@@ -723,8 +736,8 @@ pub fn plan_submit<B: ObjectBridge>(
             }
         };
 
-        counts[member] += 1;
-        if counts[member] > max_ibs(ip) || ib.bytes / 4 > ib_packet_size_max_dw(ip) {
+        plan.ib_counts[member] += 1;
+        if plan.ib_counts[member] > max_ibs(ip) || ib.bytes / 4 > ib_packet_size_max_dw(ip) {
             return Err(Error::InvalidArgument);
         }
         // A secure IB needs a ring that runs them: gfx, and the VCN secure ring with TMZ.
@@ -874,7 +887,7 @@ pub fn push_submit<B: ObjectBridge>(
     // Whole or nothing: every member's entity must take all of its jobs.
     for (index, member) in plan.gang[..plan.gang_size].iter().enumerate() {
         let (entity, _) = member.ok_or(Error::InvalidArgument)?;
-        let jobs = member_ibs(ctx, sched, bridge, caller, parsed, ibs, plan, index)?.div_ceil(MAX_IBS);
+        let jobs = plan.ib_counts[index].div_ceil(MAX_IBS);
         if !sched.can_accept(entity, jobs) {
             return Err(Error::Busy);
         }
@@ -894,7 +907,7 @@ pub fn push_submit<B: ObjectBridge>(
         let mut desc = JobDesc::default();
         let mut first_job = true;
         let mut pending = 0;
-        let total = member_ibs(ctx, sched, bridge, caller, parsed, ibs, plan, member)?;
+        let total = plan.ib_counts[member];
         let mut seen = 0;
         let mut staged_at = [0usize; MAX_IBS];
         let mut staged_cursor = 0;
@@ -1007,27 +1020,6 @@ fn stage_jpeg_ibs(
     }
 
     Ok(alloc)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn member_ibs<B: ObjectBridge>(
-    ctx: &mut ContextManager,
-    sched: &mut Scheduler,
-    bridge: &mut B,
-    caller: &Caller,
-    parsed: &CsParsed,
-    ibs: &[CsIb],
-    plan: &Plan,
-    member: usize,
-) -> Result<usize> {
-    let (entity, _) = plan.gang[member].ok_or(Error::InvalidArgument)?;
-    let mut count = 0;
-    for ib in ibs {
-        if ctx.entity(sched, bridge, caller.file, parsed.ctx_id, ib.engine)? == entity {
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 #[allow(clippy::too_many_arguments)]

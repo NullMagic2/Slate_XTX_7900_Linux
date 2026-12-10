@@ -273,6 +273,7 @@ impl ContextManager {
             let id = self.contexts[slot].id;
             let _ = self.free(sched, bridge, file, id, done);
         }
+        sched.forget_vm(u64::from(file) + 1);
     }
 
     /// amdgpu_ctx_get_entity: creates the entity of (hw_ip, ring) at first use.

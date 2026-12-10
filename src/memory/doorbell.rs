@@ -17,7 +17,11 @@ const WORD_BITS: u64 = 64;
 /// (0x18f) in 64-bit doorbells, so kernel rings use the first 0x320 dwords: one page.
 pub const KERNEL_DOORBELL_DWORDS: u64 = (0x18f + 1) * 2;
 pub const DOORBELL_PAGE_BYTES: u64 = 4096;
-pub const KERNEL_DOORBELL_PAGES: u64 = (KERNEL_DOORBELL_DWORDS * 4).div_ceil(DOORBELL_PAGE_BYTES);
+/// AMDGPU reserves the paging page after the kernel rings, then one page
+/// for aggregated MES doorbells and one for KFD kernel operations. Never
+/// map these into a process's two-page slice.
+pub const KERNEL_DOORBELL_PAGES: u64 =
+    (crate::ip::mes11::MES_DOORBELL_START_DW as u64 * 4) / DOORBELL_PAGE_BYTES + 2;
 
 /// First-fit allocator over the doorbell BAR's pages; a set bit is a taken page.
 pub struct DoorbellPool<W: DerefMut<Target = [u64]>> {

@@ -118,6 +118,7 @@ impl ObjectBridge for Objects {
 /// User memory as sparse byte pages keyed by address.
 #[derive(Default)]
 struct User {
+    reads: usize,
     memory: HashMap<u64, u8>,
 }
 
@@ -140,6 +141,7 @@ impl UserBridge for User {
         Ok(())
     }
     fn copy_from_user(&mut self, user: u64, destination: &mut [u8]) -> Result<(), Error> {
+        self.reads += 1;
         for (offset, byte) in destination.iter_mut().enumerate() {
             *byte = *self.memory.get(&(user + offset as u64)).ok_or(Error::Fault)?;
         }
@@ -526,6 +528,35 @@ fn cs_parser_reads_every_chunk_kind_and_resolves_syncobjs() {
 }
 
 #[test]
+fn cs_array_copies_cover_partial_batches_and_report_missing_bytes() {
+    let mut user = User::default();
+    let mut sync = Sync::default();
+    let mut storage = Storage::new();
+    storage.ibs.resize(17, CsIb::default());
+    let chunks: Vec<_> = (0..17).map(|i| ib_chunk(0x1000 + i * 64, 64, ctx::HW_IP_GFX, 0)).collect();
+    let arg = cs_arg(&mut user, &chunks);
+    let parsed = cs::parse(&mut user, &mut sync, 0, 1, &arg, &mut storage.bufs()).unwrap();
+    assert_eq!(parsed.num_ibs, 17);
+    assert_eq!(storage.ibs[16].va, 0x1400);
+    assert_eq!(user.reads, 2 + 17 * 2, "two pointer copies plus headers and payloads");
+    user.memory.remove(&(0x10_0000 + 17 * 8 - 1));
+    assert_eq!(cs::parse(&mut user, &mut sync, 0, 1, &arg, &mut storage.bufs()), Err(Error::Fault));
+
+    let words: Vec<_> = (0..66).collect();
+    user.put_words(0x50_0000, &words);
+    let mut entries = [BoListEntry::default(); 34];
+    user.reads = 0;
+    cs::read_bo_handles(&mut user, 33, 0x50_0000, &mut entries).unwrap();
+    assert_eq!(user.reads, 3);
+    for (i, item) in entries[..33].iter().enumerate() {
+        assert_eq!((item.raw_id, item.priority), (2 * i as u64, 2 * i as u32 + 1));
+    }
+    assert_eq!(entries[33], BoListEntry::default());
+    assert_eq!(cs::read_bo_handles(&mut user, 34, 0x50_0000, &mut entries), Err(Error::Fault));
+    assert_eq!(cs::read_bo_handles(&mut user, 35, 0x50_0000, &mut entries), Err(Error::InvalidArgument));
+}
+
+#[test]
 fn cs_parser_rejects_what_upstream_rejects() {
     let mut sync = Sync::default();
     let parse = |chunks: &[(u32, Vec<u32>)], sync: &mut Sync| {
@@ -577,12 +608,12 @@ fn cs_planning_limits_gangs_and_ib_counts() {
         let parsed = CsParsed { ctx_id: id, num_ibs: ibs.len(), ..CsParsed::default() };
         let mut plan = Box::new(cs::Plan::default());
         cs::plan_submit(sched, mgr, objects, &caller(1), &parsed, &storage.bufs(), &Prepared::default(), &mut plan)
-            .map(|()| (plan.gang_size, plan.leader))
+            .map(|()| (plan.gang_size, plan.leader, plan.ib_counts))
     };
     let ib = |ip, ring, flags| CsIb { flags, va: 0x1000, bytes: 16, engine: (ip, 0, ring) };
 
     let gang = [ib(ctx::HW_IP_GFX, 0, 0), ib(ctx::HW_IP_COMPUTE, 0, 0), ib(ctx::HW_IP_GFX, 0, 0)];
-    assert_eq!(plan(&gang, &mut mgr, &mut sched, &mut objects), Ok((2, 0)), "the last IB's engine leads");
+    assert_eq!(plan(&gang, &mut mgr, &mut sched, &mut objects), Ok((2, 0, [2, 1, 0, 0])), "the last IB's engine leads");
     let five = [0, 1, 2, 3].map(|ring| ib(ctx::HW_IP_COMPUTE, ring, 0));
     let mut five = five.to_vec();
     five.push(ib(ctx::HW_IP_DMA, 0, 0));

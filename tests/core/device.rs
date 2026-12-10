@@ -1132,6 +1132,19 @@ fn cs_jobs_run_on_the_model_in_dependency_order_and_signal_their_fences() {
     }
     assert!(gang.members.iter().flatten().all(|fence| bound.sched.is_signaled(fence)));
 
+    // A paused graphics ring must not stall compute or lose its queued work.
+    let gfx = slate_xtx::submit::state::RING_GFX0;
+    bound.sched.pause_ring(gfx);
+    let paused = submit_cs(&mut bridge, &mut bound, &caller, ctx, &[gfx_ib], &[], vec![], &prepared).unwrap();
+    let other = submit_cs(&mut bridge, &mut bound, &caller, ctx, &[compute_ib], &[], vec![], &prepared).unwrap();
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    assert!(bound.sched.is_signaled(&other.leader.unwrap()));
+    assert!(!bound.sched.is_scheduled(&paused.leader.unwrap()));
+    bound.sched.resume_ring(gfx);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    assert!(bound.sched.is_signaled(&paused.leader.unwrap()));
+
     // A job waiting on a foreign fence stays queued; freeing its context cancels it.
     let mut objects = bridge.objects();
     let foreign_handle = objects.create_fence(0, 1).unwrap();
@@ -1151,6 +1164,19 @@ fn cs_jobs_run_on_the_model_in_dependency_order_and_signal_their_fences() {
     assert_eq!(finished[0].error, Some(Error::Canceled));
     assert_eq!(fence_state(blocked.leader_dma.unwrap()), Some(Some(Error::Canceled.to_errno())));
     assert_eq!(bound.contexts.contexts_in_use(), 0);
+
+    // Reopening the same file slot can recycle the root and update sequence.
+    // The first job then needs both a VM flush fence and the normal job fence.
+    bound.contexts.close_file(&mut bound.sched, &mut objects, caller.file, &mut |_| {});
+    let ctx = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+    let before = bound.submit.ring(gfx).unwrap().fence.sync_seq();
+    submit_cs(&mut bridge, &mut bound, &caller, ctx, &[gfx_ib], &[], vec![], &prepared).unwrap();
+    assert_eq!(bound.submit.ring(gfx).unwrap().fence.sync_seq(), before + 2);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    submit_cs(&mut bridge, &mut bound, &caller, ctx, &[gfx_ib], &[], vec![], &prepared).unwrap();
+    assert_eq!(bound.submit.ring(gfx).unwrap().fence.sync_seq(), before + 3);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    bound.contexts.close_file(&mut bound.sched, &mut objects, caller.file, &mut |_| {});
 
     // Remove fails whatever is still queued with ENODEV and leaves no owner behind.
     let ctx = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();

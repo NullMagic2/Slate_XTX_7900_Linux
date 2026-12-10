@@ -420,8 +420,10 @@ fn released_buffer_waits_for_job_pins_and_fences() {
     manager.unpin_job(&mut bridge, &mut fences, pin);
     assert_eq!(manager.stats().released_bos, 1, "fence still pending");
 
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0, "a busy fence needs another sweep");
     fences.completed.insert(1, 5);
     assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0);
     assert_eq!(manager.stats().released_bos, 0);
     assert_eq!(manager.gtt().used_pages(), 0);
 
@@ -1474,10 +1476,17 @@ fn with_a_copy_engine_page_tables_are_written_through_staging() {
     manager.gem_va(&mut bridge, &mut fences, file, &unmap).unwrap();
     assert_eq!(bridge.walk(root, (va >> 12) + 7).unwrap(), 0);
 
-    // The rebuild after VRAM loss stays on the CPU.
+    // GMC clears the GART on wake. The CPU must put every staging page
+    // back before the next engine update uses the existing window.
     let before = bridge.engine_jobs;
-    manager.rebuild_page_tables(&mut bridge).unwrap();
+    let pages = slate_xtx::memory::vm_update::PT_STAGING_PAGES as u64;
+    let entries: Vec<_> = (0..pages).map(|i| bridge.read64(GART_TABLE_OFFSET + i * 8)).collect();
+    bridge.vram_fill64(GART_TABLE_OFFSET, DUMMY_PAGE, pages).unwrap();
+    manager.rebuild_after_vram_loss(&mut bridge).unwrap();
     assert_eq!(bridge.engine_jobs, before);
+    for (i, entry) in entries.into_iter().enumerate() {
+        assert_eq!(bridge.read64(GART_TABLE_OFFSET + i as u64 * 8), entry);
+    }
 
     manager.shutdown(&mut bridge);
     assert_eq!(manager.gtt().gart_free_pages(), GART_PAGES, "the staging window left the GART");
@@ -1723,6 +1732,7 @@ fn doorbell_buffers_take_bar_pages_after_the_kernel_ones() {
     let bo = manager.lookup(&mut bridge, file, handle).unwrap();
 
     assert_eq!(bo.placement().domain, Domain::Doorbell);
+    assert_eq!(bo.placement().offset, 4 * PAGE, "exclude rings, paging, MES and KFD kernel pages");
     assert_eq!(bo.placement().offset, KERNEL_DOORBELL_PAGES * DOORBELL_PAGE_BYTES, "kernel doorbells stay first");
     assert!(manager.mmap_offset(&mut bridge, bo.id).is_ok(), "userspace maps its doorbells");
     assert_eq!(
@@ -1740,6 +1750,26 @@ fn doorbell_buffers_take_bar_pages_after_the_kernel_ones() {
 }
 
 // ---- KFD SVM migration (M15 KF11)
+
+#[test]
+fn svm_vram_clears_before_publishing_sparse_pages() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    bridge.engine = true;
+    bridge.vram.fill(0x57);
+    let waits = fences.waits;
+    let bo = manager.kfd_create_svm_vram(&mut bridge, &mut fences, file, 3 * PAGE).unwrap();
+    assert!(fences.waits > waits);
+    let mut vram = [0; 3];
+    manager.kfd_vram_pages(bo, 0, &mut vram).unwrap();
+    for page in vram {
+        let start = (page * PAGE) as usize;
+        assert!(bridge.vram[start..start + PAGE as usize].iter().all(|byte| *byte == 0));
+    }
+    manager.free_kernel_page(&mut bridge, &mut fences, bo);
+    fences.hung.push(ENGINE_RING);
+    assert_eq!(manager.kfd_create_svm_vram(&mut bridge, &mut fences, file, PAGE), Err(Error::TimedOut));
+}
 
 #[test]
 fn svm_vram_buffers_take_copies_and_map_in_parts() {
@@ -1792,4 +1822,52 @@ fn svm_vram_buffers_take_copies_and_map_in_parts() {
     drop(target);
     manager.free_kernel_page(&mut bridge, &mut fences, bo);
     assert!(manager.bo_ref(bo).is_err());
+}
+
+#[test]
+fn cs_maps_the_user_fence_once_and_applies_the_byte_offset() {
+    use slate_xtx::submit::cs::{prepare_buffers, BoSource, CsParsed, Prepared};
+
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (id, handle) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_GTT, 0)).unwrap();
+    let bo = manager.bo_ref(id).unwrap();
+    assert_eq!(bo.gpu_address(), None);
+    let free = manager.gtt().gart_free_pages();
+    let mut entries = [ReserveEntry { bo, usage: Usage::Write }];
+    let mut prepared = Prepared::default();
+    for offset in [32, 4088] {
+        let parsed = CsParsed { user_fence: Some((handle, offset)), ..CsParsed::default() };
+        let reservation = prepare_buffers(
+            &mut manager,
+            &mut bridge,
+            &mut fences,
+            file,
+            &parsed,
+            BoSource::None,
+            &mut entries,
+            &mut prepared,
+        )
+        .unwrap();
+        manager.release(reservation);
+        assert_eq!(prepared.uf_address, Some(GART_START + u64::from(offset)));
+        assert_eq!(manager.gtt().gart_free_pages(), free - 1);
+    }
+    // GMC clears all entries, but the GEM handle and its MC address survive.
+    // A second alloc_gart would reuse the existing range without writing it.
+    let entry = bridge.read64(GART_TABLE_OFFSET);
+    assert_ne!(entry, DUMMY_PAGE);
+    for _ in 0..2 {
+        bridge.vram_fill64(GART_TABLE_OFFSET, DUMMY_PAGE, 1).unwrap();
+        manager.rebuild_after_vram_loss(&mut bridge).unwrap();
+        assert_eq!(bridge.read64(GART_TABLE_OFFSET), entry, "restore the user fence on wake");
+        assert_eq!(manager.alloc_gart(&mut bridge, id).unwrap(), GART_START);
+        assert_eq!(manager.gtt().gart_free_pages(), free - 1);
+    }
+    manager.file_close(&mut bridge, &mut fences, file);
+    let released = bridge.drop_handle(DRM_FILE, handle).unwrap();
+    manager.gem_released(&mut bridge, &mut fences, BoId::from_raw(released).unwrap());
+    assert_eq!(manager.gtt().gart_free_pages(), free);
+    drop(manager);
+    assert_no_live_owners();
 }

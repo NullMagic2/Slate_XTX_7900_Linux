@@ -180,7 +180,9 @@ impl FenceDriver {
 
     /// True when seq has been written by the GPU, reading the writeback value.
     pub fn signaled(&mut self, mem: &mut (impl GpuMemory + ?Sized), seq: u32) -> Result<bool> {
-        if seq_passed(self.last_seq, seq) {
+        // A poll can see completion before the IRQ processes the fence slots.
+        // Reuse that observation without advancing the IRQ's signaling cursor.
+        if seq_passed(self.observed_seq(), seq) {
             return Ok(true);
         }
 

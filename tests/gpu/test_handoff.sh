@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Mock systemd and power/control. No privileged operations or hardware access.
 set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 device=$(mktemp -d)
 trap 'rm -rf -- "$device"' EXIT
 mkdir "$device/power"
@@ -86,7 +87,26 @@ echo auto > "$device/power/control"
 pass() { if [[ "$1" == "runtime suspend observed" ]]; then echo active > "$device/power/runtime_status"; fi; }
 stage_runtime_pm
 [[ $(cat "$device/power/control") == on ]]
+grep -q 'wake write returned 0' "$log_dir/wake.log"
 echo 'PASS explicit runtime cycle, failed wake and poisoned state'
+
+# A blocked sysfs write must leave evidence before it returns. A FIFO allows
+# the test to inspect the log while the writer is still asleep in open().
+mkfifo "$device/slow-control"
+python3 "$here/tests/gpu/pm_wake.py" "$device/slow-control" "$device/slow.log" &
+observer=$!
+for ((i=0; i<60; i++)); do
+    if grep -qs 's stack ' "$device/slow.log"; then break; fi
+    sleep 0.1
+done
+timeout 5 cat "$device/slow-control" > "$device/request"
+wait "$observer"
+grep -qx on "$device/request"
+grep -q 's stack ' "$device/slow.log"
+grep -q 'wake write returned 0' "$device/slow.log"
+if python3 "$here/tests/gpu/pm_wake.py" "$device" "$device/error.log"; then exit 1; fi
+grep -q 'wake write returned [1-9]' "$device/error.log"
+echo 'PASS delayed wake stack capture and failed write propagation'
 
 # Re-running bringup while Slate is poisoned must stop before connector reads.
 source <(sed -n '/^stage_preflight() {/,/^}/p; /^stage_bind() {/,/^}/p' "$(dirname "$0")/bringup.sh")

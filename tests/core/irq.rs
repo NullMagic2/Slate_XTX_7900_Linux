@@ -63,6 +63,7 @@ struct MockHw {
     regs: HashMap<u32, u32>,
     vram: Vec<u8>,
     next_vram: u64,
+    writes: Vec<(u64, usize)>,
     wb: Writeback,
     doorbells: Vec<(u32, u64)>,
     /// SMU mailbox double: messages with their parameters, the driver table address
@@ -80,6 +81,7 @@ impl MockHw {
             regs: HashMap::new(),
             vram: vec![0u8; 4 * 1024 * 1024],
             next_vram: 0x10000,
+            writes: Vec::new(),
             wb: Writeback::EMPTY,
             doorbells: Vec::new(),
             smu_messages: Vec::new(),
@@ -194,6 +196,7 @@ impl GpuMemory for MockHw {
     }
 
     fn write_vram(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.writes.push((offset, bytes.len()));
         let start = offset as usize;
         self.vram[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
@@ -400,6 +403,34 @@ fn iq01_primary_overflow_storm_recovers_and_in_reset_ignores_vectors() {
     ih.in_reset = true;
     write_vram32(&mut hw, ih.ih.wptr_vram, (after_wptr + IV_BYTES) & ih.ih.ptr_mask).unwrap();
     assert_eq!(ih.process(&mut hw, IhRingId::Primary, &mut |_, _, _| panic!("must ignore during reset")).unwrap(), 0);
+}
+
+#[test]
+fn gfx_commit_copies_each_contiguous_span_once_before_the_doorbell() {
+    let mut hw = MockHw::new();
+    let mut submit = SubmitState::EMPTY;
+    submit.wb = Writeback::init(&mut hw).unwrap();
+    let ring = &mut submit.gfx[0];
+    let place = RingPlace { me: 0, pipe: 0, queue: 0, instance: 0, doorbell_index: Some(10) };
+    ring.init(&mut hw, &mut submit.wb, "gfx0", place, DEFAULT_HW_SUBMISSION).unwrap();
+    let words: Vec<u32> = (0..512).map(|i| 0x1122_3300 + i).collect();
+    for start in [0, ring.buf_mask + 1 - 256] {
+        hw.writes.clear();
+        ring.wptr = u64::from(start);
+        ring.alloc(512).unwrap();
+        ring.write_all(&words);
+        ring.commit(&mut hw).unwrap();
+        let offset = ring.vram_offset;
+        let mut expected =
+            if start == 0 { vec![(offset, 2048)] } else { vec![(offset + u64::from(start) * 4, 1024), (offset, 1024)] };
+        expected.push((ring.wptr_vram, 8));
+        assert_eq!(hw.writes, expected);
+        assert_eq!(hw.doorbells.last(), Some(&(10, u64::from(start) + 512)));
+        for (i, word) in words.iter().enumerate() {
+            let pos = offset as usize + ((start as usize + i) & ring.buf_mask as usize) * 4;
+            assert_eq!(&hw.vram[pos..pos + 4], &word.to_le_bytes());
+        }
+    }
 }
 
 #[test]
@@ -822,4 +853,23 @@ fn iq05_ih_reserves_the_smu_table_and_asks_for_rearm_after_every_hw_init() {
     IpBlock::<MockHw>::resume(&mut ih, &mut hw).unwrap();
     assert!(ih.thermal_rearm);
     assert_eq!(ih.smu_table, Some(table));
+}
+
+#[test]
+fn repeated_fence_polls_reuse_completion_without_consuming_the_irq() {
+    let mut hw = MockHw::new();
+    let mut fence = slate_xtx::submit::fence::FenceDriver::EMPTY;
+    fence.init(VRAM_BASE, 0, 2, false).unwrap();
+    let seq = fence.next_seq();
+    hw.write_vram(0, &seq.to_le_bytes()).unwrap();
+    assert!(fence.signaled(&mut hw, seq).unwrap());
+    assert_eq!(fence.last_seq(), 0);
+    // Simulate a stale read. Completion of this sequence cannot go backwards.
+    hw.write_vram(0, &0u32.to_le_bytes()).unwrap();
+    assert!(fence.signaled(&mut hw, seq).unwrap());
+    let next = fence.next_seq();
+    assert!(!fence.signaled(&mut hw, next).unwrap());
+    hw.write_vram(0, &next.to_le_bytes()).unwrap();
+    assert!(fence.signaled(&mut hw, next).unwrap());
+    assert_eq!(fence.last_seq(), 0);
 }

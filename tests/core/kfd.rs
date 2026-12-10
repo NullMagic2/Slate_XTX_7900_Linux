@@ -670,6 +670,27 @@ fn smi_lines_follow_the_kfd_event_formats() {
 }
 
 #[test]
+fn coherent_host_mappings_bypass_gpu_caches() {
+    use slate_xtx::memory::pte::{VM_MTYPE_MASK, VM_MTYPE_UC, VM_PAGE_EXECUTABLE, VM_PAGE_WRITEABLE};
+
+    for policy in [alloc_flags::COHERENT, alloc_flags::EXT_COHERENT, alloc_flags::UNCACHED] {
+        let flags = process::map_flags(alloc_flags::USERPTR | policy | alloc_flags::WRITABLE);
+        assert_eq!(flags & VM_MTYPE_MASK, VM_MTYPE_UC);
+        assert_ne!(flags & VM_PAGE_WRITEABLE, 0);
+    }
+    assert_eq!(process::map_flags(alloc_flags::USERPTR) & VM_MTYPE_MASK, 0);
+
+    let mut range = SvmRange::new(1, 1);
+    assert_eq!(range.map_flags() & VM_MTYPE_MASK, VM_MTYPE_UC);
+    range.flags = svm::FLAG_EXT_COHERENT | svm::FLAG_GPU_RO | svm::FLAG_GPU_EXEC;
+    assert_eq!(range.map_flags() & VM_MTYPE_MASK, VM_MTYPE_UC);
+    assert_eq!(range.map_flags() & VM_PAGE_WRITEABLE, 0);
+    assert_ne!(range.map_flags() & VM_PAGE_EXECUTABLE, 0);
+    range.flags = 0;
+    assert_eq!(range.map_flags() & VM_MTYPE_MASK, 0);
+}
+
+#[test]
 fn register_pages_map_uncached() {
     use slate_xtx::memory::pte::{VM_MTYPE_MASK, VM_MTYPE_UC, VM_PAGE_WRITEABLE};
 

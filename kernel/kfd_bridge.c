@@ -1324,16 +1324,16 @@ void slate_xtx_bridge_kfd_svm_notifier_remove(u64 handle)
 
 #ifdef CONFIG_DEVICE_PRIVATE
 /*
- * One MEMORY_DEVICE_PRIVATE pagemap per device, registered the first time a range
- * migrates (its struct pages cost 1/64 of VRAM in RAM, so a desktop that never runs
- * ROCm never pays it). Page pfn base_pfn + n stands for VRAM page n. A page's
- * zone_device_data holds its SVM buffer slot + 1 above SLATE_KFD_SVM_SLOT_SHIFT and
- * its page index in that buffer below; Rust counts the pages each buffer has out.
+ * Reserve one PFN interval per device. Populate MEMORY_DEVICE_PRIVATE metadata
+ * only for sections reached by migration. PFN base_pfn + n is VRAM page n.
+ * Each page stores its SVM buffer slot + 1 in zone_device_data above
+ * SLATE_KFD_SVM_SLOT_SHIFT and its index in that buffer below. Rust tracks
+ * the number of outstanding pages in each buffer.
  */
 #define SLATE_KFD_SVM_SLOT_SHIFT 40
 
 struct slate_kfd_pgmap {
-    struct dev_pagemap pgmap;
+    struct dev_pagemap **sections;
     struct resource *res;
     struct drm_device *drm;
     u64 base_pfn;
@@ -1398,50 +1398,91 @@ static const struct dev_pagemap_ops slate_kfd_pgmap_ops = {
     .migrate_to_ram = slate_kfd_migrate_to_ram,
 };
 
-/* kgd2kfd_init_zone_device, on first use: the device's pagemap over bytes of VRAM. */
+/* Reserve the full aperture so VRAM offsets and the HMM owner stay stable. */
 int slate_xtx_bridge_kfd_pgmap_register(u32 index, u64 drm, u64 bytes, u64 *base_pfn)
 {
     struct slate_kfd_pgmap *map;
     struct drm_device *device = (struct drm_device *)(uintptr_t)drm;
     struct resource *res;
-    void *mapped;
     int error = 0;
 
-    if (index >= SLATE_KFD_DEVICES)
+    if (index >= SLATE_KFD_DEVICES || !bytes || !PAGE_ALIGNED(bytes))
         return -EINVAL;
     map = &slate_kfd_pgmaps[index];
 
     mutex_lock(&slate_kfd_pgmap_mutex);
     if (!map->live) {
-        res = request_free_mem_region(&iomem_resource, ALIGN(bytes, SZ_2M), "slate_xtx_svm");
+        res = request_free_mem_region(&iomem_resource, ALIGN(bytes, 1ULL << PA_SECTION_SHIFT), "slate_xtx_svm");
         if (IS_ERR(res)) {
             error = PTR_ERR(res);
             goto out;
         }
 
-        memset(&map->pgmap, 0, sizeof(map->pgmap));
-        map->pgmap.type = MEMORY_DEVICE_PRIVATE;
-        map->pgmap.range.start = res->start;
-        map->pgmap.range.end = res->end;
-        map->pgmap.nr_range = 1;
-        map->pgmap.ops = &slate_kfd_pgmap_ops;
-        map->pgmap.owner = map;
-        mapped = memremap_pages(&map->pgmap, dev_to_node(device->dev));
-        if (IS_ERR(mapped)) {
+        map->sections = kcalloc(resource_size(res) >> PA_SECTION_SHIFT, sizeof(*map->sections), GFP_KERNEL);
+        if (!map->sections) {
             release_mem_region(res->start, resource_size(res));
-            error = PTR_ERR(mapped);
+            error = -ENOMEM;
             goto out;
         }
 
         map->res = res;
         map->drm = device;
         map->base_pfn = res->start >> PAGE_SHIFT;
-        map->pages = resource_size(res) >> PAGE_SHIFT;
+        map->pages = bytes >> PAGE_SHIFT;
         map->index = index;
         WRITE_ONCE(map->live, true);
     }
     *base_pfn = map->base_pfn;
 
+out:
+    mutex_unlock(&slate_kfd_pgmap_mutex);
+    return error;
+}
+
+/* Called before taking the mmap lock. The buffer reference pins all installed
+ * sections until migration finishes. Keep earlier successes if a later one fails.
+ */
+static int slate_kfd_prepare_vram(struct slate_kfd_pgmap *map, const u64 *vram, u64 count)
+{
+    u64 i;
+    int error = 0;
+
+    mutex_lock(&slate_kfd_pgmap_mutex);
+    if (!map->live) {
+        error = -ENODEV;
+        goto out;
+    }
+    for (i = 0; i < count; ++i) {
+        u64 section = vram[i] >> PFN_SECTION_SHIFT;
+        struct dev_pagemap *pgmap;
+        void *mapped;
+
+        if (vram[i] >= map->pages) {
+            error = -EINVAL;
+            break;
+        }
+        if (map->sections[section])
+            continue;
+
+        pgmap = kzalloc(sizeof(*pgmap), GFP_KERNEL);
+        if (!pgmap) {
+            error = -ENOMEM;
+            break;
+        }
+        pgmap->type = MEMORY_DEVICE_PRIVATE;
+        pgmap->range.start = map->res->start + (section << PA_SECTION_SHIFT);
+        pgmap->range.end = pgmap->range.start + (1ULL << PA_SECTION_SHIFT) - 1;
+        pgmap->nr_range = 1;
+        pgmap->ops = &slate_kfd_pgmap_ops;
+        pgmap->owner = map;
+        mapped = memremap_pages(pgmap, dev_to_node(map->drm->dev));
+        if (IS_ERR(mapped)) {
+            error = PTR_ERR(mapped);
+            kfree(pgmap);
+            break;
+        }
+        map->sections[section] = pgmap;
+    }
 out:
     mutex_unlock(&slate_kfd_pgmap_mutex);
     return error;
@@ -1458,8 +1499,17 @@ void slate_xtx_bridge_kfd_pgmap_unregister(u32 index)
 
     mutex_lock(&slate_kfd_pgmap_mutex);
     if (map->live) {
+        unsigned long i;
+
         WRITE_ONCE(map->live, false);
-        memunmap_pages(&map->pgmap);
+        for (i = 0; i < (resource_size(map->res) >> PA_SECTION_SHIFT); ++i) {
+            if (!map->sections[i])
+                continue;
+            memunmap_pages(map->sections[i]);
+            kfree(map->sections[i]);
+        }
+        kfree(map->sections);
+        map->sections = NULL;
         release_mem_region(map->res->start, resource_size(map->res));
         map->res = NULL;
     }
@@ -1491,7 +1541,7 @@ bool slate_xtx_kfd_svm_page_info(u32 index, struct page *page, u32 *slot, u64 *p
 /*
  * One migrate_vma chunk inside a VMA (svm_migrate_vma_to_vram, svm_migrate_vma_to_ram).
  * To VRAM, system pages go to device pages slot's buffer pages first.. (VRAM pages
- * vram[]); absent pages copy the zero page. To RAM, our device pages go to fresh pages.
+ * vram[]); absent pages keep the pre-cleared contents. To RAM, our device pages go to fresh pages.
  * Rust copies between collection and finalize. Returns the pages migrated.
  */
 static long slate_kfd_migrate_chunk(struct slate_kfd_pgmap *map, struct vm_area_struct *vma, struct page *fault_page,
@@ -1499,7 +1549,6 @@ static long slate_kfd_migrate_chunk(struct slate_kfd_pgmap *map, struct vm_area_
                                     bool to_vram)
 {
     struct migrate_vma migrate = { 0 };
-    struct page *scratch = NULL;
     struct page **copy;
     unsigned long *buffer;
     unsigned long i, used = 0, moved = 0;
@@ -1519,14 +1568,6 @@ static long slate_kfd_migrate_chunk(struct slate_kfd_pgmap *map, struct vm_area_
     migrate.flags = to_vram ? MIGRATE_VMA_SELECT_SYSTEM : MIGRATE_VMA_SELECT_DEVICE_PRIVATE;
     slate_xtx_migrate_set_fault_page(&migrate, fault_page);
 
-    if (!to_vram) {
-        scratch = alloc_page(GFP_HIGHUSER);
-        if (!scratch) {
-            kvfree(buffer);
-            return -ENOMEM;
-        }
-    }
-
     error = migrate_vma_setup(&migrate);
     if (error)
         goto out;
@@ -1536,7 +1577,6 @@ static long slate_kfd_migrate_chunk(struct slate_kfd_pgmap *map, struct vm_area_
         u32 owner_slot;
         u64 owner_index;
 
-        copy[i] = to_vram ? ZERO_PAGE(0) : scratch;
         if (!(migrate.src[i] & MIGRATE_PFN_MIGRATE))
             continue;
 
@@ -1546,13 +1586,17 @@ static long slate_kfd_migrate_chunk(struct slate_kfd_pgmap *map, struct vm_area_
             /* A page a CPU fault still holds stays where it is (svm_migrate_copy_to_vram). */
             if (slate_xtx_zone_device_page_busy(target))
                 continue;
-            slate_xtx_zone_device_page_init(target, &map->pgmap);
+            slate_xtx_zone_device_page_init(target, map->sections[vram[i] >> PFN_SECTION_SHIFT]);
             target->zone_device_data =
                 (void *)(uintptr_t)(((u64)(slot + 1) << SLATE_KFD_SVM_SLOT_SHIFT) | (first + i));
             slate_xtx_rust_kfd_svm_page_get(map->index, slot);
             migrate.dst[i] = slate_xtx_migrate_dst(target);
-            if (source)
-                copy[i] = source;
+            /* Keep migrate.src/dst indexed by VA. Compact only the copy
+             * list, so holes and zero pages consume no DMA mappings. */
+            if (!source || source == ZERO_PAGE(0))
+                continue;
+            vram[used] = vram[i];
+            copy[used] = source;
         } else {
             struct page *target;
 
@@ -1562,16 +1606,16 @@ static long slate_kfd_migrate_chunk(struct slate_kfd_pgmap *map, struct vm_area_
             if (!target)
                 continue;
             lock_page(target);
-            vram[i] = page_to_pfn(source) - map->base_pfn;
+            vram[used] = page_to_pfn(source) - map->base_pfn;
             migrate.dst[i] = slate_xtx_migrate_dst(target);
-            copy[i] = target;
+            copy[used] = target;
         }
         used++;
     }
 
     if (used) {
-        handle = slate_xtx_kfd_pages_wrap(map->drm, copy, count);
-        error = handle ? slate_xtx_rust_kfd_svm_copy(map->index, vram, count, handle, to_vram) : -ENOMEM;
+        handle = slate_xtx_kfd_pages_wrap(map->drm, copy, used);
+        error = handle ? slate_xtx_rust_kfd_svm_copy(map->index, vram, used, handle, to_vram) : -ENOMEM;
         if (error == -ENODEV && handle)
             slate_xtx_bridge_pages_free(handle);
         if (error) {
@@ -1595,8 +1639,6 @@ static long slate_kfd_migrate_chunk(struct slate_kfd_pgmap *map, struct vm_area_
     migrate_vma_finalize(&migrate);
 
 out:
-    if (scratch)
-        __free_page(scratch);
     kvfree(buffer);
     return error ? error : (long)moved;
 }
@@ -1620,6 +1662,13 @@ long slate_xtx_bridge_kfd_migrate(u32 index, u64 tgid, u64 fault, u64 start, u64
     if (index >= SLATE_KFD_DEVICES || !READ_ONCE(slate_kfd_pgmaps[index].live))
         return -ENODEV;
     map = &slate_kfd_pgmaps[index];
+
+    if (to_vram) {
+        int error = slate_kfd_prepare_vram(map, vram, count);
+
+        if (error)
+            return error;
+    }
 
     if (vmf) {
         if (start < vmf->vma->vm_start || end > vmf->vma->vm_end)

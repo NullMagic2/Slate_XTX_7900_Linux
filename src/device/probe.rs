@@ -185,6 +185,8 @@ pub trait ProbeBridge {
     fn pci_restore_state(&mut self) {}
     /// A KERN_INFO line for bring-up diagnostics; the models drop it.
     fn log_info(&mut self, _message: core::fmt::Arguments<'_>) {}
+    /// Optional power transition checkpoints. These require no register reads.
+    fn trace_pm(&mut self, _stage: &str) {}
     /// Copies bytes to or from a BAR mapping at a byte offset (memcpy_toio, memcpy_fromio).
     fn mmio_write_bytes(&mut self, bar: u64, offset: u64, source: &[u8]) -> Result<(), Error>;
     fn mmio_read_bytes(&mut self, bar: u64, offset: u64, destination: &mut [u8]) -> Result<(), Error>;
@@ -1882,7 +1884,11 @@ impl ResetBlocks<'_> {
             // amdgpu_device_reinit_after_reset and amdgpu_device_resume both end with
             // amdgpu_device_ip_late_init, which gates clocks and power again.
             BlockStep::Resume => {
-                lifecycle.resume(&mut hw).and_then(|()| lifecycle.late_init(&mut hw)).map_err(|failure| {
+                let resumed = lifecycle.resume(&mut hw).and_then(|()| {
+                    hw.bridge.trace_pm("resume late init");
+                    lifecycle.late_init(&mut hw)
+                });
+                resumed.map_err(|failure| {
                     hw.bridge.log_info(format_args!("resume block failure: {:?}", failure));
                     if failure.block == BlockType::Gfx {
                         use crate::ip::{gfx11, mes11};
@@ -1915,6 +1921,7 @@ impl ResetBlocks<'_> {
 
         // The video rings come back gated; their ring tests run as at probe.
         if step == BlockStep::Resume && result.is_ok() {
+            hw.bridge.trace_pm("resume video tests");
             let _ = video_first_use(&mut hw, &mut *self.psp, &mut *self.vcn, &mut *self.jpeg);
         }
         result
@@ -2399,11 +2406,14 @@ pub fn suspend_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice)
 /// then the IB tests. Memory comes back after this (memory::resume_memory).
 pub fn resume_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) -> Result<(), Error> {
     let registers = device.objects.handle(ProbeStage::RegistersMapped).ok_or(Error::NoDevice)?;
+    bridge.trace_pm("resume POST check");
     repost_if_needed(bridge, device, registers)
         .inspect_err(|e| bridge.log_info(format_args!("resume POST: {:?}", e)))?;
 
     let mut parts = recovery_parts(device).ok_or(Error::NoDevice)?;
+    bridge.trace_pm("resume IP blocks");
     parts.blocks.system_resume(bridge, parts.submit)?;
+    bridge.trace_pm("resume ring tests");
     with_submission(bridge, device, |hw, s, _, _, _| {
         let ready = s.ready;
         let tested = crate::submit::ib::ring_tests(hw, s);

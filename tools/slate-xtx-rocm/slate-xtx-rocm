@@ -32,6 +32,12 @@ if [[ $(id -u) -ne 0 || -z "${SUDO_UID:-}" ]]; then
     exit 1
 fi
 
+# sudo may leave HOME pointing at root. Give ROCm the caller's compiler
+# cache only after dropping privileges, in both KFD configurations.
+caller_home=$(getent passwd "$SUDO_UID" | cut -d: -f6)
+[[ $caller_home == /* ]] || { echo "error: no home for uid $SUDO_UID" >&2; exit 1; }
+set -- env -- "HOME=$caller_home" "$@"
+
 device=/dev/$name
 topology=/sys/devices/virtual/$name/$name
 if [[ ! -e $device && -e /dev/kfd && $name == slate_kfd ]]; then

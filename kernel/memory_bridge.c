@@ -245,7 +245,7 @@ static struct slate_xtx_memory_work slate_xtx_memory_works[SLATE_XTX_MEMORY_LOCK
 void slate_xtx_bridge_memory_work_queue(u32 index)
 {
     if (index < SLATE_XTX_MEMORY_LOCKS)
-        queue_work(system_wq, &slate_xtx_memory_works[index].work);
+        queue_work(system_unbound_wq, &slate_xtx_memory_works[index].work);
 }
 
 /* Returns once the work is neither queued nor running. */

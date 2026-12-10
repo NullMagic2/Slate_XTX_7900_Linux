@@ -348,6 +348,14 @@ fn fault(bound: &Bound, drm: u64, tgid: u64, item: &ToMap) -> Result<Faulted> {
 /// the table has no room to split it, which moves it to system memory.
 #[inline(never)]
 fn place(bound: &Bound, drm: u64, tgid: u64, item: &ToMap, allow_vram: bool, who: &migrate::Who) -> Result<Faulted> {
+    // As in svm_range_trigger_migration, prefetch a new range before HMM
+    // populates it. migrate_vma can supply zeroes for untouched pages. Always
+    // fault afterwards to check permissions, residency and the notifier sequence.
+    if item.new_notifier && allow_vram && item.want_vram == Some(true) && room_to_split(who.slot) {
+        let _ = migrate::to_vram(bound, drm, tgid, item.start, item.pages(), who);
+        return fault(bound, drm, tgid, item);
+    }
+
     let first = fault(bound, drm, tgid, item)?;
     let in_vram = match first.pages {
         Pages::System(_) => Some(false),

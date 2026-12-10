@@ -4,7 +4,7 @@
 //! Ported from: amdgpu_device.c amdgpu_device_evict_resources and amdgpu_device_prepare
 //! (prepare_suspend eviction), amdgpu_vm.c page-table restore after VRAM loss, 7.4-rc6.
 //! Architecture: the power code (PM06) calls plan_suspend and evict_for_suspend from
-//! prepare_suspend and rebuild_page_tables after resume. Unlike upstream, the move is
+//! prepare_suspend and rebuild_after_vram_loss after resume. Unlike upstream, the move is
 //! sized against free RAM first and refused cleanly when it would push the machine into
 //! swap (Areas for Improvement 2); pinned buffers such as scanout stay in VRAM, and for
 //! hibernation their contents are also saved to RAM (backup_pinned, from freeze) and
@@ -242,13 +242,18 @@ impl<S: MemoryStorage> MemoryManager<S> {
         result
     }
 
-    /// After a reset that lost VRAM (recovery, RC11): the long-lived GART binding of the
-    /// page-table staging pages is written again (as upstream's GTT manager recovers),
-    /// then every directory and page table. Moves and clears restart from there.
+    /// GMC clears the GART on every hardware resume. As in amdgpu_gtt_mgr_recover,
+    /// restore existing MC addresses before the next GPU access. This includes
+    /// GEM user fences and queue buffers as well as the page-table staging area.
     pub fn rebuild_after_vram_loss<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<()> {
         if let Some(staging) = self.pt_staging.as_ref() {
             let (range, pages) = (staging.gart, &staging.pages);
             self.gtt.rewrite(bridge, &range, pages, true)?;
+        }
+
+        for bo in self.bos.iter().filter(|bo| bo.gart.pages != 0) {
+            let pages = bo.pages.as_ref().ok_or(Error::InvalidArgument)?;
+            self.gtt.rewrite(bridge, &bo.gart, pages, bo.cached())?;
         }
 
         self.rebuild_page_tables(bridge)

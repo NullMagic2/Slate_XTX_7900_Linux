@@ -14,7 +14,7 @@
 
 use crate::error::{Error, Result};
 use crate::memory::bo::BoId;
-use crate::memory::pte::{VM_PAGE_EXECUTABLE, VM_PAGE_READABLE, VM_PAGE_WRITEABLE};
+use crate::memory::pte::{VM_MTYPE_UC, VM_PAGE_EXECUTABLE, VM_PAGE_READABLE, VM_PAGE_WRITEABLE};
 use crate::uapi::kfd::{read_u32, read_u64, write_u32};
 
 /// kfd_ioctl_svm_args: start_addr, size, op, nattr, then the attribute pairs.
@@ -42,6 +42,7 @@ pub const FLAG_COHERENT: u32 = 0x2;
 pub const FLAG_GPU_RO: u32 = 0x8;
 pub const FLAG_GPU_EXEC: u32 = 0x10;
 pub const FLAG_GPU_ALWAYS_MAPPED: u32 = 0x40;
+pub const FLAG_EXT_COHERENT: u32 = 0x80;
 
 /// amdgpu_svm_default_granularity (9: 2 MiB), capped at 0x1b; set_attr caps at 0x3f.
 pub const DEFAULT_GRANULARITY: u8 = 9;
@@ -130,6 +131,10 @@ impl SvmRange {
     /// with GPU_EXEC (svm_range_get_pte_flags for system memory).
     pub fn map_flags(&self) -> u32 {
         let mut flags = VM_PAGE_READABLE;
+        // GC 11 uses uncached GPU mappings for coherent SVM ranges.
+        if self.flags & (FLAG_COHERENT | FLAG_EXT_COHERENT) != 0 {
+            flags |= VM_MTYPE_UC;
+        }
         if self.flags & FLAG_GPU_RO == 0 {
             flags |= VM_PAGE_WRITEABLE;
         }

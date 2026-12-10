@@ -271,13 +271,21 @@ impl<S: MemoryStorage> MemoryManager<S> {
     ) -> Result<BoId> {
         let size = size.next_multiple_of(KFD_ALIGNMENT);
         let client = self.creating_client(file);
-        let flags = create::NO_CPU_ACCESS | create::VRAM_WIPE_ON_RELEASE;
+        let flags = create::NO_CPU_ACCESS | create::VRAM_WIPE_ON_RELEASE | create::VRAM_CLEARED;
         let id = self.create_object(bridge, fences, size, KFD_ALIGNMENT, DOMAIN_VRAM, flags, client)?;
         self.note_created(bridge, id);
 
         if self.record(id)?.domain != Domain::Vram {
             self.gem_released(bridge, fences, id);
             return Err(Error::NoSpace);
+        }
+        // migrate_vma leaves untouched pages in place. Their zeroes must
+        // be visible before any device-private page can be published.
+        if let Some(fence) = self.record(id)?.kernel_fence {
+            if let Err(error) = fences.wait(&fence, MOVE_IDLE_WAIT_MS) {
+                self.gem_released(bridge, fences, id);
+                return Err(error);
+            }
         }
         self.record_mut(id)?.pins += 1;
         Ok(id)

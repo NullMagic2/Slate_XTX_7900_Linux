@@ -76,8 +76,6 @@ pub struct RingFuncs {
 pub const MAX_DW: u32 = 1024;
 const DWORD_BYTES: u64 = 4;
 const RING_ALIGN: u64 = 4096;
-/// Staged dwords copy to VRAM in chunks of this many.
-const FLUSH_CHUNK: usize = 64;
 
 /// amdgpu_sched_hw_submission default, and the per-type overrides of amdgpu_ring_init.
 pub const DEFAULT_HW_SUBMISSION: u32 = 2;
@@ -230,7 +228,7 @@ pub struct Ring {
     pub regs: RingRegs,
     /// The fence context of the last job, to spot context switches (current_ctx).
     pub current_ctx: u64,
-    staged: [u32; MAX_DW as usize],
+    staged: [[u8; 4]; MAX_DW as usize],
     staged_count: usize,
 }
 
@@ -266,7 +264,7 @@ impl Ring {
             vm_inv_eng: 0,
             regs: RingRegs::EMPTY,
             current_ctx: 0,
-            staged: [0; MAX_DW as usize],
+            staged: [[0; 4]; MAX_DW as usize],
             staged_count: 0,
         }
     }
@@ -352,7 +350,7 @@ impl Ring {
     /// amdgpu_ring_write.
     pub fn write(&mut self, value: u32) {
         if self.staged_count < self.staged.len() {
-            self.staged[self.staged_count] = value;
+            self.staged[self.staged_count] = value.to_le_bytes();
             self.staged_count += 1;
         }
 
@@ -402,23 +400,16 @@ impl Ring {
     }
 
     fn flush_staged(&mut self, hw: &mut dyn RingHardware) -> Result<()> {
-        let count = self.staged_count;
-        let ring_dwords = self.buf_mask as usize + 1;
-        let mut done = 0;
-
-        // Copies in chunks of FLUSH_CHUNK dwords so the stack stays small, splitting
-        // at the end of the ring buffer.
-        while done < count {
-            let position = ((self.wptr_old as usize) + done) & self.buf_mask as usize;
-            let length = (count - done).min(FLUSH_CHUNK).min(ring_dwords - position);
-            let mut bytes = [0u8; FLUSH_CHUNK * 4];
-
-            for (index, value) in self.staged[done..done + length].iter().enumerate() {
-                bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
-            }
-
-            hw.write_vram(self.vram_offset + position as u64 * DWORD_BYTES, &bytes[..length * 4])?;
-            done += length;
+        // Stage in GPU byte order so each contiguous span goes straight to
+        // the BAR. An allocation fits in the ring and can wrap only once.
+        let start = self.wptr_old as usize & self.buf_mask as usize;
+        let words = &self.staged[..self.staged_count];
+        let (tail, head) = words.split_at(words.len().min(self.buf_mask as usize + 1 - start));
+        if !tail.is_empty() {
+            hw.write_vram(self.vram_offset + start as u64 * DWORD_BYTES, tail.as_flattened())?;
+        }
+        if !head.is_empty() {
+            hw.write_vram(self.vram_offset, head.as_flattened())?;
         }
 
         self.staged_count = 0;

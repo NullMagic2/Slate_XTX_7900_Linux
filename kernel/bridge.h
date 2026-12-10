@@ -227,6 +227,7 @@ SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_syncobj_add_point(u64 drm_file, u32 h
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_thermal_check_schedule(u32 index, u64 delay_ms);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_thermal_check_cancel(u32 index);
 SLATE_BRIDGE_CALLBACK s32 slate_xtx_bridge_param_runpm(void);
+SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_trace_runpm(void);
 SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_param_ppfeaturemask(void);
 SLATE_BRIDGE_CALLBACK u64 slate_xtx_bridge_param_cg_mask(void);
 SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_param_pg_mask(void);
@@ -240,6 +241,7 @@ SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_audio_enabled(u64 pdev);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_runpm_init(u64 pdev, u32 autosuspend_ms);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_runpm_fini(u64 pdev);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_runpm_get(u64 pdev);
+SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_runpm_get_if_active(u64 pdev);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_runpm_put(u64 pdev);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_power_work_schedule(u32 index, u64 delay_ms);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_power_work_cancel(u32 index);

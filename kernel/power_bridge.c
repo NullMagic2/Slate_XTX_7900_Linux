@@ -32,6 +32,15 @@ static int slate_xtx_runpm = -1;
 module_param_named(runpm, slate_xtx_runpm, int, 0444);
 MODULE_PARM_DESC(runpm, "Runtime PM (-2 = auto ignoring displays, -1 = auto, 0 = off, 1 = BACO, 2 = BAMACO)");
 
+static bool slate_xtx_trace_runpm;
+module_param_named(trace_runpm, slate_xtx_trace_runpm, bool, 0444);
+MODULE_PARM_DESC(trace_runpm, "Log suspend and wake checkpoints without extra device reads");
+
+u32 slate_xtx_bridge_trace_runpm(void)
+{
+    return slate_xtx_trace_runpm;
+}
+
 static unsigned int slate_xtx_ppfeaturemask = 0xfff7bfff;
 module_param_named(ppfeaturemask, slate_xtx_ppfeaturemask, uint, 0444);
 MODULE_PARM_DESC(ppfeaturemask, "Powerplay feature mask (default 0xfff7bfff; 0x4000 enables OverDrive)");
@@ -177,6 +186,12 @@ int slate_xtx_bridge_runpm_get(u64 pdev)
         return error;
     }
     return 0;
+}
+
+/* Like amdgpu_pm_get_access_if_active, never wake a sleeping GPU to read sensors. */
+int slate_xtx_bridge_runpm_get_if_active(u64 pdev)
+{
+    return pm_runtime_get_if_active(&((struct pci_dev *)(uintptr_t)pdev)->dev);
 }
 
 void slate_xtx_bridge_runpm_put(u64 pdev)

@@ -153,7 +153,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             self.move_to(bridge, fences, id, Domain::Gtt)?;
         }
         if self.record(id)?.domain == Domain::Gtt {
-            self.alloc_gart(bridge, id)?;
+            return self.alloc_gart(bridge, id);
         }
 
         self.bo_ref(id)?.gpu_address().ok_or(Error::InvalidArgument)
@@ -162,20 +162,18 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// amdgpu_ttm_alloc_gart: a GTT buffer's pages get a GART window, so kernel users
     /// (MES, the CP) can reach it by MC address. The window goes when the pages leave
     /// GTT or the buffer is freed (placement.rs release).
-    pub fn alloc_gart<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) -> Result<()> {
+    pub fn alloc_gart<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) -> Result<u64> {
         let slot = id.slot as usize;
         let record = self.record(id)?;
         if record.domain != Domain::Gtt {
             return Err(Error::InvalidArgument);
         }
-        if record.gart.pages != 0 {
-            return Ok(());
+        if record.gart.pages == 0 {
+            let cached = record.cached();
+            let pages = self.bos[slot].pages.as_ref().ok_or(Error::InvalidArgument)?;
+            self.bos[slot].gart = self.gtt.bind(bridge, pages, cached)?;
         }
-        let cached = record.cached();
-        let pages = self.bos[slot].pages.as_ref().ok_or(Error::InvalidArgument)?;
-        let window = self.gtt.bind(bridge, pages, cached)?;
-        self.bos[slot].gart = window;
-        Ok(())
+        Ok(self.gtt.gpu_address(&self.bos[slot].gart))
     }
 
     /// amdgpu_amdkfd_map_gtt_bo_to_gart for a KFD queue's write pointer: the buffer goes
@@ -190,9 +188,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         if self.record(id)?.domain != Domain::Gtt {
             self.move_to(bridge, fences, id, Domain::Gtt)?;
         }
-        self.alloc_gart(bridge, id)?;
-
-        self.bo_ref(id)?.gpu_address().ok_or(Error::InvalidArgument)
+        self.alloc_gart(bridge, id)
     }
 
     /// The 64-bit value at a VA of the file's VM, read by the CPU from the buffer behind

@@ -51,6 +51,7 @@ use slate_xtx::vbios::PciLocation;
 // Power management bridge calls (M09), kept apart from the main block below.
 extern "C" {
     fn slate_xtx_bridge_param_runpm() -> i32;
+    fn slate_xtx_bridge_trace_runpm() -> u32;
     fn slate_xtx_bridge_param_ppfeaturemask() -> u32;
     fn slate_xtx_bridge_param_cg_mask() -> u64;
     fn slate_xtx_bridge_param_pg_mask() -> u32;
@@ -64,6 +65,7 @@ extern "C" {
     fn slate_xtx_bridge_runpm_init(pdev: u64, autosuspend_ms: u32);
     fn slate_xtx_bridge_runpm_fini(pdev: u64);
     fn slate_xtx_bridge_runpm_get(pdev: u64) -> i32;
+    fn slate_xtx_bridge_runpm_get_if_active(pdev: u64) -> i32;
     fn slate_xtx_bridge_runpm_put(pdev: u64);
     fn slate_xtx_bridge_power_work_schedule(index: u32, delay_ms: u64);
     fn slate_xtx_bridge_power_work_cancel(index: u32);
@@ -580,6 +582,10 @@ impl ProbeBridge for KernelProbe {
 
     fn log_info(&mut self, message: fmt::Arguments<'_>) {
         log(LOG_INFO, message);
+    }
+
+    fn trace_pm(&mut self, stage: &str) {
+        power::trace_pm(format_args!("{}", stage));
     }
 
     fn pci_save_state(&mut self) -> Result<(), Error> {

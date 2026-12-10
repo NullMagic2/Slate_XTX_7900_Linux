@@ -71,6 +71,7 @@ pub struct TimedOutJob {
 /// Entities per device: one kernel entity per ring, the background entity, the rest for
 /// contexts.
 pub const MAX_ENTITIES: usize = 96;
+const _: () = assert!(MAX_ENTITIES <= u128::BITS as usize);
 pub const KERNEL_ENTITIES: usize = NUM_RINGS as usize;
 
 /// The low-priority kernel entity on SDMA0 that runs the reserve's restore copies
@@ -186,7 +187,10 @@ pub struct Finished {
 /// Per-device scheduler state.
 pub struct Scheduler {
     entities: [Entity; MAX_ENTITIES],
+    /// One bit per nonempty software queue, including paused and blocked work.
+    queued_entities: u128,
     jobs: [Job; MAX_JOBS],
+    unused_ibs: bool,
     inflight: [[Option<u16>; HW_SUBMISSION]; NUM_RINGS as usize],
     round_robin: [[usize; PRIORITIES.len()]; NUM_RINGS as usize],
     /// Rings that passed their tests, as run last saw them; push binds entities to these.
@@ -267,7 +271,9 @@ fn timeline(entity: usize) -> u32 {
 impl Scheduler {
     pub const EMPTY: Scheduler = Scheduler {
         entities: [EMPTY_ENTITY; MAX_ENTITIES],
+        queued_entities: 0,
         jobs: [const { EMPTY_JOB }; MAX_JOBS],
+        unused_ibs: false,
         inflight: [[None; HW_SUBMISSION]; NUM_RINGS as usize],
         round_robin: [[0; PRIORITIES.len()]; NUM_RINGS as usize],
         ready_rings: 0,
@@ -284,8 +290,10 @@ impl Scheduler {
         for job in self.jobs.iter_mut() {
             *job = EMPTY_JOB;
         }
+        self.queued_entities = 0;
         self.inflight = [[None; HW_SUBMISSION]; NUM_RINGS as usize];
         self.round_robin = [[0; PRIORITIES.len()]; NUM_RINGS as usize];
+        self.unused_ibs = false;
         self.ready_rings = 0;
         self.paused_rings = 0;
         self.timeouts = TimeoutConfig::DEFAULT;
@@ -438,6 +446,9 @@ impl Scheduler {
 
     /// Returns the pool IBs of jobs that finished without running (cancelled entities).
     fn release_unrun_ibs(&mut self, s: &mut SubmitState) {
+        if !core::mem::take(&mut self.unused_ibs) {
+            return;
+        }
         for job in self.jobs.iter_mut().filter(|job| !job.in_use) {
             if let Some(ib) = job.pool_ib.take() {
                 s.ib_pool.release(&ib);
@@ -465,7 +476,7 @@ impl Scheduler {
         deps: &mut [Option<Dependency>],
         cookie: u64,
     ) -> Result<FenceRef> {
-        let state = *self.entities.get(entity).filter(|entity| entity.in_use).ok_or(Error::InvalidArgument)?;
+        let state = self.entities.get(entity).filter(|entity| entity.in_use).ok_or(Error::InvalidArgument)?;
 
         if let Some(error) = state.error {
             return Err(error);
@@ -502,6 +513,7 @@ impl Scheduler {
 
         let ready = self.ready_rings;
         let _ = self.bind_ring(entity, ready);
+        self.queued_entities |= 1 << entity;
         let entity = &mut self.entities[entity];
         entity.queue[(entity.head + entity.len) % ENTITY_JOBS] = slot as u16;
         entity.len += 1;
@@ -585,6 +597,16 @@ impl Scheduler {
         Some(best)
     }
 
+    /// A file slot, root page and TLB sequence can all repeat on reopen.
+    /// Drop the cached owner but keep the fence protecting outstanding work.
+    pub(super) fn forget_vm(&mut self, vm_id: u64) {
+        for id in self.vmids.iter_mut().skip(FIRST_VMID) {
+            if id.owner == vm_id {
+                id.owner = 0;
+            }
+        }
+    }
+
     /// amdgpu_vmid_grab: an id this VM already holds with the same page directory needs
     /// no flush; otherwise the least recently used idle id is taken and flushed.
     fn grab_vmid(&mut self, s: &SubmitState, vm: &VmBinding) -> Option<(u32, bool)> {
@@ -630,16 +652,24 @@ impl Scheduler {
     ) -> Result<u32> {
         let mut started = 0;
         self.release_unrun_ibs(s);
-        self.ready_rings = (0..NUM_RINGS).filter(|ring| s.is_ready(*ring)).fold(0, |mask, ring| mask | 1 << ring);
+        self.ready_rings = s.ready & ((1 << NUM_RINGS) - 1);
 
         loop {
+            // Only visit rings with queued work. Recompute after a dispatch so a
+            // newly bound entity no longer nominates its other eligible rings.
+            let mut pending = 0;
+            let mut queued = self.queued_entities;
+            while queued != 0 {
+                let entity = &self.entities[queued.trailing_zeros() as usize];
+                queued &= queued - 1;
+                pending |= entity.ring.map_or(entity.rings, |ring| 1 << ring);
+            }
+            pending &= self.ready_rings & !self.paused_rings;
             let mut progressed = false;
-
-            for ring in 0..NUM_RINGS {
-                if !s.is_ready(ring)
-                    || self.is_ring_paused(ring)
-                    || self.inflight[ring as usize].iter().all(|slot| slot.is_some())
-                {
+            while pending != 0 {
+                let ring = pending.trailing_zeros();
+                pending &= pending - 1;
+                if self.inflight[ring as usize].iter().all(|slot| slot.is_some()) {
                     continue;
                 }
 
@@ -667,12 +697,14 @@ impl Scheduler {
         for (level, priority) in PRIORITIES.iter().enumerate() {
             let start = self.round_robin[ring as usize][level];
 
-            for step in 0..MAX_ENTITIES {
-                let index = (start + step) % MAX_ENTITIES;
-                let entity = self.entities[index];
+            // Start at the round-robin cursor and wrap through the set bits.
+            let mut candidates = self.queued_entities.rotate_right(start as u32);
+            while candidates != 0 {
+                let index = (start + candidates.trailing_zeros() as usize) % u128::BITS as usize;
+                candidates &= candidates - 1;
+                let entity = &self.entities[index];
 
-                if !entity.in_use || entity.priority != *priority || entity.len == 0 || entity.rings & (1 << ring) == 0
-                {
+                if entity.priority != *priority || entity.rings & (1 << ring) == 0 {
                     continue;
                 }
                 if entity.ring.is_some_and(|bound| bound != ring) {
@@ -682,6 +714,7 @@ impl Scheduler {
                     continue;
                 }
 
+                let entity = &self.entities[index];
                 let slot = entity.queue[entity.head] as usize;
                 if self.job_ready(bridge, slot) {
                     self.round_robin[ring as usize][level] = index + 1;
@@ -693,6 +726,18 @@ impl Scheduler {
         None
     }
 
+    /// Pop one job for dispatch or cancellation.
+    fn dequeue(&mut self, entity: usize) -> usize {
+        let state = &mut self.entities[entity];
+        let slot = state.queue[state.head] as usize;
+        state.head = (state.head + 1) % ENTITY_JOBS;
+        state.len -= 1;
+        if state.len == 0 {
+            self.queued_entities &= !(1 << entity);
+        }
+        slot
+    }
+
     /// amdgpu_job_run: VMID, the job's IBs and fence on the ring.
     fn run_one(
         &mut self,
@@ -702,10 +747,7 @@ impl Scheduler {
         entity: usize,
         now_ms: u64,
     ) -> Result<()> {
-        let state = &mut self.entities[entity];
-        let slot = state.queue[state.head] as usize;
-        state.head = (state.head + 1) % ENTITY_JOBS;
-        state.len -= 1;
+        let slot = self.dequeue(entity);
 
         let mut desc = self.jobs[slot].desc;
         let explicit = self.jobs[slot].deps.iter().any(|dep| dep.is_some());
@@ -787,6 +829,7 @@ impl Scheduler {
         }
         self.jobs[slot].in_use = false;
         // A pool IB left here never ran; run_at returns it to the pool.
+        self.unused_ibs |= self.jobs[slot].pool_ib.is_some();
         self.jobs[slot].fault = None;
         self.jobs[slot].hw = None;
         self.jobs[slot].vm = None;
@@ -843,10 +886,7 @@ impl Scheduler {
         }
 
         while self.entities[entity].len > 0 {
-            let state = &mut self.entities[entity];
-            let slot = state.queue[state.head] as usize;
-            state.head = (state.head + 1) % ENTITY_JOBS;
-            state.len -= 1;
+            let slot = self.dequeue(entity);
             self.finish(bridge, slot, Some(Error::Canceled), done);
         }
 
@@ -873,6 +913,7 @@ impl Scheduler {
     /// Device removal or a failed reset: every queued and running job fails with error,
     /// its dependencies (and their wakeup callbacks) are dropped and the rings forget it.
     pub fn shutdown<B: ObjectBridge>(&mut self, bridge: &mut B, error: Error, done: &mut dyn FnMut(Finished)) {
+        self.queued_entities = 0;
         self.inflight = [[None; HW_SUBMISSION]; NUM_RINGS as usize];
 
         for entity in 0..MAX_ENTITIES {
@@ -900,7 +941,8 @@ impl Scheduler {
             Some(state) if state.in_use => state,
             _ => return false,
         };
-        state.len + count <= ENTITY_JOBS && MAX_JOBS - self.jobs_in_use() >= count
+        count <= ENTITY_JOBS - state.len
+            && self.jobs.iter().filter(|job| !job.in_use && job.pool_ib.is_none()).take(count).count() == count
     }
 
     /// Jobs not yet finished, queued or running.
@@ -1051,10 +1093,7 @@ impl Scheduler {
         }
 
         while self.entities[entity].len > 0 {
-            let state = &mut self.entities[entity];
-            let slot = state.queue[state.head] as usize;
-            state.head = (state.head + 1) % ENTITY_JOBS;
-            state.len -= 1;
+            let slot = self.dequeue(entity);
             self.finish(bridge, slot, Some(Error::Canceled), done);
         }
 

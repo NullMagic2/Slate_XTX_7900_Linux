@@ -146,7 +146,7 @@ pub(super) fn detach_locked(kfd: &mut KfdState, index: usize) {
     }
 }
 
-/// kgd2kfd_init_zone_device on first use, for the whole of VRAM.
+/// Reserve stable VRAM PFNs. The bridge registers each section on first migration.
 fn ensure_pgmap(index: usize, drm: u64) -> Result<()> {
     match PGMAP_LIVE.get(index).map(|live| live.load(Ordering::Acquire)) {
         Some(PGMAP_REGISTERED) => return Ok(()),
@@ -156,7 +156,7 @@ fn ensure_pgmap(index: usize, drm: u64) -> Result<()> {
     }
     let vram = with_device(index, |_, device| device.vram_size).ok_or(Error::NoDevice)?;
     let mut base_pfn = 0;
-    // SAFETY: registers the device's pagemap once; process context, no driver lock held
+    // SAFETY: reserves the device's PFN range once; process context, no driver lock held
     // that page faults or reclaim take.
     super::status(unsafe { slate_xtx_bridge_kfd_pgmap_register(index as u32, drm, vram, &mut base_pfn) })?;
     PGMAP_LIVE[index].store(PGMAP_REGISTERED, Ordering::Release);
@@ -175,11 +175,11 @@ struct Plan {
 /// residency when it is mapped. Called with no lock held; tgid 0 is the caller.
 pub(super) fn to_vram(bound: &Bound, drm: u64, tgid: u64, start: u64, pages: u64, who: &Who) -> Result<()> {
     ensure_pgmap(bound.index, drm)?;
-    let plan = with_kfd(|kfd| create_buffer(kfd, bound, pages))?;
+    let mut plan = with_kfd(|kfd| create_buffer(kfd, bound, pages))?;
     let migration = who.migration(start, pages, true, smi::MIGRATE_TRIGGER_PREFETCH);
     super::smi_emit(who.pid, &smi::migrate_start(&migration, who.prefetch, who.preferred));
 
-    // SAFETY: the VRAM list has pages entries; no driver lock is held (mmap_lock next).
+    // SAFETY: the bridge may compact this private list of pages entries in place.
     let moved = unsafe {
         slate_xtx_bridge_kfd_migrate(
             bound.index as u32,
@@ -187,7 +187,7 @@ pub(super) fn to_vram(bound: &Bound, drm: u64, tgid: u64, start: u64, pages: u64
             0,
             start << svm::PAGE_SHIFT,
             pages,
-            plan.vram.as_ptr() as *mut u64,
+            plan.vram.as_mut_ptr(),
             plan.slot,
             0,
             1,

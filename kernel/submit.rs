@@ -375,38 +375,30 @@ fn vram_lost_info_ioctl(index: usize, arg: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// The per-submit buffers, in kernel memory so nothing submit-sized is on the stack.
-struct CsStorage {
-    ibs: KernelSlice<CsIb>,
-    deps: KernelSlice<CsDep>,
-    post: KernelSlice<PostDep>,
-    foreign: KernelSlice<Option<Dependency>>,
-    prepared: KernelSlice<cs::Prepared>,
-    plan: KernelSlice<cs::Plan>,
+/// Keep the syncobj outputs and foreign fence owners together. Dropping
+/// the buffer releases outstanding references on every error path.
+struct CsSync {
+    post: [PostDep; cs::MAX_CS_POST_DEPS],
+    foreign: [Option<Dependency>; FOREIGN_KEEP],
 }
 
-impl CsStorage {
-    fn new() -> Result<CsStorage> {
-        Ok(CsStorage {
-            ibs: KernelSlice::new(MAX_CS_IBS)?,
-            deps: KernelSlice::new(MAX_CS_DEPS)?,
-            post: KernelSlice::new(cs::MAX_CS_POST_DEPS)?,
-            foreign: KernelSlice::new(FOREIGN_KEEP)?,
-            prepared: KernelSlice::new(1)?,
-            plan: KernelSlice::new(1)?,
-        })
+impl Default for CsSync {
+    fn default() -> Self {
+        Self { post: [PostDep::default(); cs::MAX_CS_POST_DEPS], foreign: [const { None }; FOREIGN_KEEP] }
     }
+}
 
-    fn parts(&mut self) -> (CsBuffers<'_>, &mut cs::Prepared, &mut cs::Plan) {
-        let bufs = CsBuffers {
-            ibs: &mut self.ibs,
-            deps: &mut self.deps,
-            post: &mut self.post,
-            foreign: &mut self.foreign,
-            staged: &mut [],
-        };
-        (bufs, &mut self.prepared[0], &mut self.plan[0])
-    }
+#[derive(Default)]
+struct CsJob {
+    prepared: cs::Prepared,
+    plan: cs::Plan,
+}
+
+// Keep large Default temporaries out of the ioctl frame during nested
+// validation, eviction and submission. The stack checker covers both paths.
+#[inline(never)]
+fn cs_scratch<T: Default>() -> Result<KernelSlice<T>> {
+    KernelSlice::new(1)
 }
 
 /// amdgpu_cs_ioctl: parse, buffers and plan under the memory lock with the device
@@ -415,8 +407,15 @@ impl CsStorage {
 fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8]) -> Result<()> {
     let caller = caller(file, drm_file);
     let mut staged: Option<KernelSlice<u32>>;
-    let mut storage = CsStorage::new()?;
-    let (mut bufs, prepared, plan) = storage.parts();
+    if arg.len() < cs::CS_ARG_BYTES {
+        return Err(Error::InvalidArgument);
+    }
+    let chunks = get32(arg, 8) as usize;
+    let mut ibs = KernelSlice::<CsIb>::new(chunks.min(MAX_CS_IBS))?;
+    let mut storage = cs_scratch::<CsSync>()?;
+    let CsSync { post, foreign } = &mut storage[0];
+    let mut deps = KernelSlice::<CsDep>::new(MAX_CS_DEPS)?;
+    let mut bufs = CsBuffers { ibs: &mut ibs, deps: &mut deps, post, foreign, staged: &mut [] };
     let mut user = KernelUser;
     let mut sync = KernelSync;
 
@@ -434,6 +433,8 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         cs::read_bo_handles(&mut user, count, pointer, &mut bos)?;
     }
 
+    let mut job = cs_scratch::<CsJob>()?;
+    let CsJob { prepared, plan } = &mut job[0];
     let leader = with_memory(index, |state| -> Result<Option<FenceHold>> {
         let list_len = match (parsed.bo_handles, parsed.bo_list_handle) {
             (None, handle) if handle != 0 => lists(index)?.entries(file, handle)?.len(),
@@ -495,7 +496,6 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         syncobj::signal_post_deps(&mut sync, drm_file, post, fence.handle())?;
     }
 
-    crate::recovery::refresh_watchdog(index);
     Ok(())
 }
 
@@ -542,13 +542,19 @@ fn plan_and_push(
     with_device(index, |bridge, device| {
         let submitted = with_submission(bridge, device, |hw, s, sched, contexts, objects| {
             let submitted = cs::push_submit(sched, contexts, s, hw, objects, caller, parsed, bufs, prepared, plan)?;
-            let hold = cs::hold_fence(&mut KernelSync, sched, submitted.leader)?;
+            // The scheduler still owns this reference while the device lock is held.
+            let hold = if parsed.num_post == 0 {
+                None
+            } else {
+                submitted.leader_dma.map(|dma| FenceHold::get(&mut KernelSync, dma)).transpose()?
+            };
             Ok::<_, Error>((submitted, hold))
         })??;
 
         // begin_use for jobs on a gated video instance, then end_use arms the idle work.
         crate::video::begin_use(bridge, device);
         crate::video::poll(index, device);
+        crate::recovery::refresh_watchdog_locked(index, device);
         Ok(submitted)
     })
     .ok_or(Error::NoDevice)?

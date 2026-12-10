@@ -146,8 +146,10 @@ pub fn map_flags(flags: u32) -> u32 {
     if flags & flag::EXECUTABLE != 0 {
         page |= VM_PAGE_EXECUTABLE;
     }
-    // Doorbells and the HDP flush page are registers: uncached (AMDGPU_VM_MTYPE_UC).
-    if flags & (flag::DOORBELL | flag::MMIO_REMAP) != 0 {
+    // USERPTR imports bypass gem_plan, so carry their cache policy in the mapping.
+    let coherent_userptr = flags & flag::USERPTR != 0
+        && flags & (flag::COHERENT | flag::EXT_COHERENT | flag::UNCACHED) != 0;
+    if coherent_userptr || flags & (flag::DOORBELL | flag::MMIO_REMAP) != 0 {
         page |= crate::memory::pte::VM_MTYPE_UC;
     }
 

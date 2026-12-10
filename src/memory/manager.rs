@@ -156,6 +156,8 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) vram_base_offset: u64,
     pub(crate) max_pfn: u64,
     pub(crate) job_pins: u64,
+    /// Only a final GEM release that could not free its backing needs a later sweep.
+    reap_pending: bool,
     /// Advances on every use; BoRecord::last_use samples it.
     pub(crate) use_clock: u64,
     /// The current CS reservation, 0 when none is active.
@@ -245,6 +247,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             vram_base_offset: config.vram_base_offset,
             max_pfn: config.max_pfn,
             job_pins: 0,
+            reap_pending: false,
             use_clock: 0,
             active_epoch: 0,
             next_epoch: 0,
@@ -577,7 +580,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
             let _ = self.unmap_one(bridge, fences, file, index);
         }
 
-        self.try_destroy(bridge, fences, id);
+        if !self.try_destroy(bridge, fences, id) {
+            self.reap_pending = true;
+        }
     }
 
     /// A userspace handle of a file was closed (amdgpu_gem_object_close): the file's
@@ -626,6 +631,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// Frees released buffers whose jobs have finished; called before each locked
     /// operation, like TTM's delayed-destroy worker.
     pub fn reap<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F) -> u32 {
+        if !core::mem::take(&mut self.reap_pending) {
+            return 0;
+        }
         let mut freed = 0;
 
         for slot in 0..self.bos.len() {
@@ -637,6 +645,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             if self.try_destroy(bridge, fences, id) {
                 freed += 1;
+            } else {
+                self.reap_pending = true;
             }
         }
 

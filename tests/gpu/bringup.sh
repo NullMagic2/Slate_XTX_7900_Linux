@@ -27,6 +27,7 @@ unloading an idle loaded copy first.
 
 STAGE is one or more of: preflight bind runtime_pm checks rocm restore all
 Use runtime_pm after bind with --module-args runpm=-1 for a suspend/wake test.
+This logs transition steps to dmesg.log and a slow wake's kernel stack to wake.log.
 ("all" = preflight bind checks rocm restore). Logs go to
 /var/log/slate-xtx-tests/<time>/; the kernel log is streamed there while it runs.
 USAGE
@@ -162,7 +163,8 @@ stage_runtime_pm() {
     else
         fail 'did not observe runtime suspend'
     fi
-    echo on > "$device/power/control" || { fail 'runtime wake failed; skip rebind'; return 1; }
+    python3 "$here/tests/gpu/pm_wake.py" "$device/power/control" "$log_dir/wake.log" ||
+        { fail 'runtime wake failed; skip rebind'; return 1; }
     check_runtime || return 1
     [[ "$(cat "$device/power/runtime_status")" == active ]] || { fail 'wake did not reach active'; return 1; }
     pass 'runtime wake reached active'
@@ -304,6 +306,9 @@ stage_bind() {
     # awake. Keep this test module out of BACO unless explicitly testing PM.
     if [[ " $module_args " != *" runpm="* ]]; then
         module_args="runpm=0${module_args:+ $module_args}"
+    fi
+    if [[ " ${stages[*]} " == *" runtime_pm "* && " $module_args " != *" trace_runpm="* ]]; then
+        module_args+=" trace_runpm=1"
     fi
     note "test module parameters: $module_args"
     echo "$(slab_kib)" > "$log_dir/slab-before-bind.txt"
