@@ -19,31 +19,40 @@ firmware and command queues. For example, a test can erase the GPU’s
 completion counters during suspend and check that every queue works after
 resume.
 
-## Desktop packages
+## Experimental desktop packages
 
-The [0.2 desktop prereleases](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases)
-build the driver locally with DKMS. Choose the package for your distribution
-and follow the checks and installation steps on its release page.
+**Test the text console first.** Earlier desktop builds produced a blank
+console and GNOME hangs on an RX 7900 XTX. Revision 3 has passed software
+tests. Physical display output and GNOME startup still need verification.
 
-- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-ubuntu26.04-2)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-mint-2)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-debian13-2)
+Choose a distribution for installation instructions and checksums.
 
-**Experimental boot option.** A real desktop boot remains untested. Save
-your work before restarting. A GPU fault can leave a black screen or hang
-the system.
+- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-ubuntu26.04-3)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-mint-3)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-debian13-3)
 
-On a standard GRUB installation with systemd, initramfs-tools, the first
-entry selected by default and one detected 24 GB RX 7900 XTX, the installer
-adds **Linux — Slate XTX 7900** as the first entry. Connect your monitor
-directly to the XTX. GNOME prefers Slate, and automatic runtime power
-management (`runpm=-1`) keeps the GPU awake while a display is connected.
+The packages use DKMS to build the module locally. Automatic boot setup
+requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and
+standard GRUB settings with the first entry selected by default.
 
-For recovery or comparison, choose the ordinary distribution entry in GRUB
-to boot with amdgpu. Other GPUs retain their usual drivers. To remove Slate,
-run `sudo apt remove slate-xtx-7900` and reboot. Avoid changing drivers on a
-running desktop. See the [package guide](packaging/debian/README.Debian)
-for verification commands and manual-mode conditions.
+Save your work and connect your monitor directly to the XTX before restarting.
+The installer puts the Slate desktop first in GRUB. Select the text console
+manually for the first boot.
+
+| GRUB entry | Use |
+| --- | --- |
+| **Linux — Slate XTX 7900 (text console)** | Check display output and a text login without starting GNOME. |
+| **Linux — Slate XTX 7900** | Start the graphical desktop with GNOME configured to prefer Slate. |
+| **Standard distribution entry** | Boot with amdgpu for recovery or comparison. |
+
+Both Slate entries use automatic runtime power management (`runpm=-1`).
+A connected display keeps the card awake. Other GPUs retain their usual
+drivers. If the screen goes blank, restart and choose the standard
+distribution entry. Avoid switching drivers on a live desktop.
+
+To restore the original boot menu, run `sudo apt remove slate-xtx-7900`
+and reboot. See the [package guide](packaging/debian/README.Debian) for
+verification commands.
 
 ## Start with the software model
 
