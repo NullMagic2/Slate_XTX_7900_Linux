@@ -1,9 +1,8 @@
 #!/bin/sh
 # Module: packaging.deb.postinst
-# Purpose: Register the DKMS source and build the module for every kernel with headers.
+# Purpose: Build with DKMS and set up the next desktop boot.
 # Created: 2026-12-10
-# Architecture: dpkg runs this after unpacking. It only builds and installs the module
-# file; nothing is loaded, bound or blacklisted, so the running GPUs are untouched.
+# Never change the running display driver during installation.
 
 set -e
 [ "$1" = configure ] || exit 0
@@ -33,4 +32,35 @@ fi
 if command -v udevadm >/dev/null 2>&1 && [ -d /run/udev ]; then
     udevadm control --reload-rules || true
 fi
-echo 'Slate XTX 7900 is installed but not bound. See /usr/share/doc/slate-xtx-7900/README.Debian.'
+state=/var/lib/slate-xtx-7900
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+if [ "$built_running" = 1 ] && [ -d /run/systemd/system ] &&
+   [ -x /etc/grub.d/10_linux ] && [ -x /etc/grub.d/09_slate_xtx ] &&
+   [ -f /boot/grub/grub.cfg ] && [ -f "/boot/initrd.img-$running" ] &&
+   command -v update-grub >/dev/null && command -v update-initramfs >/dev/null &&
+   target=$(/usr/lib/slate-xtx-7900/detect); then
+    install -d -m 0755 "$state"
+    update-initramfs -u -k all
+    echo "$target" > "$state/boot-device"
+    update-grub
+    if grep -Fq "slate.xtx=$target" /boot/grub/grub.cfg; then
+        # Retire only the unmodified test fixture, keeping a reversible backup.
+        rule=/etc/udev/rules.d/71-slate-xtx-test-mutter-ignore.rules
+        if [ -f "$rule" ] && [ ! -L "$rule" ] &&
+           [ "$(sha256sum "$rule" | cut -d' ' -f1)" = 802c1838060178da7beaefd5cbc8008125616cc7e88ab0ef7f69d19413d6fd71 ]; then
+            mv --backup=numbered "$rule" "$rule.disabled"
+            echo "Disabled the project's GNOME test rule. Backup at $rule.disabled"
+        fi
+        echo 'Reboot with the monitor connected to the XTX. Select the standard Linux entry for amdgpu.'
+        echo 'The Slate boot is experimental. Save your work before restarting.'
+        exit 0
+    fi
+    echo 'Custom GRUB settings or an unsupported menu layout prevented automatic selection.' >&2
+fi
+if [ -f "$state/boot-device" ]; then
+    rm -f "$state/boot-device"
+    if command -v update-grub >/dev/null; then update-grub; fi
+fi
+echo 'Slate installed in manual mode. No eligible XTX or compatible boot environment detected.'

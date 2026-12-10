@@ -8,6 +8,15 @@
 set -e
 case "$1" in
     remove|purge)
+        state=/var/lib/slate-xtx-7900
+        if [ -f "$state/boot-device" ]; then
+            if command -v update-grub >/dev/null; then update-grub; fi
+            if command -v update-initramfs >/dev/null; then update-initramfs -u -k all; fi
+            rm -f "$state/boot-device"
+            rmdir "$state" 2>/dev/null || true
+            echo 'Reboot to return to amdgpu.'
+        fi
+        if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
         rm -rf /usr/src/slate-xtx-7900-@VERSION@/kernel/rust/target /usr/src/slate-xtx-7900-@VERSION@/.cargo-home
         if command -v udevadm >/dev/null 2>&1 && [ -d /run/udev ]; then
             udevadm control --reload-rules || true

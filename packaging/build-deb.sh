@@ -26,7 +26,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target"
+deb_version="$version~$target-2"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -53,6 +53,15 @@ install -D -m 0755 tools/slate-xtx-ctl/slate_xtx_ctl.py "$root/usr/bin/slate-xtx
 install -D -m 0644 packaging/70-slate-xtx-kfd.rules "$root/usr/lib/udev/rules.d/70-slate-xtx-kfd.rules"
 install -D -m 0644 packaging/slate-xtx-7900.modprobe.conf "$root/etc/modprobe.d/slate-xtx-7900.conf"
 install -D -m 0644 kernel/uapi/drm/slate_xtx_drm.h "$root/usr/include/slate-xtx-7900/slate_xtx_drm.h"
+install -D -m 0755 packaging/boot/00-slate-xtx "$root/usr/share/initramfs-tools/scripts/init-top/00-slate-xtx"
+install -D -m 0755 packaging/boot/09_slate_xtx "$root/etc/grub.d/09_slate_xtx"
+install -D -m 0755 packaging/boot/activate "$root/usr/lib/$name/activate"
+install -D -m 0755 packaging/boot/detect "$root/usr/lib/$name/detect"
+install -D -m 0644 packaging/boot/72-slate-xtx-desktop.rules "$root/usr/lib/udev/rules.d/72-slate-xtx-desktop.rules"
+units="$root/usr/lib/systemd/system"
+install -D -m 0644 packaging/boot/slate-xtx.service "$units/slate-xtx.service"
+mkdir -p "$units/multi-user.target.wants"
+ln -s ../slate-xtx.service "$units/multi-user.target.wants/slate-xtx.service"
 doc="$root/usr/share/doc/$name"
 mkdir -p "$doc"
 sed "s/@TARGET@/$label/g" packaging/debian/README.Debian > "$doc/README.Debian"

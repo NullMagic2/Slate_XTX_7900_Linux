@@ -451,6 +451,12 @@ int slate_xtx_bridge_pci_set_master(u64 pdev)
 static int slate_xtx_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     s64 cookie;
+    int error;
+
+    /* Retire the firmware framebuffer before the boot GPU's first reset. */
+    error = slate_xtx_remove_firmware_fb(pdev, &slate_xtx_drm_driver);
+    if (error)
+        return error;
 
     cookie = slate_xtx_rust_probe((u64)(uintptr_t)pdev, pdev->vendor, pdev->device, pdev->revision);
     if (cookie < 0)
@@ -546,9 +552,8 @@ static const struct dev_pm_ops slate_xtx_pm_ops = {
 };
 
 /*
- * Matches the Navi 31 id only. No MODULE_DEVICE_TABLE: udev must never autoload
- * the module and race amdgpu for the display GPU. The installer binds the card
- * through driver_override after amdgpu releases it; amdgpu keeps every other GPU.
+ * No MODULE_DEVICE_TABLE. The Slate boot entry reserves just the selected
+ * function before udev starts. Other entries leave matching to amdgpu.
  */
 static const struct pci_device_id slate_xtx_pci_ids[] = {
     { PCI_DEVICE(SLATE_XTX_PCI_VENDOR_ATI, SLATE_XTX_PCI_DEVICE_NAVI31) },

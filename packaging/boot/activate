@@ -1,0 +1,24 @@
+#!/bin/sh
+# Run on the real root before the display manager. Never detach a live driver.
+set -eu
+read -r addr < /run/slate-xtx-device
+case "$addr" in ''|*[!0-9a-f:.]*) exit 1 ;; esac
+dev=/sys/bus/pci/devices/$addr
+[ ! -L "$dev/driver" ] || exit 0
+[ "$(cat "$dev/driver_override")" = slate_xtx_7900 ] || exit 0
+if modprobe slate_xtx_7900; then
+    if [ "$(readlink -f "$dev/driver")" = /sys/bus/pci/drivers/slate_xtx_7900 ]; then
+        echo "Slate: $addr ready, runpm=$(cat /sys/module/slate_xtx_7900/parameters/runpm)"
+        exit 0
+    fi
+    # Probe may have partially initialized hardware. Don't probe it a second time.
+    echo "Slate probe failed. Reboot into the standard distribution entry for amdgpu." >&2
+    exit 1
+fi
+# Missing DKMS module or rejected signature. No Slate probe took place.
+[ ! -L "$dev/driver" ] && [ ! -d /sys/module/slate_xtx_7900 ] || exit 1
+[ "$(cat "$dev/driver_override")" = slate_xtx_7900 ] || exit 1
+echo "Slate could not load. Returning $addr to amdgpu." >&2
+echo > "$dev/driver_override"
+modprobe amdgpu
+[ -L "$dev/driver" ] || echo "$addr" > /sys/bus/pci/drivers_probe

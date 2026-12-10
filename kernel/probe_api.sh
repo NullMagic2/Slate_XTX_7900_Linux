@@ -36,6 +36,7 @@ optional|SLATE_XTX_HAVE_DISABLE_WORK_SYNC|include/linux/workqueue.h|bool disable
 optional|SLATE_XTX_HAVE_DMA_FENCE_UNWRAP|include/linux/dma-fence-unwrap.h|define dma_fence_unwrap_for_each\(
 optional|SLATE_XTX_HAVE_DISABLE_DELAYED_WORK_SYNC|include/linux/workqueue.h|bool disable_delayed_work_sync\(
 optional|SLATE_XTX_HAVE_VM_FLAGS_SET|include/linux/mm.h|void vm_flags_set\(
+optional|SLATE_XTX_HAVE_PCI_APERTURE|include/linux/aperture.h|aperture_remove_conflicting_pci_devices\(
 optional|SLATE_XTX_HAVE_PCI_GET_BASE_CLASS|include/linux/pci.h|struct pci_dev \*pci_get_base_class\(
 optional|SLATE_XTX_HAVE_FW_SEC_BUSNR|include/linux/pci.h|fw_sec_busnr;
 optional|SLATE_XTX_HAVE_PCI_RESIZE_EXCLUDE|include/linux/pci.h|pci_resize_resource\([^)]*exclude_bars

@@ -1,1 +1,2 @@
 /etc/modprobe.d/slate-xtx-7900.conf
+/etc/grub.d/09_slate_xtx

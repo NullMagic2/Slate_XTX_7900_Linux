@@ -1,0 +1,10 @@
+[Unit]
+Description=Start the Slate XTX desktop GPU before graphical login
+ConditionPathExists=/run/slate-xtx-device
+After=systemd-modules-load.service
+Before=display-manager.service graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/slate-xtx-7900/activate
+RemainAfterExit=yes

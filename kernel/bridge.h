@@ -310,6 +310,7 @@ SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_param_bad_page_threshold(void);
 
 /* The drm_driver PRIME import hook in memory_bridge.c; not part of the Rust ABI. */
 struct drm_device;
+extern const struct drm_driver slate_xtx_drm_driver;
 struct dma_buf_attachment;
 struct sg_table;
 struct drm_gem_object;

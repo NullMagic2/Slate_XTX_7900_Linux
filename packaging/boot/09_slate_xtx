@@ -1,0 +1,34 @@
+#!/bin/sh
+# The stock 10_linux entries stay intact for amdgpu and recovery. Use the
+# distro's own kernel, root, microcode and initrd selection for the extra entry.
+set -eu
+state=/var/lib/slate-xtx-7900/boot-device
+[ -x /usr/lib/slate-xtx-7900/activate ] && [ -s "$state" ] || exit 0
+[ -x /etc/grub.d/10_linux ] && [ "${GRUB_DEFAULT:-0}" = 0 ] || exit 0
+read -r target < "$state"
+echo "$target" | grep -Eq '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7],0x[0-9a-f]{4},0x[0-9a-f]{4}$' || exit 0
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:-} slate.xtx=$target" \
+    /etc/grub.d/10_linux > "$tmp" || exit 0
+# Fail closed on unsupported generator formats. Never emit a partial stanza.
+awk '
+    /^menuentry / && !seen {
+        seen=1
+        entry="menuentry \"Linux — Slate XTX 7900\" --class gnu-linux --class os $menuentry_id_option \047slate-xtx-7900\047 {\n"
+        next
+    }
+    seen && !done {
+        if ($1 == "linux" && / slate\.xtx=/) linux_ok=1
+        if ($1 == "initrd") initrd_ok=1
+        entry=entry $0 "\n"
+        if (/^}[[:space:]]*$/) done=1
+    }
+    END {
+        if (done && linux_ok && initrd_ok) {
+            print "set timeout_style=menu"
+            print "if [ \"$timeout\" = 0 ]; then set timeout=5; fi"
+            printf "%s", entry
+        }
+    }
+' "$tmp"

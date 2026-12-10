@@ -1,44 +1,42 @@
 Slate XTX 7900 on @TARGET@
 ==============================
 
-The package builds slate_xtx_7900.ko with DKMS for every kernel that has headers,
-and again on kernel updates. It never loads the module or binds a card by itself:
-the module has no PCI id table, and amdgpu is not blacklisted, so amdgpu keeps
-every GPU (including any iGPU) until you move one RX 7900 XT/XTX card over.
+Desktop boot
+------------
+Connect your monitor directly to the RX 7900 XTX before restarting. On a
+standard GRUB, systemd and initramfs-tools installation with a single 24 GB
+XTX and the normal first-entry boot default, select "Linux — Slate XTX 7900".
+This entry is first. The distribution's ordinary Linux entry boots amdgpu.
+Other GPUs keep their normal drivers. Custom boot setups may stay in manual
+mode. Secure Boot may require enrollment of the DKMS signing key.
 
-Experimental driver. Use a spare GPU with no connected displays or open
-clients. Save your work before testing. Driver handoff and wake failures
-can hang the machine. Runtime suspend is disabled by the packaged modprobe
-configuration. Check that runpm is 0 after loading, especially on upgrades.
-Secure Boot may require enrollment of your DKMS signing key.
+This driver is experimental. Save your work. A failed probe or power
+transition can leave a black screen or hang the system. If that happens,
+restart and select the ordinary Linux entry. Do not switch drivers on a live
+desktop. Removing the package restores the original boot menu. Restart after
+removal to return the XTX to amdgpu.
 
-Moving a card to Slate
-----------------------
-  sudo modprobe slate_xtx_7900 runpm=0
+Installation builds the module for kernels with headers. The Slate entry
+reserves the detected PCI function before udev starts. The module loads
+from the real root before graphical login, with the GPU firmware available.
+The installer archives the project's unmodified test-only Mutter ignore rule
+with a .disabled suffix so GNOME can use the XTX on either boot entry.
+
+Verification after reboot
+-------------------------
+  lspci -nnk -d 1002:744c
+  systemctl status slate-xtx.service
   cat /sys/module/slate_xtx_7900/parameters/runpm
-  slate-xtx-bind bind 0000:03:00.0             # dry run: prints the steps
-  sudo slate-xtx-bind bind 0000:03:00.0 --yes
+  cat /sys/bus/pci/drivers/slate_xtx_7900/*:*/drm/card*/card*-*/enabled
 
-slate-xtx-bind refuses a card that drives a connected display unless you add
---allow-display. Before doing that, make sure you can still reach the machine:
-a monitor on another GPU, or SSH from another computer.
-
-Handing the card back
----------------------
-  sudo slate-xtx-bind restore 0000:03:00.0 --yes
-  sudo rmmod slate_xtx_7900
-
-The package does not change the boot driver. A reboot normally restores amdgpu.
-
-Options
--------
-/etc/modprobe.d/slate-xtx-7900.conf lists the main options (reserved VRAM, the
-system RAM emergency pool, job timeout, KFD device name), commented out. The VRAM
-reserve can also be changed at runtime with slate-xtx-ctl.
+Expect the driver slate_xtx_7900 and at least one enabled display output.
+Automatic runtime PM (-1) keeps a connected display awake. The card can
+suspend when disconnected and idle. The module options are stored in
+/etc/modprobe.d/slate-xtx-7900.conf.
 
 ROCm
 ----
-While amdgpu holds /dev/kfd for other GPUs, Slate's KFD appears as
-/dev/slate_kfd. Run ROCm programs against it with:
+When amdgpu holds /dev/kfd for another GPU, Slate uses /dev/slate_kfd.
+Run ROCm programs inside a private mount namespace with the supplied launcher.
+
   sudo slate-xtx-rocm rocminfo
-The program runs as you inside a private mount namespace.

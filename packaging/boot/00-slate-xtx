@@ -1,0 +1,32 @@
+#!/bin/sh
+# initramfs-tools init-top, before udev. Only the Slate GRUB entry opts in.
+# Reserve this PCI function without loading the driver until firmware is available.
+[ "${1:-}" != prereqs ] || exit 0
+read -r cmdline < /proc/cmdline || exit 0
+case " $cmdline " in
+    *" recovery "*|*" nomodeset "*|*" single "*|*" slate.reference=1 "*) exit 0 ;;
+    *" slate.xtx="*) ;;
+    *) exit 0 ;;
+esac
+target=${cmdline##*slate.xtx=}
+target=${target%% *}
+pci=/sys/bus/pci/devices
+found=
+for dev in "$pci"/*; do
+    [ -r "$dev/vendor" ] || continue
+    read -r vendor < "$dev/vendor" || continue
+    [ "$vendor" = 0x1002 ] || continue
+    read -r device < "$dev/device" || continue
+    [ "$device" = 0x744c ] || continue
+    [ -z "$found" ] || exit 0
+    found=$dev
+done
+[ -n "$found" ] && [ ! -L "$found/driver" ] || exit 0
+read -r sv < "$found/subsystem_vendor" || exit 0
+read -r sd < "$found/subsystem_device" || exit 0
+[ "${found##*/},$sv,$sd" = "$target" ] || exit 0
+read -r owner < "$found/driver_override" || exit 0
+case "$owner" in ''|'(null)') ;; *) exit 0 ;; esac
+echo "${found##*/}" > /run/slate-xtx-device || exit 0
+echo slate_xtx_7900 > "$found/driver_override" || echo "Slate: could not reserve $found" >&2
+exit 0

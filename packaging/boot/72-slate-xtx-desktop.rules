@@ -1,0 +1,2 @@
+# Prefer Slate for GNOME rendering only on a Slate boot.
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="slate_xtx_7900", TAG+="mutter-device-preferred-primary"

@@ -242,7 +242,7 @@ static int slate_xtx_mode_config_init(struct drm_device *drm)
 }
 
 /* The feature flags of amdgpu_kms_driver. */
-static const struct drm_driver slate_xtx_drm_driver = {
+const struct drm_driver slate_xtx_drm_driver = {
     .driver_features = DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER | DRIVER_MODESET | DRIVER_SYNCOBJ |
                        DRIVER_SYNCOBJ_TIMELINE,
     .gem_prime_import_sg_table = slate_xtx_gem_import_sg_table,

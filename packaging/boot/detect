@@ -1,0 +1,21 @@
+#!/bin/sh
+# A 7900 XT/GRE shares the PCI ID. Check physical VRAM before opting in.
+set -eu
+found=
+for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor")" = 0x1002 ] && [ "$(cat "$dev/device")" = 0x744c ] || continue
+    [ -z "$found" ] || exit 1
+    found=$dev
+done
+[ -n "$found" ] || exit 1
+case "$(basename "$(readlink -f "$found/driver")")" in
+    amdgpu|slate_xtx_7900) ;;
+    *) exit 1 ;;
+esac
+case "$(cat "$found/driver_override")" in
+    ''|'(null)'|slate_xtx_7900) ;;
+    *) exit 1 ;;
+esac
+vram=$(cat "$found/mem_info_vram_total")
+[ "$vram" -ge 24696061952 ] && [ "$vram" -le 25769803776 ] || exit 1
+printf '%s,%s,%s\n' "${found##*/}" "$(cat "$found/subsystem_vendor")" "$(cat "$found/subsystem_device")"

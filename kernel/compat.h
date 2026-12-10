@@ -30,6 +30,21 @@
 
 #include "kernel_api.h"
 
+#ifdef SLATE_XTX_HAVE_PCI_APERTURE
+#include <linux/aperture.h>
+#else
+#include <drm/drm_aperture.h>
+#endif
+
+static inline int slate_xtx_remove_firmware_fb(struct pci_dev *pdev, const struct drm_driver *driver)
+{
+#ifdef SLATE_XTX_HAVE_PCI_APERTURE
+    return aperture_remove_conflicting_pci_devices(pdev, driver->name);
+#else
+    return drm_aperture_remove_conflicting_pci_framebuffers(pdev, driver);
+#endif
+}
+
 #ifdef SLATE_XTX_HAVE_IOSYS_MAP
 #include <linux/iosys-map.h>
 typedef struct iosys_map slate_xtx_map;
