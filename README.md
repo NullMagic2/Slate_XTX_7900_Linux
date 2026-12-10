@@ -7,7 +7,7 @@ Architecture: Entry point to the core, kernel integration and test suites.
 
 # Slate XTX 7900
 
-Slate is an experimental Linux graphics and compute driver for AMD Radeon
+The Slate XTX 7900 driver is an experimental Linux graphics and compute driver for AMD Radeon
 RX 7900 XT and XTX cards (Navi 31) on x86-64. Its goal is to match the
 stability and performance of Linux’s `amdgpu` driver while keeping GPU memory
 management, scheduling and recovery in Rust.
