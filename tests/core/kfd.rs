@@ -951,6 +951,28 @@ fn svm_arguments_follow_kfd_ioctl_svm() {
 }
 
 #[test]
+fn svm_overlapping_hip_chunks_keep_the_live_mapping() {
+    let mut storage = [SvmRange::EMPTY; 4];
+    let mut table = SvmTable { ranges: &mut storage };
+    let clear = [Attr { kind: svm::ATTR_CLR_FLAGS, value: svm::FLAG_COHERENT | 0x80 }];
+    let access = [Attr { kind: svm::ATTR_ACCESS_IN_PLACE, value: 1 }];
+    // Two 32 MiB transfers starting at an offset within the page.
+    table.set_attr(8192, 8193, &clear).unwrap();
+    table.set_attr(8192, 8193, &access).unwrap();
+    table.ranges[0].mapped = true;
+    table.ranges[0].needs_map = false;
+    for attrs in [&clear, &access] {
+        assert_eq!(table.changed_span(16384, 24576, attrs), Some((16385, 24576)));
+        assert_eq!(table.changed_span(0, 8192, attrs), Some((0, 8191)));
+        assert_eq!(table.changed_span(8192, 16384, attrs), None);
+    }
+    for kind in [svm::ATTR_NO_ACCESS, svm::ATTR_SET_FLAGS, svm::ATTR_PREFETCH_LOC] {
+        let attrs = [Attr { kind, value: svm::FLAG_COHERENT }];
+        assert_eq!(table.changed_span(16384, 24576, &attrs), Some((16384, 24576)));
+    }
+}
+
+#[test]
 fn svm_set_attr_splits_fills_and_applies() {
     let gpu = 0x1234;
     let mut storage = [SvmRange::EMPTY; 8];

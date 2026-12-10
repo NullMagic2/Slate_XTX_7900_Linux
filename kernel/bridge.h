@@ -135,6 +135,7 @@ SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_mmio_read32(u64 handle, u32 dword, u3
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_mmio_write32(u64 handle, u32 dword, u32 value);
 /* Registers past the register BAR go through this index/data dword pair (RSMU). */
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_mmio_set_indirect(u64 handle, u32 index_dword, u32 data_dword);
+SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_memory_barrier(void);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_mmio_fill64(u64 handle, u64 offset, u64 value, u64 count);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_doorbell_write(u64 handle, u32 index, u64 value, u32 wide);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_pci_set_master(u64 pdev);

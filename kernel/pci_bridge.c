@@ -416,6 +416,12 @@ int slate_xtx_bridge_mmio_copy_from(u64 handle, u64 offset, u8 *destination, u64
     return 0;
 }
 
+/* Order write-combined BAR stores before the HDP flush, as in amdgpu_vm_cpu_commit. */
+void slate_xtx_bridge_memory_barrier(void)
+{
+    mb();
+}
+
 /* Writes a doorbell after a write barrier, so ring contents written through the
  * write-combined VRAM mapping reach the GPU before the doorbell does. */
 int slate_xtx_bridge_doorbell_write(u64 handle, u32 index, u64 value, u32 wide)

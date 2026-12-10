@@ -130,6 +130,7 @@ extern "C" {
     fn slate_xtx_bridge_mmio_read32(handle: u64, dword: u32, value: *mut u32) -> i32;
     fn slate_xtx_bridge_mmio_write32(handle: u64, dword: u32, value: u32) -> i32;
     fn slate_xtx_bridge_mmio_set_indirect(handle: u64, index_dword: u32, data_dword: u32) -> i32;
+    fn slate_xtx_bridge_memory_barrier();
     fn slate_xtx_bridge_mmio_fill64(handle: u64, offset: u64, value: u64, count: u64) -> i32;
     fn slate_xtx_bridge_doorbell_write(handle: u64, index: u32, value: u64, wide: u32) -> i32;
     fn slate_xtx_bridge_pci_set_master(pdev: u64) -> i32;

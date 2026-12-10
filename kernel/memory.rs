@@ -288,6 +288,8 @@ impl MemoryBridge for KernelMemory {
     }
 
     fn flush_hdp(&mut self) -> Result<()> {
+        // SAFETY: mb() has no arguments and only orders this CPU's accesses.
+        unsafe { crate::slate_xtx_bridge_memory_barrier() };
         flush_hdp(&mut self.registers())
     }
 

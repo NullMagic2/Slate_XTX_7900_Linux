@@ -181,9 +181,13 @@ pub(super) fn set_attr(process: ProcessRef, start: u64, pages: u64, attrs: &[Att
         }
 
         let last = start.checked_add(pages - 1).ok_or(Error::InvalidArgument)?;
+        let table = kfd.svm[process.slot].as_mut().ok_or(Error::NoProcess)?;
+        let Some((start, last)) = (SvmTable { ranges: table }).changed_span(start, last, attrs) else {
+            return Ok(());
+        };
         release_span(kfd, process, &bound, start, last);
         let table = kfd.svm[process.slot].as_mut().ok_or(Error::NoProcess)?;
-        SvmTable { ranges: table }.set_attr(start, pages, attrs).map(|_| ())
+        SvmTable { ranges: table }.set_attr(start, last - start + 1, attrs).map(|_| ())
     })?;
 
     map_ranges(process, tgid, true)

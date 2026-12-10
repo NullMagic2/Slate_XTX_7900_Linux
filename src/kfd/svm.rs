@@ -266,6 +266,47 @@ impl SvmTable<'_> {
         self.ranges.iter().take_while(|range| range.used).count()
     }
 
+    /// Adjacent unaligned HIP transfers share an edge page. Leave a matching
+    /// mapping intact while SDMA is still using the rest of the first buffer.
+    pub fn changed_span(&self, mut start: u64, mut last: u64, attrs: &[Attr]) -> Option<(u64, u64)> {
+        // Repeating a prefetch can request another migration.
+        if attrs.iter().any(|attr| attr.kind == ATTR_PREFETCH_LOC) {
+            return Some((start, last));
+        }
+        let unchanged = |range: &SvmRange| {
+            let mut next = *range;
+            apply_attrs(&mut next, attrs);
+            next.needs_map = range.needs_map;
+            range.mapped && next == *range
+        };
+        let ranges = &self.ranges[..self.count()];
+        for range in ranges {
+            if range.last < start {
+                continue;
+            }
+            if range.start > start || !unchanged(range) {
+                break;
+            }
+            if range.last >= last {
+                return None;
+            }
+            start = range.last + 1;
+        }
+        for range in ranges.iter().rev() {
+            if range.start > last {
+                continue;
+            }
+            if range.last < last || !unchanged(range) {
+                break;
+            }
+            if range.start <= start {
+                return None;
+            }
+            last = range.start - 1;
+        }
+        Some((start, last))
+    }
+
     fn insert_at(&mut self, index: usize, range: SvmRange) -> Result<()> {
         let count = self.count();
         if count == self.ranges.len() {
