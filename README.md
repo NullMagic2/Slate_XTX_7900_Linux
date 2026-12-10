@@ -19,11 +19,6 @@ firmware and command queues. For example, a test can erase the GPU’s
 completion counters during suspend and check that every queue works after
 resume.
 
-> [!WARNING]
-> Slate is under development. Live driver switching can hang or reboot the
-> machine and cause data loss. HIP transfers involving pageable host memory
-> can fault or return incorrect data. Use a dedicated test system with a
-> separate display GPU for hardware work. Keep `amdgpu` on your daily driver.
 
 ## Start with the software model
 
