@@ -189,8 +189,10 @@ static int slate_xtx_dumb_create(struct drm_file *file, struct drm_device *drm, 
     create.in.bo_size = size;
     create.in.alignment = PAGE_SIZE;
     create.in.domains = AMDGPU_GEM_DOMAIN_VRAM;
-    create.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_CPU_GTT_USWC |
-                             AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS;
+    /* Unlike amdgpu_mode_dumb_create's internal allocation, this goes through
+     * GEM_CREATE's user flag mask. pin_scanout requires contiguous VRAM when
+     * moving the buffer into the display window, before vmap or scanout. */
+    create.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_CPU_GTT_USWC;
 
     error = slate_xtx_forward(drm, file, DRM_AMDGPU_GEM_CREATE, &create, sizeof(create));
     if (error)

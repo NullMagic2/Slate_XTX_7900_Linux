@@ -129,6 +129,9 @@ pub struct VmFault {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault {
     pub kind: FaultKind,
+    pub vmid: u32,
+    pub pasid: u32,
+    pub src_data: [u32; 4],
     pub me: u32,
     pub pipe: u32,
     pub queue: u32,
@@ -383,9 +386,9 @@ pub fn dispatch_from_ring<M: GpuMemory + Hardware + ?Sized, B: ObjectBridge>(
         (IH_CLIENT_GFX, SRC_SDMA_FENCE) if entry.src_data[0] != 0 => IrqOutcome::UserQueueFence(
             crate::regs::gc_11_0_0::sdma0_queue0_doorbell_offset::OFFSET.get(entry.src_data[0]),
         ),
-        (IH_CLIENT_GRBM_CP, SRC_CP_PRIV_REG_FAULT) => fault(s, FaultKind::PrivilegedRegister, entry.ring_id),
-        (IH_CLIENT_GRBM_CP, SRC_CP_PRIV_INSTR_FAULT) => fault(s, FaultKind::PrivilegedInstruction, entry.ring_id),
-        (IH_CLIENT_GRBM_CP, SRC_CP_BAD_OPCODE) => fault(s, FaultKind::BadOpcode, entry.ring_id),
+        (IH_CLIENT_GRBM_CP, SRC_CP_PRIV_REG_FAULT) => fault(s, FaultKind::PrivilegedRegister, entry),
+        (IH_CLIENT_GRBM_CP, SRC_CP_PRIV_INSTR_FAULT) => fault(s, FaultKind::PrivilegedInstruction, entry),
+        (IH_CLIENT_GRBM_CP, SRC_CP_BAD_OPCODE) => fault(s, FaultKind::BadOpcode, entry),
         (IH_CLIENT_GFX, SRC_RLC_GC_FED) => ras_fault(RasSource::RlcGcFed, entry),
         (IH_CLIENT_DF, SRC_DF_ECC) => ras_fault(RasSource::DfEcc, entry),
         (IH_CLIENT_MP0, SRC_MP0_RAS_ERROR) => ras_fault(RasSource::Mp0Ras, entry),
@@ -476,12 +479,22 @@ fn process_ring<M: GpuMemory + ?Sized, B: ObjectBridge>(
 }
 
 /// gfx_v11_0_handle_priv_fault: names the queue; recovery decides what to reset.
-fn fault(s: &SubmitState, kind: FaultKind, ring_id: u32) -> IrqOutcome {
+fn fault(s: &SubmitState, kind: FaultKind, entry: &IvEntry) -> IrqOutcome {
+    let ring_id = entry.ring_id;
     let me = (ring_id & 0x0c) >> 2;
     let pipe = ring_id & 0x03;
     let queue = (ring_id & 0x70) >> 4;
 
-    IrqOutcome::Fault(Fault { kind, me, pipe, queue, ring: gfx11::eop_ring(s, ring_id) })
+    IrqOutcome::Fault(Fault {
+        kind,
+        vmid: entry.vmid,
+        pasid: entry.pasid,
+        src_data: entry.src_data,
+        me,
+        pipe,
+        queue,
+        ring: gfx11::eop_ring(s, ring_id),
+    })
 }
 
 fn ras_fault(source: RasSource, entry: &IvEntry) -> IrqOutcome {

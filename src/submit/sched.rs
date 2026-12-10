@@ -607,25 +607,36 @@ impl Scheduler {
         }
     }
 
-    /// amdgpu_vmid_grab: an id this VM already holds with the same page directory needs
-    /// no flush; otherwise the least recently used idle id is taken and flushed.
-    fn grab_vmid(&mut self, s: &SubmitState, vm: &VmBinding) -> Option<(u32, bool)> {
-        for (index, id) in self.vmids.iter_mut().enumerate().skip(FIRST_VMID) {
-            if id.owner == vm.vm_id && id.pd_address == vm.pd_address {
-                let flush = id.generation != vm.generation;
-                id.generation = vm.generation;
-                return Some((index as u32, flush));
+    /// Only commands on the same ring are ordered behind its pending VM flush.
+    /// Keep a busy VMID on one ring so that its last fence covers every user.
+    /// A different ring (possibly on another VM hub) must program its own root.
+    fn choose_vmid(&self, s: &SubmitState, vm: &VmBinding, ring: u32) -> Option<(u32, bool)> {
+        let mut idle = None;
+        for (index, id) in self.vmids.iter().enumerate().skip(FIRST_VMID) {
+            if let Some((previous, seq)) = id.last_use {
+                if previous == ring && id.owner == vm.vm_id && id.pd_address == vm.pd_address {
+                    return Some((index as u32, id.generation != vm.generation));
+                }
+                if !seq_passed(s.observed_seq(previous), seq) {
+                    continue;
+                }
             }
+            idle.get_or_insert((index as u32, true));
         }
+        idle
+    }
 
-        let idle = |id: &Vmid| match id.last_use {
-            Some((ring, seq)) => seq_passed(s.observed_seq(ring), seq),
-            None => true,
-        };
-        let index = (FIRST_VMID..=LAST_VMID).find(|index| idle(&self.vmids[*index]))?;
-        self.vmids[index] =
-            Vmid { owner: vm.vm_id, pd_address: vm.pd_address, generation: vm.generation, last_use: None };
-        Some((index as u32, true))
+    /// Publish the binding only once its flush and fence have reached the ring.
+    fn record_vmid(&mut self, slot: usize, vmid: u32, ring: u32, seq: u32) {
+        if let Some(vm) = self.jobs[slot].vm {
+            self.jobs[slot].desc.vmid = vmid;
+            self.vmids[vmid as usize] = Vmid {
+                owner: vm.vm_id,
+                pd_address: vm.pd_address,
+                generation: vm.generation,
+                last_use: Some((ring, seq)),
+            };
+        }
     }
 
     /// drm_sched_main for every ring: runs ready jobs, highest priority first and round
@@ -673,13 +684,13 @@ impl Scheduler {
                     continue;
                 }
 
-                if let Some(entity) = self.select(bridge, ring) {
+                if let Some((entity, binding)) = self.select(bridge, s, ring) {
                     // begin_use: a gated video instance is ungated by the device first.
                     if s.is_power_gated(ring) {
                         s.wants_ungate |= 1 << ring;
                         continue;
                     }
-                    self.run_one(hw, s, ring, entity, now_ms)?;
+                    self.run_one(hw, s, ring, entity, binding, now_ms)?;
                     // end_use: the device stamps the ring for its idle work.
                     s.video_used |= (1 << ring) & VIDEO_RINGS;
                     started += 1;
@@ -693,7 +704,12 @@ impl Scheduler {
         }
     }
 
-    fn select<B: ObjectBridge>(&mut self, bridge: &mut B, ring: u32) -> Option<usize> {
+    fn select<B: ObjectBridge>(
+        &mut self,
+        bridge: &mut B,
+        s: &SubmitState,
+        ring: u32,
+    ) -> Option<(usize, (u32, bool))> {
         for (level, priority) in PRIORITIES.iter().enumerate() {
             let start = self.round_robin[ring as usize][level];
 
@@ -717,8 +733,17 @@ impl Scheduler {
                 let entity = &self.entities[index];
                 let slot = entity.queue[entity.head] as usize;
                 if self.job_ready(bridge, slot) {
+                    // VMID pressure is temporary. Leave this job queued and try
+                    // another entity instead of popping it and returning EBUSY.
+                    let binding = match self.jobs[slot].vm {
+                        Some(vm) => match self.choose_vmid(s, &vm, ring) {
+                            Some(binding) => binding,
+                            None => continue,
+                        },
+                        None => (0, false),
+                    };
                     self.round_robin[ring as usize][level] = index + 1;
-                    return Some(index);
+                    return Some((index, binding));
                 }
             }
         }
@@ -745,6 +770,7 @@ impl Scheduler {
         s: &mut SubmitState,
         ring_id: u32,
         entity: usize,
+        (vmid, flush): (u32, bool),
         now_ms: u64,
     ) -> Result<()> {
         let slot = self.dequeue(entity);
@@ -754,11 +780,8 @@ impl Scheduler {
         desc.explicit_sync = explicit;
 
         if let Some(vm) = self.jobs[slot].vm {
-            let (vmid, flush) = self.grab_vmid(s, &vm).ok_or(Error::Busy)?;
             desc.vmid = vmid;
             desc.vm_flush = if flush { Some(vm.pd_address) } else { None };
-            // The running job keeps its VMID, for fault blame and the queue reset.
-            self.jobs[slot].desc.vmid = vmid;
         }
 
         let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
@@ -768,9 +791,7 @@ impl Scheduler {
             s.ib_pool.retire(&ib, ring_id, seq);
         }
 
-        if desc.vmid != 0 {
-            self.vmids[desc.vmid as usize].last_use = Some((ring_id, seq));
-        }
+        self.record_vmid(slot, desc.vmid, ring_id, seq);
 
         let place = self.inflight[ring_id as usize].iter_mut().find(|place| place.is_none()).ok_or(Error::Busy)?;
         *place = Some(slot as u16);
@@ -1105,6 +1126,14 @@ impl Scheduler {
         self.jobs.get(slot).filter(|job| job.in_use).map(|job| job.desc.vmid).unwrap_or(0)
     }
 
+    /// Inspect the submitted descriptors before recovery discards them.
+    pub fn job_ibs(&self, slot: usize) -> &[super::ring::IbRef] {
+        match self.jobs.get(slot).filter(|job| job.in_use) {
+            Some(job) => &job.desc.ibs[..job.desc.num_ibs],
+            None => &[],
+        }
+    }
+
     /// After a per-queue reset of ring_id (RC03-RC05): fails the guilty job (and any
     /// other job of the guilty user entity) with TimedOut, then re-emits innocent
     /// in-flight jobs onto the freshly reset ring. Returns the number re-emitted.
@@ -1164,7 +1193,7 @@ impl Scheduler {
             let slot = *slot as usize;
             let mut desc = self.jobs[slot].desc;
             if let Some(vm) = self.jobs[slot].vm {
-                let (vmid, _) = self.grab_vmid(s, &vm).ok_or(Error::Busy)?;
+                let (vmid, _) = self.choose_vmid(s, &vm, ring_id).ok_or(Error::Busy)?;
                 desc.vmid = vmid;
                 desc.vm_flush = Some(vm.pd_address);
             }
@@ -1172,9 +1201,7 @@ impl Scheduler {
             let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
             let ring_type = ring.funcs.ring_type;
             let seq = schedule(hw, ring, &desc)?;
-            if desc.vmid != 0 {
-                self.vmids[desc.vmid as usize].last_use = Some((ring_id, seq));
-            }
+            self.record_vmid(slot, desc.vmid, ring_id, seq);
             self.jobs[slot].hw = Some((ring_id, seq));
             self.jobs[slot].deadline_ms = self.timeouts.for_ring_type(ring_type).map(|ms| now_ms.saturating_add(ms));
             self.inflight[ring_id as usize][reemitted as usize] = Some(slot as u16);

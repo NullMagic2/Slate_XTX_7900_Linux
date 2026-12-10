@@ -92,7 +92,11 @@ ln -s "$ROOT/sys/bus/pci/drivers/$1" "$ROOT/sys/bus/pci/devices/0000:03:00.0/dri
     override.write_text("(null)\n")
     assert "Reboot" in run(postinst, "configure")
     assert not ignore.exists() and Path(str(ignore) + ".disabled").exists()
-    assert cfg.read_text().count(token) == 1 and "Ubuntu" in cfg.read_text()
+    desktop, console, stock = cfg.read_text().split("menuentry ")[1:]
+    assert token in desktop and "systemd.unit=" not in desktop
+    assert "text console" in console and "slate-xtx-7900-console" in console
+    assert token in console and "systemd.unit=multi-user.target plymouth.enable=0" in console
+    assert "Ubuntu" in stock and token not in stock and "systemd.unit=" not in stock
     assert run(grub, GRUB_DEFAULT="saved") == ""
     if Path("/usr/bin/grub-script-check").exists():
         run("grub-script-check", cfg)

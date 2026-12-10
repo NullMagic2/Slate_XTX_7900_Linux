@@ -730,6 +730,19 @@ fn run_recovery_locked(
         return false;
     }
 
+    // Snapshot software descriptors before reset. No register reads on a wedged GPU.
+    if let Some(job) = cp_fault.and_then(|f| f.ring).and_then(|r| device.sched.oldest_inflight(&device.submit, r)) {
+        for (i, ib) in device.sched.job_ibs(job.slot).iter().enumerate() {
+            log(
+                LOG_WARNING,
+                format_args!(
+                    "CP oldest pending ring={} seq={} vmid={} ib[{}] va={:#x} dw={} flags={:#x}",
+                    job.ring, job.hw_seq, device.sched.job_vmid(job.slot), i, ib.gpu_address, ib.length_dw, ib.flags
+                ),
+            );
+        }
+    }
+
     // First poll fences so a job that just completed is retired rather than timed out.
     let _ = service_jobs(bridge, device, &mut |_| {});
 

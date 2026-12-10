@@ -972,8 +972,8 @@ fn report_recovery_irqs(
         log(
             LOG_WARNING,
             format_args!(
-                "CP fault {:?} on me={} pipe={} queue={} ring={:?}; scheduling recovery",
-                fault.kind, fault.me, fault.pipe, fault.queue, fault.ring
+                "CP fault {:?} me={} pipe={} queue={} ring={:?} vmid={} pasid={} iv={:x?}",
+                fault.kind, fault.me, fault.pipe, fault.queue, fault.ring, fault.vmid, fault.pasid, fault.src_data
             ),
         );
         recovery::schedule_cp_fault(index, *fault);

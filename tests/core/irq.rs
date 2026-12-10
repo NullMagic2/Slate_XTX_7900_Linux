@@ -529,7 +529,14 @@ fn iq03_cp_error_interrupts_queue_deduplicated_recovery_for_their_ring() {
     let mut objects = NoopObjects;
 
     // Repeated bad-opcode and priv-reg faults on GFX0 deduplicate to one pending entry.
-    let bad_op = IvEntry { client_id: IH_CLIENT_GRBM_CP, src_id: SRC_CP_BAD_OPCODE, ring_id: 0, ..IvEntry::default() };
+    let bad_op = IvEntry {
+        client_id: IH_CLIENT_GRBM_CP,
+        src_id: SRC_CP_BAD_OPCODE,
+        vmid: 3,
+        pasid: 42,
+        src_data: [1, 2, 3, 4],
+        ..IvEntry::default()
+    };
     let priv_reg =
         IvEntry { client_id: IH_CLIENT_GRBM_CP, src_id: SRC_CP_PRIV_REG_FAULT, ring_id: 0, ..IvEntry::default() };
     let priv_instr =
@@ -550,6 +557,7 @@ fn iq03_cp_error_interrupts_queue_deduplicated_recovery_for_their_ring() {
     let items: Vec<_> = queued.into_iter().flatten().collect();
     assert_eq!(items.len(), 2, "repeated faults on GFX0 must deduplicate");
     assert_eq!(items[0].ring, Some(RING_GFX0));
+    assert_eq!((items[0].vmid, items[0].pasid, items[0].src_data), (3, 42, [1, 2, 3, 4]));
     assert_eq!(items[1].ring, Some(1));
 }
 

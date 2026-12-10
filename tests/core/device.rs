@@ -1127,6 +1127,13 @@ fn cs_jobs_run_on_the_model_in_dependency_order_and_signal_their_fences() {
     // A gang of gfx and compute: compute (the last IB) leads and runs after gfx started.
     let gang = submit_cs(&mut bridge, &mut bound, &caller, ctx, &[gfx_ib, compute_ib], &[], vec![], &prepared).unwrap();
     assert!(gang.members.iter().flatten().count() == 2);
+    // A different ring can fetch its IB before the first ring performs its VM flush.
+    let active: Vec<_> = (0..slate_xtx::submit::state::NUM_RINGS)
+        .filter_map(|ring| bound.sched.oldest_inflight(&bound.submit, ring))
+        .map(|job| bound.sched.job_vmid(job.slot))
+        .collect();
+    assert_eq!(active.len(), 2);
+    assert_ne!(active[0], active[1], "independent rings must not race an unfinished VM flush");
     for _ in 0..3 {
         service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
     }
