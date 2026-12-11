@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as work:
 
     def stage(src, name):
         # All mutable absolute paths go into the fixture. Stub privileged programs too.
-        text = src.read_text().replace("@VERSION@", "0.2")
+        text = src.read_text().replace("@VERSION@", "0.3")
         text = re.sub(r"(?<![\w/])/(?:sys|etc|boot|run|var/lib|lib/modules|usr/lib|usr/src|proc)(?=/|\b)",
                       lambda m: work + m[0], text)
         return write(name, text, 0o755)
