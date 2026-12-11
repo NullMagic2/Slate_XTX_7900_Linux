@@ -193,6 +193,26 @@ fn tlb_flush_times_out_without_an_ack_and_still_releases_the_semaphore() {
 }
 
 #[test]
+fn cold_and_resumed_hubs_report_vm_faults_for_every_context() {
+    let mut hw = FakeHw::new(32 * GIB);
+    let mut gmc = Gmc11::default();
+    IpBlock::<FakeHw>::sw_init(&mut gmc, &mut hw).unwrap();
+    for hub in [&MMHUB_REGS, &GFXHUB_REGS] {
+        let ctx0 = hw.at(hub.ctx0_cntl);
+        // Seven interrupt bits at positions 9, 11, ..., 21 in both hubs.
+        let fault_mask = 0x002a_aa00;
+        for _ in 0..2 {
+            vmhub::gart_enable(&mut hw, hub, &gmc.hub_config()).unwrap();
+            for vmid in 0..16 {
+                let addr = ctx0 + vmid * hub.ctx_distance();
+                assert_eq!(hw.registers[&addr] & fault_mask, fault_mask);
+            }
+            vmhub::gart_disable(&mut hw, hub).unwrap();
+        }
+    }
+}
+
+#[test]
 fn gart_disable_turns_every_context_off() {
     let mut hw = FakeHw::new(32 * GIB);
     vmhub::gart_disable(&mut hw, &MMHUB_REGS).unwrap();

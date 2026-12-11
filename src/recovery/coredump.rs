@@ -13,6 +13,61 @@ use crate::regs::{gc_11_0_0 as gc, mmhub_3_0_0 as mmhub, mp0_13_0_0 as mp0};
 use crate::submit::state::SubmitState;
 use crate::submit::{read_vram32, GpuMemory};
 
+/// Reads the queue's indirect-buffer registers before MES resets the queue.
+/// The caller holds the device lock and has disabled GFXOFF for recovery.
+pub fn compute_ib_registers(
+    hw: &mut impl Hardware,
+    place: crate::submit::ring::RingPlace,
+) -> crate::error::Result<[u32; 5]> {
+    let previous = hw.read(gc::GRBM_GFX_CNTL)?;
+    crate::ip::soc21::grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+    let snapshot = (|| Ok([
+        hw.read(gc::CP_HQD_IB_BASE_ADDR)?,
+        hw.read(gc::CP_HQD_IB_BASE_ADDR_HI)?,
+        hw.read(gc::CP_HQD_IB_RPTR)?,
+        hw.read(gc::CP_HQD_IB_CONTROL)?,
+        hw.read(gc::CP_HQD_VMID)?,
+    ]))();
+    hw.write(gc::GRBM_GFX_CNTL, previous)?;
+    snapshot
+}
+
+/// GFX queue state sampled in the same order as gfx_v11_ip_dump.
+#[derive(Debug, Default)]
+pub struct GfxIbSnapshot {
+    pub base: u64,
+    pub raw_size: u32,
+    pub pfp_headers: [u32; 8],
+    pub me_headers: [u32; 8],
+}
+
+/// The caller holds the device lock and a GFXOFF request across the indexed reads.
+pub fn gfx_ib_registers(
+    hw: &mut impl Hardware,
+    place: crate::submit::ring::RingPlace,
+) -> crate::error::Result<GfxIbSnapshot> {
+    let previous = hw.read(gc::GRBM_GFX_CNTL)?;
+    crate::ip::soc21::grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+    let snapshot = (|| {
+        let lo = hw.read(gc::CP_IB1_BASE_LO)?;
+        let hi = hw.read(gc::CP_IB1_BASE_HI)?;
+        let mut snapshot = GfxIbSnapshot {
+            base: (u64::from(hi) << 32) | u64::from(lo),
+            raw_size: hw.read(gc::CP_IB1_BUFSZ)?,
+            ..GfxIbSnapshot::default()
+        };
+        for word in &mut snapshot.pfp_headers {
+            *word = hw.read(gc::CP_PFP_HEADER_DUMP)?;
+        }
+        for word in &mut snapshot.me_headers {
+            *word = hw.read(gc::CP_ME_HEADER_DUMP)?;
+        }
+        Ok(snapshot)
+    })();
+    hw.write(gc::GRBM_GFX_CNTL, previous)?;
+    snapshot
+}
+
 /// Hard size cap matching COREDUMP_BUDGET_PAGES (16 * 4 KiB = 64 KiB, RC02).
 pub const COREDUMP_MAX_BYTES: usize = super::budget::COREDUMP_BUDGET_PAGES * 4096;
 
@@ -22,6 +77,8 @@ const RING_DUMP_DWORDS: u32 = 32;
 /// Tracks duplicate suppression and telemetry for devcoredump captures (RC02).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CoredumpState {
+    /// First graphics bad-opcode snapshot attempted on this device.
+    pub gfx_headers_attempted: bool,
     /// True while a coredump has been captured and not yet freed/cleared.
     pub active: bool,
     pub captured: u64,
@@ -32,6 +89,7 @@ pub struct CoredumpState {
 
 impl CoredumpState {
     pub const EMPTY: CoredumpState = CoredumpState {
+        gfx_headers_attempted: false,
         active: false,
         captured: 0,
         skipped_duplicates: 0,

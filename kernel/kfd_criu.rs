@@ -683,11 +683,12 @@ fn restore_bo(
         (bo, handle, MMAP_TYPE_MMIO | mmap_gpu_id(bound.device_gpu_id))
     } else {
         let plan = process::gem_plan(flags)?;
-        with_memory(bound.index, |state| {
+        let (bo, pending, offset) = with_memory(bound.index, |state| {
             let bytes = super::buffer_size(flags, bucket.size)?;
             state.manager.kfd_create(&mut state.bridge, &mut state.fences, bound.file, bytes, plan.domain, plan.flags)
         })
-        .ok_or(Error::NoDevice)??
+        .ok_or(Error::NoDevice)??;
+        (bo, pending.publish(&mut KernelUser)?, offset)
     };
 
     let index = record.idr_handle as usize;

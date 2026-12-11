@@ -8,7 +8,18 @@ for dev in /sys/bus/pci/devices/*; do
     found=$dev
 done
 [ -n "$found" ] || exit 1
+target="${found##*/},$(cat "$found/subsystem_vendor"),$(cat "$found/subsystem_device")"
 case "$(basename "$(readlink -f "$found/driver")")" in
+    vfio-pci)
+        # During our passthrough boot VRAM is unavailable. Reuse only this
+        # card's previously verified target, never enroll a new card via VFIO.
+        read -r cmdline < /proc/cmdline
+        case " $cmdline " in *" slate.vfio=1 "*) ;; *) exit 1 ;; esac
+        state=/var/lib/slate-xtx-7900/boot-device
+        [ -r "$state" ] && [ "$(cat "$state")" = "$target" ] || exit 1
+        printf '%s\n' "$target"
+        exit 0
+        ;;
     amdgpu|slate_xtx_7900) ;;
     *) exit 1 ;;
 esac
@@ -18,4 +29,4 @@ case "$(cat "$found/driver_override")" in
 esac
 vram=$(cat "$found/mem_info_vram_total")
 [ "$vram" -ge 24696061952 ] && [ "$vram" -le 25769803776 ] || exit 1
-printf '%s,%s,%s\n' "${found##*/}" "$(cat "$found/subsystem_vendor")" "$(cat "$found/subsystem_device")"
+printf '%s\n' "$target"

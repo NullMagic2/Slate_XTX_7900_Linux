@@ -207,6 +207,34 @@ pub fn schedule_cp_fault(index: usize, fault: Fault) {
     }
 }
 
+/// Snapshot the graphics queue before this interrupt batch can trigger recovery.
+#[inline(never)]
+pub(crate) fn capture_gfx_headers(index: usize, bridge: &mut KernelProbe, device: &mut ProbedDevice) {
+    use slate_xtx::ip::smu13::{FwState, SmuMailbox};
+    let Ok(_awake) = crate::power::AwakeGuard::if_active(index, bridge.pdev) else { return };
+    device.recovery.coredump.gfx_headers_attempted = true;
+    let place = device.submit.gfx[0].place;
+    let result = slate_xtx::device::probe::with_power(bridge, device, |hw, _, gfxoff| {
+        let mut mailbox = SmuMailbox { fw_state: FwState::Runtime, ..SmuMailbox::EMPTY };
+        gfxoff.request(hw, &mut mailbox)?;
+        let capture = coredump::gfx_ib_registers(hw, place);
+        gfxoff.release()?;
+        capture
+    }).and_then(|capture| capture);
+    match result {
+        Ok(s) => {
+            log(LOG_WARNING, format_args!(
+                "GFX fault snapshot {}.{}.{} ib1_base={:#x} raw_size={:#x} pfp_headers={:x?}",
+                place.me, place.pipe, place.queue, s.base, s.raw_size, s.pfp_headers
+            ));
+            log(LOG_WARNING, format_args!(
+                "GFX fault snapshot {}.{}.{} me_headers={:x?}", place.me, place.pipe, place.queue, s.me_headers
+            ));
+        }
+        Err(err) => log(LOG_WARNING, format_args!("GFX fault snapshot unavailable ({:?})", err)),
+    }
+}
+
 /// Schedules RAS-driven full recovery for a fatal RLC GC FED or DF ECC interrupt (IQ06).
 pub fn schedule_ras_reset(index: usize, ras: RasFault) {
     if let Some(slot) = RECOVERY_SLOTS.get(index) {
@@ -716,6 +744,20 @@ const KFD_RESET_KEPT: u8 = 1;
 const KFD_RESET_VRAM_LOST: u8 = 2;
 static KFD_RESET_NOTE: [AtomicU8; MAX_DEVICES] = [const { AtomicU8::new(KFD_RESET_NONE) }; MAX_DEVICES];
 
+// Snapshot the scheduled job before reset, using its software descriptors only.
+#[inline(never)]
+fn log_pending_ibs(device: &ProbedDevice, job: &slate_xtx::submit::sched::TimedOutJob) {
+    for (i, ib) in device.sched.job_ibs(job.slot).iter().enumerate() {
+        log(
+            LOG_WARNING,
+            format_args!(
+                "GPU timeout ring={} seq={} vmid={} ib[{}] va={:#x} dw={} flags={:#x}",
+                job.ring, job.hw_seq, device.sched.job_vmid(job.slot), i, ib.gpu_address, ib.length_dw, ib.flags
+            ),
+        );
+    }
+}
+
 #[inline(never)]
 fn run_recovery_locked(
     index: usize,
@@ -728,19 +770,6 @@ fn run_recovery_locked(
 ) -> bool {
     if device.recovery.device_lost {
         return false;
-    }
-
-    // Snapshot software descriptors before reset. No register reads on a wedged GPU.
-    if let Some(job) = cp_fault.and_then(|f| f.ring).and_then(|r| device.sched.oldest_inflight(&device.submit, r)) {
-        for (i, ib) in device.sched.job_ibs(job.slot).iter().enumerate() {
-            log(
-                LOG_WARNING,
-                format_args!(
-                    "CP oldest pending ring={} seq={} vmid={} ib[{}] va={:#x} dw={} flags={:#x}",
-                    job.ring, job.hw_seq, device.sched.job_vmid(job.slot), i, ib.gpu_address, ib.length_dw, ib.flags
-                ),
-            );
-        }
     }
 
     // First poll fences so a job that just completed is retired rather than timed out.
@@ -768,13 +797,16 @@ fn run_recovery_locked(
         // SAFETY: reads monotonic clock.
         let now_ms = unsafe { slate_xtx_bridge_monotonic_ms() };
         match device.sched.find_timed_out(&device.submit, now_ms) {
-            Some(job) => ResetSource::JobTimeout {
-                ring: job.ring,
-                slot: job.slot,
-                hw_seq: job.hw_seq,
-                entity: job.entity,
-                is_kernel: job.is_kernel,
-            },
+            Some(job) => {
+                log_pending_ibs(device, &job);
+                ResetSource::JobTimeout {
+                    ring: job.ring,
+                    slot: job.slot,
+                    hw_seq: job.hw_seq,
+                    entity: job.entity,
+                    is_kernel: job.is_kernel,
+                }
+            }
             None => {
                 refresh_watchdog_locked(index, device);
                 return false;
@@ -942,6 +974,37 @@ fn run_ladder_on_device(
         userq: parts.userq,
         source,
     };
+
+    if let Some((ring_id, ring)) = source.ring_id().and_then(|id| parts.submit.ring(id).map(|ring| (id, ring))) {
+        use slate_xtx::submit::ring::RingType;
+        if matches!(ring.funcs.ring_type, RingType::Compute | RingType::Gfx) {
+            if let Some(job) = parts.sched.oldest_inflight(parts.submit, ring_id) {
+                if let Some(expected) = parts.sched.job_pd_address(job.slot) {
+                    let vmid = parts.sched.job_vmid(job.slot);
+                    let offset = vmid * ring.regs.ctx_addr_distance;
+                    let actual = hw.read_dword(ring.regs.ctx0_ptb_lo + offset).and_then(|lo| {
+                        hw.read_dword(ring.regs.ctx0_ptb_hi + offset).map(|hi| u64::from(hi) << 32 | u64::from(lo))
+                    });
+                    log(LOG_WARNING, format_args!(
+                        "CP recovery ring={} seq={} vmid={} page directory expected={:#x} hardware={:x?}",
+                        job.ring, job.hw_seq, vmid, expected, actual
+                    ));
+                }
+            }
+        }
+        if ring.funcs.ring_type == RingType::Compute {
+            use slate_xtx::regs::gc_11_0_0::{cp_hqd_ib_control as control, cp_hqd_ib_rptr as rptr};
+            let p = ring.place;
+            match coredump::compute_ib_registers(&mut hw, p) {
+                Ok([lo, hi, read, ctl, vmid]) => log(LOG_WARNING, format_args!(
+                    "compute HQD {}.{}.{} base48={:#x} consumed_dw={} size_dw={} processing={} raw_vmid={:#x}",
+                    p.me, p.pipe, p.queue, (u64::from(hi & 0xffff) << 32) | u64::from(lo & !3),
+                    rptr::CONSUMED_OFFSET.get(read), control::IB_SIZE.get(ctl), control::PROCESSING_IB.get(ctl), vmid,
+                )),
+                Err(err) => log(LOG_WARNING, format_args!("compute HQD read failed ({:?})", err)),
+            }
+        }
+    }
 
     let outcome = ladder::recover(
         parts.recovery,

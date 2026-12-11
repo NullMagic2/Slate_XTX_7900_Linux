@@ -88,6 +88,7 @@ fn open_gates() -> GateInputs {
 
 /// Hardware/VRAM double with configurable MES, SMU, PSP and memsize behaviour.
 struct MockHw {
+    fail_read: Option<u32>,
     map: IpMap,
     regs: HashMap<u32, u32>,
     vram: Vec<u8>,
@@ -116,6 +117,7 @@ impl MockHw {
     fn new() -> MockHw {
         let map = reference_map();
         let mut hw = MockHw {
+            fail_read: None,
             map,
             regs: HashMap::new(),
             vram: vec![0u8; 4 * 1024 * 1024],
@@ -192,12 +194,61 @@ impl MockHw {
     }
 }
 
+#[test]
+fn compute_ib_capture_restores_queue_selector() {
+    use slate_xtx::regs::gc_11_0_0 as gc;
+    let mut hw = MockHw::new();
+    let regs = [gc::CP_HQD_IB_BASE_ADDR, gc::CP_HQD_IB_BASE_ADDR_HI, gc::CP_HQD_IB_RPTR,
+                gc::CP_HQD_IB_CONTROL, gc::CP_HQD_VMID];
+    let expected = [0x18000, 0x8001, 4, 0x80000068, 8];
+    for (reg, value) in regs.into_iter().zip(expected) {
+        hw.write(reg, value).unwrap();
+    }
+    hw.write(gc::GRBM_GFX_CNTL, 0x1234).unwrap();
+    let place = RingPlace { me: 1, pipe: 1, queue: 2, ..RingPlace::default() };
+    let captured = slate_xtx::recovery::coredump::compute_ib_registers(&mut hw, place).unwrap();
+    assert_eq!(captured, expected);
+    assert_eq!(hw.read(gc::GRBM_GFX_CNTL).unwrap(), 0x1234);
+}
+
+#[test]
+fn gfx_fault_capture_reads_both_header_histories_and_restores_the_selector() {
+    use slate_xtx::recovery::coredump::gfx_ib_registers;
+    use slate_xtx::regs::gc_11_0_0 as gc;
+
+    let mut hw = MockHw::new();
+    let place = RingPlace::default();
+    for (register, value) in [
+        (gc::GRBM_GFX_CNTL, 0x1234),
+        (gc::CP_IB1_BASE_LO, 0x10000),
+        (gc::CP_IB1_BASE_HI, 0x8001),
+        (gc::CP_IB1_BUFSZ, 240),
+        (gc::CP_PFP_HEADER_DUMP, 0xc0012800),
+        (gc::CP_ME_HEADER_DUMP, 0xc0023f00),
+    ] {
+        hw.write(register, value).unwrap();
+    }
+    let snapshot = gfx_ib_registers(&mut hw, place).unwrap();
+    assert_eq!(snapshot.base, 0x8001_0001_0000);
+    assert_eq!(snapshot.raw_size, 240);
+    assert_eq!(snapshot.pfp_headers, [0xc0012800; 8]);
+    assert_eq!(snapshot.me_headers, [0xc0023f00; 8]);
+    assert_eq!(hw.read(gc::GRBM_GFX_CNTL).unwrap(), 0x1234);
+
+    hw.fail_read = Some(resolve(&hw.map, gc::CP_ME_HEADER_DUMP, 0).unwrap());
+    assert!(gfx_ib_registers(&mut hw, place).is_err());
+    assert_eq!(hw.read(gc::GRBM_GFX_CNTL).unwrap(), 0x1234);
+}
+
 impl Hardware for MockHw {
     fn ip_map(&self) -> &IpMap {
         &self.map
     }
 
     fn read_dword(&mut self, dword: u32) -> Result<u32> {
+        if self.fail_read == Some(dword) {
+            return Err(Error::Io);
+        }
         let resp_reg = resolve(&self.map, MP1_SMN_C2PMSG_90, 0).unwrap();
         if dword == resp_reg {
             return Ok(*self.regs.get(&dword).unwrap_or(&SMU_RESULT_OK));
@@ -807,6 +858,35 @@ fn rc01_already_signaled_job_is_not_a_reset() {
     assert_eq!(rig.recovery.total_full_resets, 0);
     assert_eq!(rig.recovery.coredump.captured, 0);
     assert!(rig.ops.wedged.is_empty());
+}
+
+#[test]
+fn cp_fault_expires_only_the_job_present_on_its_ring() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_, _, entity) = rig.alloc_user_context(101, HW_IP_GFX);
+
+    rig.sched.fault_ring(&rig.submit, RING_GFX0);
+    let (_, seq) = rig.submit_user_job(entity, RING_GFX0, 100);
+    rig.sched.fault_ring(&rig.submit, RING_COMPUTE0);
+    assert!(rig.sched.find_timed_out(&rig.submit, 101).is_none());
+
+    rig.sched.fault_ring(&rig.submit, RING_GFX0);
+    assert_eq!(rig.sched.find_timed_out(&rig.submit, 101).unwrap().hw_seq, seq);
+
+    // Keep a second job in flight while retiring the first, then reuse its
+    // slot for a third. Array slot order now differs from hardware fence order.
+    rig.submit_user_job(entity, RING_GFX0, 101);
+    let wb = rig.fence_vram_offset(RING_GFX0);
+    write_vram32(&mut rig.hw, wb, seq).unwrap();
+    assert!(rig.submit.ring_mut(RING_GFX0).unwrap().fence.signaled(&mut rig.hw, seq).unwrap());
+    assert!(rig.sched.find_timed_out(&rig.submit, 101).is_none());
+    rig.sched.retire(&rig.submit, &mut rig.objects, &mut |_| {});
+    let second = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+    rig.submit_user_job(entity, RING_GFX0, 102);
+    assert!(rig.sched.find_timed_out(&rig.submit, 103).is_none());
+    rig.sched.fault_ring(&rig.submit, RING_GFX0);
+    assert_eq!(rig.sched.find_timed_out(&rig.submit, 103).unwrap().hw_seq, second.hw_seq);
 }
 
 // ---- RC02: reserve-backed devcoredump capture, 64 KiB cap and duplicate suppression

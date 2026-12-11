@@ -10,6 +10,7 @@
 
 #include <linux/bug.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -84,13 +85,31 @@ void slate_xtx_bridge_log(u32 level, const u8 *message, u64 length)
     }
 }
 
+void slate_xtx_bridge_pci_set_cookie(u64 pdev, u64 cookie)
+{
+    pci_set_drvdata((struct pci_dev *)(uintptr_t)pdev, (void *)(uintptr_t)cookie);
+}
+
 int slate_xtx_bridge_pci_enable(u64 pdev, u64 *handle)
 {
     struct pci_dev *device = slate_xtx_pdev(pdev);
+    int streaming_bits = fls64(dma_get_mask(&device->dev));
+    int coherent_bits = fls64(device->dev.coherent_dma_mask);
     int error = pci_enable_device(device);
 
     if (error)
         return error;
+
+    /* gmc_v11_0_sw_init: establish Navi 31's DMA reach before mapping any pages. */
+    error = dma_set_mask_and_coherent(&device->dev, DMA_BIT_MASK(44));
+    if (error) {
+        dev_err(&device->dev, "cannot set the Navi 31 DMA mask: %d\n", error);
+        pci_disable_device(device);
+        return error;
+    }
+    dev_info(&device->dev, "DMA mask bits: streaming %d -> %d, coherent %d -> %d\n",
+             streaming_bits, fls64(dma_get_mask(&device->dev)),
+             coherent_bits, fls64(device->dev.coherent_dma_mask));
 
     /* amdgpu_device_init: AtomicOp requests to the root complex, which KFD's signals
      * and the CP's atomics on system memory need; without them those atomics are lost. */
@@ -459,10 +478,10 @@ static int slate_xtx_pci_probe(struct pci_dev *pdev, const struct pci_device_id 
         return error;
 
     cookie = slate_xtx_rust_probe((u64)(uintptr_t)pdev, pdev->vendor, pdev->device, pdev->revision);
-    if (cookie < 0)
+    if (cookie < 0) {
+        pci_set_drvdata(pdev, NULL);
         return (int)cookie;
-
-    pci_set_drvdata(pdev, (void *)(uintptr_t)cookie);
+    }
     return 0;
 }
 

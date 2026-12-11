@@ -2213,6 +2213,44 @@ fn info_queries_answer_from_the_bound_device() {
 }
 
 #[test]
+fn requested_cache_sync_precedes_the_vm_switch_on_gfx_and_compute() {
+    use slate_xtx::device::probe::with_submission;
+    use slate_xtx::ip::pm4::{packet3, ACQUIRE_MEM, WAIT_REG_MEM};
+    use slate_xtx::submit::ib::{schedule, JobDesc, IB_FLAG_EMIT_MEM_SYNC};
+    use slate_xtx::submit::ring::IbRef;
+    use slate_xtx::submit::state::{RING_COMPUTE0, RING_GFX0};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+    with_submission(&mut bridge, &mut bound, |hw, submit, _, _, _| {
+        for id in [RING_GFX0, RING_COMPUTE0] {
+            let ring = submit.ring_mut(id).unwrap();
+            for flags in [0, IB_FLAG_EMIT_MEM_SYNC] {
+                let mut job = JobDesc::direct(IbRef { gpu_address: ib, length_dw: 5, flags });
+                job.vmid = 1;
+                job.vm_flush = Some(0x1001);
+                let start = ring.wptr;
+                schedule(hw, ring, &job).unwrap();
+                let word = |hw: &mut _, offset: u64| {
+                    let at = ring.vram_offset + ((start + offset) & u64::from(ring.buf_mask)) * 4;
+                    slate_xtx::submit::read_vram32(hw, at).unwrap()
+                };
+                let wait = if flags == 0 {
+                    0
+                } else {
+                    assert_eq!(word(hw, 0), packet3(ACQUIRE_MEM, 6));
+                    8
+                };
+                assert_eq!(word(hw, wait), packet3(WAIT_REG_MEM, 5));
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[test]
 fn secure_ibs_run_only_on_rings_that_take_them_and_switch_the_tmz_frame() {
     use slate_xtx::device::probe::with_submission;
     use slate_xtx::ip::pm4::{packet3, FRAME_CONTROL, FRAME_TMZ};

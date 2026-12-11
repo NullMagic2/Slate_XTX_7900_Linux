@@ -11,7 +11,7 @@
 
 use crate::error::{Error, Result};
 use crate::memory::bo::{create, BoId, BoState, Domain, DOMAIN_VRAM};
-use crate::memory::bridge::{GemObject, MemoryBridge, SystemPages};
+use crate::memory::bridge::{GemObject, MemoryBridge, PendingGem, SystemPages};
 use crate::memory::fences::FenceOps;
 use crate::memory::manager::{MemoryManager, MemoryStorage, MOVE_IDLE_WAIT_MS};
 use crate::memory::vm::{GPU_PAGE_SHIFT, VA_HOLE_MASK};
@@ -35,7 +35,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         size: u64,
         domain: u32,
         flags: u64,
-    ) -> Result<(BoId, u32, u64)> {
+    ) -> Result<(BoId, PendingGem, u64)> {
         let drm_file = self.file(file)?.drm_file;
         let client = self.creating_client(file);
         let size = size.next_multiple_of(KFD_ALIGNMENT);
@@ -43,13 +43,14 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.note_created(bridge, id);
 
         let gem = self.record(id)?.gem.as_ref().map(GemObject::handle).ok_or(Error::NoDevice)?;
-        let handle = bridge.gem_handle_create(drm_file, gem);
-        // The handle holds the object from here; a failed create frees it through the put.
-        bridge.gem_put(gem);
-        let handle = handle?;
-        let offset = self.kfd_mmap_offset(bridge, id)?;
-
-        Ok((id, handle, offset))
+        let offset = match bridge.gem_mmap_offset(gem) {
+            Ok(offset) => offset,
+            Err(error) => {
+                bridge.gem_put(gem);
+                return Err(error);
+            }
+        };
+        Ok((id, PendingGem::new(bridge, drm_file, gem), offset))
     }
 
     /// amdgpu_bo_mmap_offset for a KFD buffer: the render-node offset, which a VRAM
@@ -67,13 +68,20 @@ impl<S: MemoryStorage> MemoryManager<S> {
         bridge: &mut B,
         file: FileId,
         bytes: u64,
-    ) -> Result<(BoId, u32, u32)> {
+    ) -> Result<(BoId, PendingGem, u32)> {
         const DWORD_BYTES: u64 = 4;
 
-        let (id, handle) = self.create_doorbell(bridge, file, bytes, 0)?;
-        let offset = self.bo_ref(id)?.placement().offset;
-
-        Ok((id, handle, u32::try_from(offset / DWORD_BYTES).map_err(|_| Error::InvalidArgument)?))
+        let (id, pending) = self.prepare_create_doorbell(bridge, file, bytes, 0)?;
+        let first = self
+            .bo_ref(id)
+            .and_then(|bo| u32::try_from(bo.placement().offset / DWORD_BYTES).map_err(|_| Error::InvalidArgument));
+        match first {
+            Ok(first) => Ok((id, pending, first)),
+            Err(error) => {
+                pending.discard(bridge);
+                Err(error)
+            }
+        }
     }
 
     /// amdgpu_vm_make_compute: drain earlier SDMA table writes before changing

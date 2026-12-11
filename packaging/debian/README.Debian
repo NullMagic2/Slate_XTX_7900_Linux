@@ -22,17 +22,9 @@ from the real root before graphical login, with the GPU firmware available.
 The installer archives the project's unmodified test-only Mutter ignore rule
 with a .disabled suffix so GNOME can use the XTX on either boot entry.
 
-Console test
-------------
-Choose "Linux — Slate XTX 7900 (text console)" in GRUB to test framebuffer
-output and a text login without starting GNOME. This boot keeps automatic
-runtime PM enabled. Verify the framebuffer owner with the commands below.
-
-  cat /proc/fb
-  readlink -f /sys/class/graphics/fb*/device/driver
-
 Verification after reboot
 -------------------------
+  cat /proc/fb
   lspci -nnk -d 1002:744c
   systemctl status slate-xtx.service
   cat /sys/module/slate_xtx_7900/parameters/runpm

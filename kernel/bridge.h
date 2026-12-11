@@ -112,6 +112,7 @@ SLATE_RUST_EXPORT void slate_xtx_rust_observe_work(u32 index);
 /* Implemented by the C bridge, called by Rust. Each performs one kernel action. */
 SLATE_BRIDGE_CALLBACK void __noreturn slate_xtx_bridge_panic(void);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_log(u32 level, const u8 *message, u64 length);
+SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_pci_set_cookie(u64 pdev, u64 cookie);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_pci_enable(u64 pdev, u64 *handle);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_pci_disable(u64 handle);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_map_bar(u64 pdev, u32 bar, u32 write_combined, u64 *handle);
@@ -204,6 +205,7 @@ SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_pages_copy_to(u64 handle, u64 offset,
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_pages_copy_from(u64 handle, u64 offset, u8 *destination, u64 length);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_ugem_create(u64 drm, u64 cookie, u64 size, u64 id, u64 *handle);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_ugem_handle_create(u64 drm_file, u64 gem, u32 *handle);
+SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_ugem_take_creation(u64 gem);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_ugem_put(u64 gem);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_ugem_lookup(u64 drm_file, u32 handle, u64 *id);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_ugem_mmap_offset(u64 gem, u64 *offset);
@@ -311,9 +313,11 @@ SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_param_bad_page_threshold(void);
 /* The drm_driver PRIME import hook in memory_bridge.c; not part of the Rust ABI. */
 struct drm_device;
 extern const struct drm_driver slate_xtx_drm_driver;
+struct dma_buf;
 struct dma_buf_attachment;
 struct sg_table;
 struct drm_gem_object;
+struct drm_gem_object *slate_xtx_gem_prime_import(struct drm_device *drm, struct dma_buf *dmabuf);
 struct drm_gem_object *slate_xtx_gem_import_sg_table(struct drm_device *drm, struct dma_buf_attachment *attach, struct sg_table *sgt);
 
 /* Scanout pinning for the display bridge (M10), in memory_bridge.c; not part of the Rust ABI. */

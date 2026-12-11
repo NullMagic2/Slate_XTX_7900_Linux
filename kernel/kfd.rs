@@ -1363,7 +1363,7 @@ fn alloc_memory(process: ProcessRef, arg: &mut [u8]) -> Result<()> {
         } else {
             let plan = process::gem_plan(args.flags)?;
             let bytes = buffer_size(args.flags, args.size)?;
-            let (bo, handle, offset) = with_memory(bound.index, |state| {
+            let (bo, pending, offset) = with_memory(bound.index, |state| {
                 state.manager.kfd_create(
                     &mut state.bridge,
                     &mut state.fences,
@@ -1374,6 +1374,7 @@ fn alloc_memory(process: ProcessRef, arg: &mut [u8]) -> Result<()> {
                 )
             })
             .ok_or(Error::NoDevice)??;
+            let handle = pending.publish(&mut KernelUser)?;
             (
                 Allocation {
                     used: true,
@@ -1650,12 +1651,12 @@ fn ensure_doorbells(kfd: &mut KfdState, process: ProcessRef, bound: &Bound) -> R
         return Ok(doorbells);
     }
 
-    let (bo, handle, first) = with_memory(bound.index, |state| {
+    let (bo, pending, first) = with_memory(bound.index, |state| {
         state.manager.kfd_create_doorbells(&mut state.bridge, bound.file, DOORBELL_SLICE_BYTES)
     })
     .ok_or(Error::NoDevice)??;
 
-    let doorbells = Doorbells::new(bo, handle, first);
+    let doorbells = Doorbells::new(bo, pending.publish(&mut KernelUser)?, first);
     process.pdd(kfd)?.doorbells = Some(doorbells);
     Ok(doorbells)
 }

@@ -1070,12 +1070,22 @@ impl Scheduler {
         best
     }
 
+    /// drm_sched_fault: trigger the timeout check for the job currently on this ring.
+    /// If its fence signals before the worker runs, its successor keeps its own timeout.
+    pub fn fault_ring(&mut self, s: &SubmitState, ring: u32) {
+        if let Some(job) = self.oldest_inflight(s, ring) {
+            self.jobs[job.slot].deadline_ms = Some(0);
+        }
+    }
+
     /// Returns the oldest unfinished in-flight job on one ring, for CP fault recovery.
     pub fn oldest_inflight(&self, s: &SubmitState, ring_id: u32) -> Option<TimedOutJob> {
         if ring_id >= NUM_RINGS {
             return None;
         }
 
+        let observed = s.observed_seq(ring_id);
+        let mut oldest: Option<TimedOutJob> = None;
         for slot in self.inflight[ring_id as usize].iter().flatten() {
             let slot = *slot as usize;
             let job = &self.jobs[slot];
@@ -1083,11 +1093,11 @@ impl Scheduler {
                 Some(hw) => hw,
                 None => continue,
             };
-            if seq_passed(s.observed_seq(ring), seq) {
+            if seq_passed(observed, seq) || oldest.is_some_and(|prior| seq_passed(seq, prior.hw_seq)) {
                 continue;
             }
             let entity = job.entity as usize;
-            return Some(TimedOutJob {
+            oldest = Some(TimedOutJob {
                 slot,
                 ring,
                 hw_seq: seq,
@@ -1098,7 +1108,7 @@ impl Scheduler {
             });
         }
 
-        None
+        oldest
     }
 
     /// Marks a user entity guilty with Error::TimedOut and fails its queued jobs (RC12).
@@ -1124,6 +1134,11 @@ impl Scheduler {
     /// The VMID a running job holds (0 for kernel jobs), which a gfx queue reset names.
     pub fn job_vmid(&self, slot: usize) -> u32 {
         self.jobs.get(slot).filter(|job| job.in_use).map(|job| job.desc.vmid).unwrap_or(0)
+    }
+
+    /// Page directory requested by an in-flight user job.
+    pub fn job_pd_address(&self, slot: usize) -> Option<u64> {
+        self.jobs.get(slot).filter(|job| job.in_use)?.vm.map(|vm| vm.pd_address)
     }
 
     /// Inspect the submitted descriptors before recovery discards them.

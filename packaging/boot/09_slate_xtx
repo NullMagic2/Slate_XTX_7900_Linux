@@ -1,6 +1,6 @@
 #!/bin/sh
 # The stock 10_linux entries stay intact for amdgpu and recovery. Use the
-# distro's own kernel, root, microcode and initrd selection for both Slate entries.
+# distro's own kernel, root, microcode and initrd selection for the Slate entry.
 set -eu
 state=/var/lib/slate-xtx-7900/boot-device
 [ -x /usr/lib/slate-xtx-7900/activate ] && [ -s "$state" ] || exit 0
@@ -27,12 +27,7 @@ awk '
     END {
         if (done && linux_ok && initrd_ok) {
             print "set timeout_style=menu"
-            print "if [ \"$timeout\" = 0 ]; then set timeout=5; fi"
-            printf "%s", entry
-            # Isolate fbcon and KMS from the compositor using the same driver.
-            sub(/Linux — Slate XTX 7900/, "Linux — Slate XTX 7900 (text console)", entry)
-            sub(/slate-xtx-7900/, "slate-xtx-7900-console", entry)
-            sub(/ slate\.xtx=/, " systemd.unit=multi-user.target plymouth.enable=0 slate.xtx=", entry)
+            print "if [ \"$timeout\" -ge 0 -a \"$timeout\" -lt 10 ]; then set timeout=10; fi"
             printf "%s", entry
         }
     }

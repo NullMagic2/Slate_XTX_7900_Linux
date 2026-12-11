@@ -92,12 +92,36 @@ ln -s "$ROOT/sys/bus/pci/drivers/$1" "$ROOT/sys/bus/pci/devices/0000:03:00.0/dri
     override.write_text("(null)\n")
     assert "Reboot" in run(postinst, "configure")
     assert not ignore.exists() and Path(str(ignore) + ".disabled").exists()
-    desktop, console, stock = cfg.read_text().split("menuentry ")[1:]
+    desktop, stock = cfg.read_text().split("menuentry ")[1:]
     assert token in desktop and "systemd.unit=" not in desktop
-    assert "text console" in console and "slate-xtx-7900-console" in console
-    assert token in console and "systemd.unit=multi-user.target plymouth.enable=0" in console
+    assert "slate-xtx-7900-console" not in cfg.read_text()
     assert "Ubuntu" in stock and token not in stock and "systemd.unit=" not in stock
     assert run(grub, GRUB_DEFAULT="saved") == ""
+    assert 'then set timeout=10' in cfg.read_text()
+    vfio = root / "sys/bus/pci/drivers/vfio-pci"
+    vfio.mkdir()
+    driver.unlink()
+    driver.symlink_to(vfio)
+    override.write_text("vfio-pci\n")
+    cmdline = write("proc/cmdline", "quiet slate.vfio=1\n")
+    vram.unlink()
+    state = root / "var/lib/slate-xtx-7900/boot-device"
+    saved = state.read_text()
+    state.unlink()
+    run(detect, ok=False)
+    state.write_text(saved.replace("471e", "471f"))
+    run(detect, ok=False)
+    state.write_text(saved)
+    cmdline.write_text("quiet\n")
+    run(detect, ok=False)
+    cmdline.write_text("quiet slate.vfio=1\n")
+    assert "Reboot" in run(postinst, "configure", "previous-version")
+    assert state.read_text() == saved and token in cfg.read_text()
+    assert driver.resolve() == vfio and override.read_text() == "vfio-pci\n"
+    driver.unlink()
+    driver.symlink_to(root / "sys/bus/pci/drivers/amdgpu")
+    override.write_text("(null)\n")
+    vram.write_text("25753026560\n")
     if Path("/usr/bin/grub-script-check").exists():
         run("grub-script-check", cfg)
     assert "update-initramfs -u -k all" in (root / "calls").read_text()

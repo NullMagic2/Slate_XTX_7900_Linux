@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use slate_xtx::error::{Error, Result};
 use slate_xtx::memory::bo::{BoRecord, Metadata};
-use slate_xtx::memory::bridge::{MemoryBridge, UserBridge};
+use slate_xtx::memory::bridge::{GemPublisher, MemoryBridge, UserBridge};
 use slate_xtx::memory::extents::Extent;
 use slate_xtx::memory::fences::FenceOps;
 use slate_xtx::memory::gtt::GartLayout;
@@ -104,8 +104,10 @@ pub struct ModelBridge {
     pub syncobjs: HashMap<u32, Option<u64>>,
     pub fail_pages: bool,
     pub fail_gem: bool,
+    pub fail_publish: bool,
     /// A copy engine that resolves MC addresses through VRAM and the GART table.
     pub engine: bool,
+    pub cpu_page_tables: bool,
     pub engine_jobs: u64,
     pub engine_waits: u64,
     /// Copies submitted on the low-priority background entity.
@@ -359,13 +361,8 @@ impl MemoryBridge for ModelBridge {
         Ok(handle)
     }
 
-    fn gem_handle_create(&mut self, drm_file: u64, gem: u64) -> Result<u32> {
-        let handle = self.next_user_handle;
-        self.next_user_handle += 1;
-        self.handles.insert((drm_file, handle), gem);
-        self.gems.get_mut(&gem).unwrap().references += 1;
-
-        Ok(handle)
+    fn gem_take_creation(&mut self, gem: u64) {
+        assert_eq!(self.gems[&gem].references, 1);
     }
 
     fn gem_put(&mut self, gem: u64) {
@@ -412,7 +409,7 @@ impl MemoryBridge for ModelBridge {
     }
 
     fn page_tables_on_engine(&self) -> bool {
-        self.engine
+        self.engine && !self.cpu_page_tables
     }
 
     fn engine_wait(&mut self, _fence: &FenceRef, _timeout_ms: u64) -> Result<()> {
@@ -429,6 +426,21 @@ impl MemoryBridge for ModelBridge {
 
         self.engine_jobs += 1;
         Ok(FenceRef::new(ENGINE_RING, self.engine_jobs))
+    }
+}
+
+impl GemPublisher for ModelBridge {
+    fn publish_gem(&mut self, drm_file: u64, gem: u64) -> Result<u32> {
+        if self.fail_publish {
+            self.gem_put(gem);
+            return Err(Error::OutOfMemory);
+        }
+        let handle = self.next_user_handle;
+        self.next_user_handle += 1;
+        self.handles.insert((drm_file, handle), gem);
+        self.gems.get_mut(&gem).unwrap().references += 1;
+        self.gem_put(gem);
+        Ok(handle)
     }
 }
 
@@ -506,7 +518,6 @@ pub fn parts(bos: usize, mappings: usize) -> MemoryParts<VecStorage> {
         gtt_words: vec![0; slate_xtx::memory::buddy::Buddy::<Vec<u64>>::storage_words(GART_PAGES)],
         onchip_words: vec![0; slate_xtx::memory::onchip::ONCHIP_WORDS],
         doorbell_words: vec![0; slate_xtx::memory::doorbell::DoorbellPool::<Vec<u64>>::storage_words(DOORBELL_BYTES)],
-        clean_words: vec![0; slate_xtx::memory::clean::CleanMap::<Vec<u64>>::storage_words(pages)],
         extents: vec![Extent::default(); 4096],
         bos: (0..bos).map(|_| BoRecord::default()).collect(),
         metadata: vec![Metadata::default(); 16],

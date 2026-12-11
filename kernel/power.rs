@@ -99,10 +99,8 @@ fn schedule_gfxoff(index: usize, delay_ms: u64) {
 
 /// After probe bound the slot: the sysfs group and hwmon with the visibility the SMU
 /// reported, runtime PM when BACO is usable, and the first GFXOFF delay.
-pub(crate) fn attach(index: usize, cookie: u64, pdev: u64, device: &mut ProbedDevice) {
-    let Some(slot) = SLOTS.get(index) else {
-        return;
-    };
+pub(crate) fn attach(index: usize, cookie: u64, pdev: u64, device: &mut ProbedDevice) -> RunpmMode {
+    let slot = &SLOTS[index];
     slot.pdev.store(pdev, Ordering::Release);
     slot.runtime_suspended.store(false, Ordering::Relaxed);
 
@@ -136,15 +134,24 @@ pub(crate) fn attach(index: usize, cookie: u64, pdev: u64, device: &mut ProbedDe
 
     let mode = manager.detect_runpm_mode(false);
     slot.runpm_param.store(manager.params.runpm as u32, Ordering::Relaxed);
-    if mode != RunpmMode::None {
-        // SAFETY: pdev is live; the bridge drops the probe's usage reference.
-        unsafe { slate_xtx_bridge_runpm_init(pdev, RUNPM_AUTOSUSPEND_DELAY_MS) };
-        slot.runpm.store(true, Ordering::Release);
-        log(LOG_INFO, format_args!("using {} for runtime pm", mode.as_str()));
-    }
+    // First opens must take their own usage reference even while probe holds its reference.
+    slot.runpm.store(mode != RunpmMode::None, Ordering::Release);
 
     if probe::gfxoff_delay_pending(device) {
         schedule_gfxoff(index, GFXOFF_DELAY_MS);
+    }
+    mode
+}
+
+/// Drop the probe usage reference only after the device is published. A failed
+/// probe still owns that reference, so detach has no runtime-PM setup to undo.
+pub(crate) fn finish_probe(index: usize, pdev: u64, mode: RunpmMode, published: bool) {
+    if !published {
+        SLOTS[index].runpm.store(false, Ordering::Release);
+    } else if mode != RunpmMode::None {
+        // SAFETY: the bound PCI device and its driver data remain live.
+        unsafe { slate_xtx_bridge_runpm_init(pdev, RUNPM_AUTOSUSPEND_DELAY_MS) };
+        log(LOG_INFO, format_args!("using {} for runtime pm", mode.as_str()));
     }
 }
 
@@ -183,7 +190,7 @@ pub(crate) struct AwakeGuard {
 impl AwakeGuard {
     /// Under the device lock, pin only an already active GPU. A flag check
     /// before locking can race the entire suspend callback.
-    fn if_active(index: usize, pdev: u64) -> Result<Option<Self>> {
+    pub(crate) fn if_active(index: usize, pdev: u64) -> Result<Option<Self>> {
         let slot = &SLOTS[index];
         if !slot.attached.load(Ordering::Acquire) || slot.runtime_suspended.load(Ordering::Acquire) {
             return Err(Error::Busy);

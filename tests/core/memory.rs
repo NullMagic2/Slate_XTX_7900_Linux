@@ -578,6 +578,14 @@ fn map_writes_ptes_the_gpu_walk_resolves() {
     // An unmapped page next to the mapping stays invalid.
     assert_eq!(bridge.walk(root, (va >> 12) + 3).unwrap_or(0) & PTE_VALID, 0);
 
+    assert_eq!(manager.check_vm_entries(&mut bridge, file, va + PAGE + 12), Ok(true));
+    let root_entry = root - VRAM_BASE_OFFSET
+        + slate_xtx::memory::vm::level_index(va >> 12, 0) as u64 * 8;
+    let saved = bridge.read64(root_entry);
+    bridge.vram_fill64(root_entry, 0, 1).unwrap();
+    assert_eq!(manager.check_vm_entries(&mut bridge, file, va + PAGE + 12), Ok(false));
+    bridge.vram_fill64(root_entry, saved, 1).unwrap();
+
     let found = manager.find_mapping(file, va + PAGE + 12).unwrap().unwrap();
     assert_eq!(found.0.unwrap().id, vram_bo);
     assert_eq!(found.1, 2 * PAGE + 12);
@@ -839,6 +847,36 @@ fn info_memory_queries_report_heaps_usage_and_the_last_fault() {
     other[12..16].copy_from_slice(&0x02u32.to_le_bytes());
     assert!(!gem::is_memory_info(AmdgpuIoctl::Info, &other), "other queries are left to their owners");
 
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn gem_create_publishes_only_after_unlock_and_releases_on_error() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    for domain in [DOMAIN_GTT, DOMAIN_GDS, slate_xtx::memory::bo::DOMAIN_DOORBELL] {
+        let mut argument = [0u8; gem::GEM_CREATE_BYTES];
+        let size = if domain == DOMAIN_GDS { 4 } else { PAGE };
+        argument[..8].copy_from_slice(&size.to_le_bytes());
+        argument[16..24].copy_from_slice(&u64::from(domain).to_le_bytes());
+        let after =
+            gem::handle(&mut manager, &mut bridge, &mut fences, file, AmdgpuIoctl::GemCreate, &mut argument, &mut [])
+                .unwrap()
+                .unwrap();
+        assert!(matches!(after, gem::After::Publish(_)));
+        assert!(bridge.handles.is_empty());
+        bridge.fail_publish = true;
+        assert_eq!(
+            gem::after_unlock(&mut bridge, &mut fences, DRM_FILE, after, &mut argument, &[]),
+            Err(Error::OutOfMemory)
+        );
+        assert!(bridge.handles.is_empty());
+        let gem = &bridge.gems[&bridge.next_handle];
+        assert_eq!(gem.references, 0);
+        let id = BoId::from_raw(gem.id).unwrap();
+        manager.gem_released(&mut bridge, &mut fences, id);
+        assert!(manager.bo_ref(id).is_err());
+    }
     manager.file_close(&mut bridge, &mut fences, file);
 }
 
@@ -1451,6 +1489,42 @@ fn only_full_bar_compute_vms_bypass_engine_page_table_jobs() {
 }
 
 #[test]
+fn cpu_page_table_updates_keep_sdma_available_for_buffers() {
+    let _guard = serial();
+    let mut manager = manager();
+    let mut bridge = ModelBridge::new();
+    let mut fences = ModelFences::default();
+    bridge.engine = true;
+    bridge.cpu_page_tables = true;
+    let file = manager.file_open(&mut bridge, DRM_FILE).unwrap();
+    assert_eq!(bridge.engine_jobs, 0, "the root uses CPU writes even with SDMA ready");
+
+    let (ib, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_GTT, 0)).unwrap();
+    let va = sign_extend(0x8001_0001_0000);
+    let normalized_va = check_va_range(va, PAGE, MAX_PFN).unwrap();
+    let mapping = VaRequest {
+        operation: VaOperation::Map,
+        bo: Some(ib),
+        va: normalized_va,
+        offset: 0,
+        size: PAGE,
+        flags: VM_PAGE_READABLE | VM_PAGE_WRITEABLE | VM_PAGE_EXECUTABLE | VM_MTYPE_UC,
+    };
+    let before_flushes = bridge.hdp_flushes;
+    manager.gem_va(&mut bridge, &mut fences, file, &mapping).unwrap();
+    assert!(bridge.hdp_flushes > before_flushes);
+    assert_eq!(bridge.engine_jobs, 0, "the command buffer mapping also uses CPU writes");
+    assert_eq!(manager.check_vm_entries(&mut bridge, file, va), Ok(true));
+    let pte = bridge.walk(manager.vm(file).unwrap().root_physical, normalized_va >> 12).unwrap();
+    let required = PTE_VALID | PTE_SYSTEM | PTE_EXECUTABLE;
+    assert_eq!(pte & required, required);
+
+    let _ = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    assert_eq!(bridge.engine_jobs, 1, "ordinary VRAM clears still use SDMA");
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
 fn with_a_copy_engine_page_tables_are_written_through_staging() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences, file) = setup();
@@ -1535,10 +1609,10 @@ fn aligned_2mib_vram_runs_use_huge_directory_entries_and_split_on_partial_unmap(
     manager.file_close(&mut bridge, &mut fences, file);
 }
 
-// ---- cleared-VRAM tracking (MM01)
+// ---- VRAM allocation clears (MM01)
 
 #[test]
-fn vram_cleared_on_free_by_the_engine_is_not_cleared_again() {
+fn vram_release_leaves_no_clear_in_flight_on_reused_pages() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences, file) = setup();
     bridge.engine = true;
@@ -1549,25 +1623,19 @@ fn vram_cleared_on_free_by_the_engine_is_not_cleared_again() {
 
     // The create-time clear has finished; the buffer is idle when its handle goes.
     fences.completed.insert(ENGINE_RING, bridge.engine_jobs);
+    let before_release = bridge.engine_jobs;
     let raw = bridge.drop_handle(DRM_FILE, handle).unwrap();
     manager.gem_released(&mut bridge, &mut fences, BoId::from_raw(raw).unwrap());
-    assert_eq!(bridge.vram[offset as usize + 9], 0, "zeroed on free");
+    assert_eq!(bridge.engine_jobs, before_release, "no late write to freed memory");
 
-    // The next cleared buffer gets the same pages and issues no new fill.
-    let jobs = bridge.engine_jobs;
     let (second, _) = manager.create(&mut bridge, &mut fences, file, &request(2 * MIB, DOMAIN_VRAM, 0)).unwrap();
     assert_eq!(manager.bo_ref(second).unwrap().placement().offset, offset);
-    assert_eq!(bridge.engine_jobs, jobs, "no second clear");
+    assert_eq!(bridge.vram[offset as usize + 9], 0, "the new allocation is cleared");
+    assert_eq!(bridge.engine_jobs, before_release + 1);
 
     let mut pending = Vec::new();
-    manager.for_each_fence(second, |fence, write| pending.push((fence.ring(), write))).unwrap();
-    assert_eq!(pending, vec![(ENGINE_RING, true)], "users still wait for the clear on free");
-
-    // After VRAM loss nothing is trusted any more.
-    manager.rebuild_page_tables(&mut bridge).unwrap();
-    let (third, _) = manager.create(&mut bridge, &mut fences, file, &request(2 * MIB, DOMAIN_VRAM, 0)).unwrap();
-    let _ = third;
-    assert!(bridge.engine_jobs > jobs);
+    manager.for_each_fence(second, |fence, write| pending.push((fence.ring(), fence.seqno(), write))).unwrap();
+    assert_eq!(pending, vec![(ENGINE_RING, bridge.engine_jobs, true)]);
 
     manager.file_close(&mut bridge, &mut fences, file);
 }

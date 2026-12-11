@@ -62,7 +62,7 @@ pub struct RingFuncs {
     pub emit_wreg: Option<fn(&mut Ring, u32, u32)>,
     pub emit_reg_wait: Option<fn(&mut Ring, u32, u32, u32)>,
     pub emit_mem_sync: Option<fn(&mut Ring)>,
-    /// Frame start and end markers (VCN END, JPEG start and end), after the VM flush
+    /// Frame start and end markers (VCN END, JPEG start and end), before the VM flush
     /// and after the fences, as amdgpu_ib_schedule places them.
     pub insert_start: Option<fn(&mut Ring)>,
     pub insert_end: Option<fn(&mut Ring)>,

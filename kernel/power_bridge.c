@@ -157,13 +157,28 @@ u32 slate_xtx_bridge_audio_enabled(u64 pdev)
 
 void slate_xtx_bridge_runpm_init(u64 pdev, u32 autosuspend_ms)
 {
-    struct device *dev = &((struct pci_dev *)(uintptr_t)pdev)->dev;
+    struct pci_dev *gpu = (struct pci_dev *)(uintptr_t)pdev;
+    struct device *dev = &gpu->dev;
+    unsigned int function;
 
     pm_runtime_use_autosuspend(dev);
     pm_runtime_set_autosuspend_delay(dev, (int)autosuspend_ms);
     pm_runtime_allow(dev);
     pm_runtime_mark_last_busy(dev);
     pm_runtime_put_autosuspend(dev);
+    pci_wake_from_d3(gpu, true);
+
+    /* BACO firmware starts with the GPU and companion functions in D0.
+     * Resuming each present sibling makes its next D0-to-D3 transition visible. */
+    for (function = 1; function <= 3; function++) {
+        struct pci_dev *sibling = pci_get_slot(gpu->bus, PCI_DEVFN(PCI_SLOT(gpu->devfn), function));
+
+        if (!sibling)
+            continue;
+        if (pm_runtime_resume_and_get(&sibling->dev) >= 0)
+            pm_runtime_put_autosuspend(&sibling->dev);
+        pci_dev_put(sibling);
+    }
 }
 
 /* amdgpu_driver_unload_kms: the device is resumed and held before remove runs. */

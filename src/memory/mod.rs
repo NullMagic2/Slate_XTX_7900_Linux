@@ -10,7 +10,6 @@
 pub mod bo;
 pub mod bridge;
 pub mod buddy;
-pub mod clean;
 pub mod doorbell;
 pub mod evict;
 pub mod extents;

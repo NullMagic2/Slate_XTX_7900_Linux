@@ -7,6 +7,7 @@
 //! lock; waits hold at most the memory lock and take the device lock per poll.
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use slate_xtx::device::probe::{service_jobs, with_submission};
 use slate_xtx::error::{Error, Result};
@@ -16,16 +17,16 @@ use slate_xtx::memory::manager::ReserveEntry;
 use slate_xtx::owners::{OwnerKind, ReleaseFn};
 use slate_xtx::submit::bo_list::{self, BoListEntry, BoLists, ListHeader, BO_LIST_ARG_BYTES, MAX_LISTS};
 use slate_xtx::submit::cs::{self, BoSource, CsBuffers, CsDep, CsIb, FOREIGN_KEEP, MAX_CS_DEPS, MAX_CS_IBS};
-use slate_xtx::submit::ctx::{self, Caller, NoPstate};
+use slate_xtx::submit::ctx::{self, Caller, NoPstate, HW_IP_COMPUTE, HW_IP_GFX};
 use slate_xtx::submit::fence::FenceRef;
 use slate_xtx::submit::sched::Dependency;
 use slate_xtx::submit::sync::{self as syncobj, FenceHold, PostDep, SyncBridge};
 use slate_xtx::uapi::file::FileId;
 use slate_xtx::uapi::AmdgpuIoctl;
 
-use crate::memory::{with_memory, KernelSlice, KernelUser};
+use crate::memory::{with_memory, KernelSlice, KernelUser, MemoryState};
 use crate::objects::KernelObjects;
-use crate::{device_index, with_device, MAX_DEVICES};
+use crate::{device_index, log, with_device, LOG_INFO, MAX_DEVICES};
 use crate::{
     slate_xtx_bridge_copy_to_user, slate_xtx_bridge_current_tgid, slate_xtx_bridge_fence_error,
     slate_xtx_bridge_fence_get, slate_xtx_bridge_fence_is_signaled, slate_xtx_bridge_fence_ref_put,
@@ -289,6 +290,7 @@ fn lists(index: usize) -> Result<&'static mut BoLists<KernelSlice<ListHeader>, K
 /// Frees the device's BO lists at remove, after the memory manager is gone.
 pub fn detach(index: usize) {
     if let Some(slot) = LISTS.get(index) {
+        CP_BOOT_SAMPLES[index].store(CP_BOOT_SAMPLE_LIMIT, Ordering::Relaxed);
         // SAFETY: memory::detach already ran, so no with_memory reaches this cell.
         unsafe { *slot.lists.get() = None };
     }
@@ -401,6 +403,33 @@ fn cs_scratch<T: Default>() -> Result<KernelSlice<T>> {
     KernelSlice::new(1)
 }
 
+// Keep enough early graphics and compute submissions to correlate the first desktop CP fault
+// with the submitted header and its page-table entries. No IB payload is logged.
+const CP_BOOT_SAMPLE_LIMIT: u32 = 12;
+static CP_BOOT_SAMPLES: [AtomicU32; MAX_DEVICES] = [const { AtomicU32::new(CP_BOOT_SAMPLE_LIMIT) }; MAX_DEVICES];
+
+#[inline(never)]
+fn log_boot_cp_ibs(index: usize, state: &mut MemoryState, file: FileId, ibs: &[CsIb]) {
+    for ib in ibs.iter().filter(|ib| matches!(ib.engine.0, HW_IP_GFX | HW_IP_COMPUTE)) {
+        if CP_BOOT_SAMPLES[index].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err() {
+            return;
+        }
+        let mut bytes = [0; 4];
+        let header = state.manager.read_va(&mut state.bridge, file, ib.va, &mut bytes).map(|()| u32::from_le_bytes(bytes));
+        let entries = state.manager.check_vm_entries(&mut state.bridge, file, ib.va);
+        let mapping = state.manager.find_mapping(file, ib.va).ok().flatten();
+        let flags = mapping.as_ref().map(|(_, _, flags)| *flags);
+        let domain = mapping.and_then(|(bo, _, _)| bo.map(|bo| bo.placement().domain));
+        log(
+            LOG_INFO,
+            format_args!(
+                "{} boot IB file={} va={:#x} bytes={} ib_flags={:#x} first_header={:x?} page_tables_match={:?} map_flags={:x?} domain={:?}",
+                if ib.engine.0 == HW_IP_GFX { "GFX" } else { "compute" }, file.0, ib.va, ib.bytes, ib.flags, header, entries, flags, domain
+            ),
+        );
+    }
+}
+
 /// amdgpu_cs_ioctl: parse, buffers and plan under the memory lock with the device
 /// lock nested for planning and pushing, then the syncobj signals without locks.
 #[inline(never)]
@@ -462,6 +491,10 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         if let Err(error) = video {
             state.manager.release(reservation);
             return Err(error);
+        }
+
+        if CP_BOOT_SAMPLES[index].load(Ordering::Relaxed) != 0 {
+            log_boot_cp_ibs(index, state, FileId(file), &bufs.ibs[..parsed.num_ibs]);
         }
 
         let submitted = plan_and_push(index, &caller, &parsed, &mut bufs, prepared, plan, &mut state.fences);

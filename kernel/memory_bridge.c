@@ -507,8 +507,13 @@ static int slate_xtx_pages_copy(struct slate_xtx_pages *pages, u64 offset, u8 *b
         u64 index = offset >> PAGE_SHIFT;
         u64 within = offset & ~PAGE_MASK;
         u64 chunk = min_t(u64, length, PAGE_SIZE - within);
-        u8 *mapped = kmap_local_page(pages->pages[index]);
+        struct page *page = pages->pages[index];
+        u8 *mapped;
 
+        /* Imported DMA mappings can have a bus address without a CPU page. */
+        if (!page)
+            return -EOPNOTSUPP;
+        mapped = kmap_local_page(page);
         if (to_pages)
             memcpy(mapped + within, buffer, chunk);
         else
@@ -971,6 +976,22 @@ static const struct drm_gem_object_funcs slate_xtx_ugem_funcs = {
     .vm_ops = &slate_xtx_ugem_vm_ops,
 };
 
+/* drm_gem_prime_import only recognizes the generic export operations. Like
+ * amdgpu, recognize our own exports before attaching or migrating their backing. */
+struct drm_gem_object *slate_xtx_gem_prime_import(struct drm_device *drm, struct dma_buf *dmabuf)
+{
+    if (dmabuf->ops == &slate_xtx_dmabuf_ops) {
+        struct drm_gem_object *object = dmabuf->priv;
+
+        if (object->dev == drm) {
+            drm_gem_object_get(object);
+            return object;
+        }
+    }
+
+    return drm_gem_prime_import(drm, dmabuf);
+}
+
 /*
  * drm_driver.gem_prime_import_sg_table: another device's buffer becomes a GTT buffer
  * whose page array holds the attachment's bus addresses (amdgpu_dma_buf_create_obj).
@@ -1418,12 +1439,7 @@ int slate_xtx_bridge_kfd_dmabuf_import(u64 drm, u64 drm_file, u32 fd, u32 *handl
     if (IS_ERR(dmabuf))
         return PTR_ERR(dmabuf);
 
-    if (dmabuf->ops == &slate_xtx_dmabuf_ops && ((struct drm_gem_object *)dmabuf->priv)->dev == device) {
-        object = dmabuf->priv;
-        drm_gem_object_get(object);
-    } else {
-        object = drm_gem_prime_import(device, dmabuf);
-    }
+    object = slate_xtx_gem_prime_import(device, dmabuf);
     dma_buf_put(dmabuf);
     if (IS_ERR(object))
         return PTR_ERR(object);
@@ -1515,6 +1531,14 @@ int slate_xtx_bridge_ugem_handle_create(u64 drm_file, u64 gem, u32 *handle)
     return drm_gem_handle_create((struct drm_file *)(uintptr_t)drm_file, &bo->base, handle);
 }
 
+/* Once transferred, only the pending publisher may drop the GEM reference. */
+void slate_xtx_bridge_ugem_take_creation(u64 gem)
+{
+    struct slate_xtx_ugem *bo = (struct slate_xtx_ugem *)(uintptr_t)gem;
+
+    atomic_andnot(SLATE_XTX_UGEM_CREATION, &bo->state);
+}
+
 void slate_xtx_bridge_ugem_put(u64 gem)
 {
     struct slate_xtx_ugem *bo = (struct slate_xtx_ugem *)(uintptr_t)gem;
@@ -1573,7 +1597,7 @@ void slate_xtx_bridge_ugem_detach(u64 gem)
     }
     /* The creation reference was never handed on: it is the last one Rust owns. Its
      * release now sees DETACHED and frees the struct without calling back into Rust. */
-    if (atomic_fetch_andnot(SLATE_XTX_UGEM_CREATION, &bo->state) & SLATE_XTX_UGEM_CREATION)
+    if (state & SLATE_XTX_UGEM_CREATION)
         drm_gem_object_put(&bo->base);
 }
 

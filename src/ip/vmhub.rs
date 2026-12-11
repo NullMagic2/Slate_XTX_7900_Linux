@@ -369,6 +369,18 @@ fn init_cache_regs<H: Hardware>(hw: &mut H, hub: &HubRegs) -> Result<()> {
     hw.write(hub.l2_cntl5, set(L2_CNTL5_DEFAULT, cntl5::L2_CACHE_SMALLK_FRAGMENT_SIZE, 0))
 }
 
+// amdgpu_gmc_set_vm_fault_masks enables these interrupts for every VMID.
+const VM_FAULT_IRQS: u32 = {
+    use mm::mmvm_context1_cntl as ctx;
+    ctx::RANGE_PROTECTION_FAULT_ENABLE_INTERRUPT.mask
+        | ctx::DUMMY_PAGE_PROTECTION_FAULT_ENABLE_INTERRUPT.mask
+        | ctx::PDE0_PROTECTION_FAULT_ENABLE_INTERRUPT.mask
+        | ctx::VALID_PROTECTION_FAULT_ENABLE_INTERRUPT.mask
+        | ctx::READ_PROTECTION_FAULT_ENABLE_INTERRUPT.mask
+        | ctx::WRITE_PROTECTION_FAULT_ENABLE_INTERRUPT.mask
+        | ctx::EXECUTE_PROTECTION_FAULT_ENABLE_INTERRUPT.mask
+};
+
 fn enable_system_domain<H: Hardware>(hw: &mut H, hub: &HubRegs) -> Result<()> {
     use mm::mmvm_context0_cntl as cntl;
 
@@ -377,7 +389,7 @@ fn enable_system_domain<H: Hardware>(hw: &mut H, hub: &HubRegs) -> Result<()> {
     value = set(value, cntl::PAGE_TABLE_DEPTH, 0);
     value = set(value, cntl::RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);
 
-    hw.write(hub.ctx0_cntl, value)
+    hw.write(hub.ctx0_cntl, value | VM_FAULT_IRQS)
 }
 
 fn disable_identity_aperture<H: Hardware>(hw: &mut H, hub: &HubRegs) -> Result<()> {
@@ -411,7 +423,7 @@ fn setup_vmid_config<H: Hardware>(hw: &mut H, hub: &HubRegs, config: &HubConfig)
         value = set(value, cntl::PAGE_TABLE_BLOCK_SIZE, config.block_size - PAGE_TABLE_BLOCK_SIZE_BASE);
         // No-retry XNACK on faults suppresses VM fault storms.
         value = set(value, cntl::RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, !config.noretry as u32);
-        hw.write_at(hub.ctx1_cntl, ctx, value)?;
+        hw.write_at(hub.ctx1_cntl, ctx, value | VM_FAULT_IRQS)?;
 
         hw.write_at(hub.ctx1_start_lo, addr, 0)?;
         hw.write_at(hub.ctx1_start_hi, addr, 0)?;

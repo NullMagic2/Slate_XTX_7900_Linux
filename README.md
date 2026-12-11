@@ -7,7 +7,7 @@ Architecture: Entry point to the core, kernel integration and test suites.
 
 # Slate XTX 7900
 
-The Slate XTX 7900 driver is an experimental Linux graphics and compute driver for AMD Radeon
+Slate is an experimental Linux graphics and compute driver for AMD Radeon
 RX 7900 XT and XTX cards (Navi 31) on x86-64. Its goal is to match the
 stability and performance of Linux’s `amdgpu` driver while keeping GPU memory
 management, scheduling and recovery in Rust.
@@ -21,31 +21,29 @@ resume.
 
 ## Experimental desktop packages
 
-**Test the text console first.** Earlier desktop builds produced a blank
-console and GNOME hangs on an RX 7900 XTX. Revision 3 has passed software
-tests. Physical display output and GNOME startup still need verification.
+Desktop boot is experimental. Earlier builds reached GNOME on the test RX
+7900 XTX and then froze during application startup. Keep the standard Linux
+boot entry available for recovery while testing Slate.
 
 Choose a distribution for installation instructions and checksums.
 
-- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-ubuntu26.04-3)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-mint-3)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-debian13-3)
+- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-ubuntu26.04-13)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-mint-13)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-debian13-13)
 
 The packages use DKMS to build the module locally. Automatic boot setup
 requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and
 standard GRUB settings with the first entry selected by default.
 
 Save your work and connect your monitor directly to the XTX before restarting.
-The installer puts the Slate desktop first in GRUB. Select the text console
-manually for the first boot.
+The installer puts the Slate desktop first in GRUB.
 
 | GRUB entry | Use |
 | --- | --- |
-| **Linux — Slate XTX 7900 (text console)** | Check display output and a text login without starting GNOME. |
 | **Linux — Slate XTX 7900** | Start the graphical desktop with GNOME configured to prefer Slate. |
 | **Standard distribution entry** | Boot with amdgpu for recovery or comparison. |
 
-Both Slate entries use automatic runtime power management (`runpm=-1`).
+The Slate entry uses automatic runtime power management (`runpm=-1`).
 A connected display keeps the card awake. Other GPUs retain their usual
 drivers. If the screen goes blank, restart and choose the standard
 distribution entry. Avoid switching drivers on a live desktop.

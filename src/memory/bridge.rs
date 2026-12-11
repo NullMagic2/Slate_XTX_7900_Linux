@@ -37,8 +37,8 @@ pub trait MemoryBridge {
     /// Creates a GEM object of size bytes that carries id and has an mmap offset.
     /// The returned handle holds one reference for the caller.
     fn gem_create(&mut self, size: u64, id: u64) -> Result<u64>;
-    /// Creates a userspace handle for the object in the DRM file.
-    fn gem_handle_create(&mut self, drm_file: u64, gem: u64) -> Result<u32>;
+    /// Transfer the creation reference from the manager to a pending file handle.
+    fn gem_take_creation(&mut self, gem: u64);
     /// Drops the reference gem_create returned.
     fn gem_put(&mut self, gem: u64);
     /// Returns the id of the object a userspace handle names; NoEntry when none.
@@ -118,6 +118,36 @@ pub trait MemoryBridge {
         let _ = (fence, timeout_ms);
         Err(Error::NoDevice)
     }
+}
+
+/// A creation reference transferred under the memory lock. Publishing consumes it on
+/// both success and failure. DRM PRIME import takes the DRM name mutex before calling
+/// into the memory manager, so the handle must be installed after the manager unlocks.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingGem {
+    drm_file: u64,
+    gem: u64,
+}
+
+impl PendingGem {
+    pub(crate) fn new<B: MemoryBridge>(bridge: &mut B, drm_file: u64, gem: u64) -> Self {
+        bridge.gem_take_creation(gem);
+        Self { drm_file, gem }
+    }
+
+    pub fn publish(self, publisher: &mut impl GemPublisher) -> Result<u32> {
+        publisher.publish_gem(self.drm_file, self.gem)
+    }
+
+    pub(crate) fn discard(self, bridge: &mut impl MemoryBridge) {
+        bridge.gem_put(self.gem);
+    }
+}
+
+/// Only implemented by the unlocked kernel bridge and the test model.
+pub trait GemPublisher {
+    fn publish_gem(&mut self, drm_file: u64, gem: u64) -> Result<u32>;
 }
 
 /// Services the GEM ioctls use outside the memory lock: user copies may fault on a

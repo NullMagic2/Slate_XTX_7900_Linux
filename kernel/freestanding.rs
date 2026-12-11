@@ -101,6 +101,7 @@ const MAX_DEVICES: usize = 4;
 extern "C" {
     fn slate_xtx_bridge_panic() -> !;
     fn slate_xtx_bridge_log(level: u32, message: *const u8, length: u64);
+    fn slate_xtx_bridge_pci_set_cookie(pdev: u64, cookie: u64);
     fn slate_xtx_bridge_pci_enable(pdev: u64, handle: *mut u64) -> i32;
     fn slate_xtx_bridge_pci_disable(handle: u64);
     fn slate_xtx_bridge_map_bar(pdev: u64, bar: u32, write_combined: u32, handle: *mut u64) -> i32;
@@ -218,6 +219,7 @@ extern "C" {
     fn slate_xtx_bridge_pages_copy_from(handle: u64, offset: u64, destination: *mut u8, length: u64) -> i32;
     fn slate_xtx_bridge_ugem_create(drm: u64, cookie: u64, size: u64, id: u64, handle: *mut u64) -> i32;
     fn slate_xtx_bridge_ugem_handle_create(drm_file: u64, gem: u64, handle: *mut u32) -> i32;
+    fn slate_xtx_bridge_ugem_take_creation(gem: u64);
     fn slate_xtx_bridge_ugem_put(gem: u64);
     fn slate_xtx_bridge_ugem_lookup(drm_file: u64, handle: u32, id: *mut u64) -> i32;
     fn slate_xtx_bridge_ugem_mmap_offset(gem: u64, offset: *mut u64) -> i32;
@@ -906,6 +908,7 @@ fn irq_bottom_half(cookie: u64) -> bool {
     let mut smu_events = [None; SMU_EVENT_QUEUE];
     let mut ras_fault = None;
     let mut kfd_pending = false;
+    let mut has_user_queues = false;
 
     if slot.state.load(Ordering::Acquire) == SLOT_BOUND {
         // SAFETY: the device lock is held and the slot is bound.
@@ -917,6 +920,13 @@ fn irq_bottom_half(cookie: u64) -> bool {
         video::begin_use(&mut bridge, device);
         faults = device.irq_stats.take_vm_faults();
         cp_faults = device.irq_stats.take_cp_faults();
+        if !device.recovery.coredump.gfx_headers_attempted && cp_faults.iter().flatten().any(|fault| {
+            fault.kind == slate_xtx::submit::irq::FaultKind::BadOpcode
+                && fault.ring == Some(slate_xtx::submit::state::RING_GFX0)
+        }) {
+            recovery::capture_gfx_headers(index, &mut bridge, device);
+        }
+        has_user_queues = cp_faults.iter().flatten().any(|fault| fault.ring.is_none()) && device.userq.any_mapped();
         smu_events = device.irq_stats.take_smu_events();
         ras_fault = device.irq_stats.take_ras_fault();
         kfd_pending = !device.irq_stats.kfd.is_empty();
@@ -936,7 +946,7 @@ fn irq_bottom_half(cookie: u64) -> bool {
     // KFD signals and faults go to the KFD work, which takes its own lock first (M15).
     kfd::irq_pending(index, kfd_pending);
     irq::report_smu_events(index, &smu_events);
-    report_recovery_irqs(index, ras_fault, &cp_faults);
+    report_recovery_irqs(index, ras_fault, &cp_faults, has_user_queues);
 
     // Display vectors go to kernel/dm without the device lock: DC acknowledges them and
     // DRM sends the vblank and flip events (M10).
@@ -950,6 +960,7 @@ fn report_recovery_irqs(
     index: usize,
     ras_fault: Option<slate_xtx::submit::irq::RasFault>,
     cp_faults: &[Option<slate_xtx::submit::irq::Fault>; CP_FAULT_QUEUE],
+    has_user_queues: bool,
 ) {
     if let Some(ras) = ras_fault.filter(|ras| ras.source == slate_xtx::submit::irq::RasSource::DfEcc) {
         // The UMC ECC interrupt resets only for uncorrectable errors (amdgpu_umc).
@@ -976,7 +987,11 @@ fn report_recovery_irqs(
                 fault.kind, fault.me, fault.pipe, fault.queue, fault.ring, fault.vmid, fault.pasid, fault.src_data
             ),
         );
-        recovery::schedule_cp_fault(index, *fault);
+        // Kernel rings use the scheduler's fence-checked timeout path. An
+        // unowned hardware slot cannot belong to a user queue when none is mapped.
+        if fault.ring.is_none() && has_user_queues {
+            recovery::schedule_cp_fault(index, *fault);
+        }
     }
 }
 
@@ -1239,6 +1254,8 @@ pub extern "C" fn slate_xtx_rust_probe(pdev: u64, vendor: u16, device_id: u16, r
     };
 
     let cookie = index as u64 + 1;
+    // SAFETY: the PCI probe owns pdev and clears its drvdata on any error.
+    unsafe { slate_xtx_bridge_pci_set_cookie(pdev, cookie) };
     let mut bridge = KernelProbe { pdev };
     SLOT_PDEVS[index].store(pdev, Ordering::Release);
 
@@ -1261,8 +1278,8 @@ pub extern "C" fn slate_xtx_rust_probe(pdev: u64, vendor: u16, device_id: u16, r
                 log(LOG_WARNING, format_args!("reserve not complete: {:?}", failure));
             }
 
-            // Without a memory manager the card stays bound but GEM ioctls fail with ENODEV.
-            if let Err(failure) = memory::attach(index, cookie, pdev, device) {
+            let memory = memory::attach(index, cookie, pdev, device);
+            if let Err(failure) = memory {
                 log(LOG_WARNING, format_args!("memory manager not started: {:?}", failure));
             }
 
@@ -1283,22 +1300,28 @@ pub extern "C" fn slate_xtx_rust_probe(pdev: u64, vendor: u16, device_id: u16, r
             }
 
             // Power files, hwmon, runtime PM and the first GFXOFF delay (M09).
-            power::attach(index, cookie, pdev, device);
+            let runpm = power::attach(index, cookie, pdev, device);
             // The video idle work and the VCN firmware log files (M11).
             video::attach(index, device);
             // The upstream debugfs files, reset masks and RAS (M14).
             observe::attach(index, cookie, &mut bridge, device);
 
+            let drm = device.objects.handle(ProbeStage::DrmRegistered);
             SLOTS[index].state.store(SLOT_BOUND, Ordering::Release);
 
-            // Userspace and the fbdev client see the device only now, with every manager
-            // above attached (amdgpu_pci_probe registers after amdgpu_driver_load_kms).
-            if let Some(drm) = device.objects.handle(ProbeStage::DrmRegistered) {
-                // SAFETY: drm is the device the probe created and still owns.
-                let status = unsafe { slate_xtx_bridge_drm_publish(drm, cookie) };
-                if status < 0 {
-                    log(LOG_WARNING, format_args!("DRM device not registered: {}", status));
-                }
+            // A desktop DRM node needs working GEM. Report registration failures
+            // to PCI so the boot service cannot mistake a failed probe for success.
+            let published = memory.and_then(|()| {
+                let drm = drm.ok_or(Error::NoDevice)?;
+                // SAFETY: drm is the live device this probe owns.
+                let rc = unsafe { slate_xtx_bridge_drm_publish(drm, cookie) };
+                if rc < 0 { Err(Error::from_errno(rc as i64)) } else { Ok(()) }
+            });
+            power::finish_probe(index, pdev, runpm, published.is_ok());
+            if let Err(error) = published {
+                log(LOG_WARNING, format_args!("DRM startup failed: {:?}", error));
+                slate_xtx_rust_remove(cookie);
+                return error.to_errno() as i64;
             }
 
             // KFD builds its view of the bound device on its own work (M15).

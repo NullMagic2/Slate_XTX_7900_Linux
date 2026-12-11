@@ -230,10 +230,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// Rewrites every directory and page table after VRAM lost its contents (S3, Mode1):
     /// tables keep their VRAM pages, so the RAM mirror and the mapping trees are enough.
     pub fn rebuild_page_tables<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<()> {
-        // VRAM lost its contents: no free page is known to be zero any more.
-        self.clean.forget();
-        self.clear_fence = None;
-
         // The copy engine may not be back yet; tables are visible, so the CPU rebuilds.
         self.pt_force_cpu = true;
         let result = self.rebuild_all_tables(bridge);

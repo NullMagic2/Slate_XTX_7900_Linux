@@ -247,6 +247,7 @@ static int slate_xtx_mode_config_init(struct drm_device *drm)
 const struct drm_driver slate_xtx_drm_driver = {
     .driver_features = DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER | DRIVER_MODESET | DRIVER_SYNCOBJ |
                        DRIVER_SYNCOBJ_TIMELINE,
+    .gem_prime_import = slate_xtx_gem_prime_import,
     .gem_prime_import_sg_table = slate_xtx_gem_import_sg_table,
     .open = slate_xtx_drm_open,
     .debugfs_init = slate_xtx_observe_debugfs_init,
@@ -331,7 +332,7 @@ void slate_xtx_bridge_drm_unplug(u64 handle)
 {
     struct drm_device *drm = (struct drm_device *)(uintptr_t)handle;
 
-    if (drm->unplugged)
+    if (!drm->registered || drm->unplugged)
         return;
 
     slate_xtx_kms_unregistering(drm);

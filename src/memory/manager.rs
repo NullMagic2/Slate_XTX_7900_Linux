@@ -56,8 +56,6 @@ pub trait MemoryStorage {
 pub struct MemoryParts<S: MemoryStorage> {
     pub vram_words: S::Words,
     pub gtt_words: S::Words,
-    /// One bit per VRAM page known to be zero (clean::CleanMap::storage_words).
-    pub clean_words: S::Words,
     /// Doorbell page bitmap (doorbell::DoorbellPool::storage_words).
     pub doorbell_words: S::Words,
     /// GDS, GWS and OA bitmaps (onchip::ONCHIP_WORDS words).
@@ -173,9 +171,6 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) pt_last: Option<FenceRef>,
     /// Set while page tables must be written by CPU (rebuild after VRAM loss).
     pub(crate) pt_force_cpu: bool,
-    /// Free VRAM pages known to be zero, and the newest engine clear that made some so.
-    pub(crate) clean: crate::memory::clean::CleanMap<S::Words>,
-    pub(crate) clear_fence: Option<FenceRef>,
     pub(crate) doorbells: crate::memory::doorbell::DoorbellPool<S::Words>,
     pub(crate) doorbell_bus: u64,
     /// Set while a move places the new backing, which the copy overwrites anyway.
@@ -256,8 +251,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
             pt_staging: None,
             pt_last: None,
             pt_force_cpu: false,
-            clean: crate::memory::clean::CleanMap::new(parts.clean_words, config.vram_bytes >> VRAM_PAGE_SHIFT)?,
-            clear_fence: None,
             doorbells: crate::memory::doorbell::DoorbellPool::new(parts.doorbell_words, config.doorbell_bytes)?,
             doorbell_bus: config.doorbell_bus,
             moving: false,

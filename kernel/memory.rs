@@ -21,7 +21,7 @@ use slate_xtx::ip::soc21::flush_hdp;
 use slate_xtx::ip::vmhub::{flush_tlb, GFXHUB_REGS, MMHUB_REGS};
 use slate_xtx::ip::Hardware;
 use slate_xtx::memory::bo::{BoId, BoRecord, Metadata};
-use slate_xtx::memory::bridge::{MemoryBridge, UserBridge};
+use slate_xtx::memory::bridge::{GemPublisher, MemoryBridge, UserBridge};
 use slate_xtx::memory::buddy::Buddy;
 use slate_xtx::memory::extents::Extent;
 use slate_xtx::memory::gtt::{GartLayout, GTT_DEFAULT_RAM_DIVISOR};
@@ -53,7 +53,8 @@ use crate::{
     slate_xtx_bridge_sleep_ms, slate_xtx_bridge_syncobj_check, slate_xtx_bridge_syncobj_signal,
     slate_xtx_bridge_syncobj_wait, slate_xtx_bridge_total_ram_bytes, slate_xtx_bridge_ugem_create,
     slate_xtx_bridge_ugem_detach, slate_xtx_bridge_ugem_handle_create, slate_xtx_bridge_ugem_lookup,
-    slate_xtx_bridge_ugem_mmap_offset, slate_xtx_bridge_ugem_put, slate_xtx_bridge_ugem_unmap_cpu, MAX_DEVICES,
+    slate_xtx_bridge_ugem_mmap_offset, slate_xtx_bridge_ugem_put, slate_xtx_bridge_ugem_take_creation,
+    slate_xtx_bridge_ugem_unmap_cpu, MAX_DEVICES,
 };
 use slate_xtx::submit::copy::EngineOp;
 use slate_xtx::submit::fence::FenceRef;
@@ -260,10 +261,11 @@ impl MemoryBridge for KernelMemory {
         crate::submit::engine_submit(self.cookie, EngineOp::Fill { destination, value }, bytes)
     }
 
-    // Page tables go to SDMA with the engine (vm_update_mode SDMA); the scheduler's
-    // fences give the waits that staging reuse and commits need.
+    // The desktop faulted on entries written through the SDMA staging path.
+    // Page tables are CPU-visible and use the same BAR writes as reset recovery.
+    // SDMA still handles buffer copies and fills.
     fn page_tables_on_engine(&self) -> bool {
-        true
+        false
     }
 
     fn engine_wait(&mut self, fence: &FenceRef, timeout_ms: u64) -> Result<()> {
@@ -360,11 +362,9 @@ impl MemoryBridge for KernelMemory {
         Ok(handle)
     }
 
-    fn gem_handle_create(&mut self, drm_file: u64, gem: u64) -> Result<u32> {
-        let mut handle = 0;
-        // SAFETY: drm_file is an open file of this device and gem a live object.
-        status(unsafe { slate_xtx_bridge_ugem_handle_create(drm_file, gem, &mut handle) })?;
-        Ok(handle)
+    fn gem_take_creation(&mut self, gem: u64) {
+        // SAFETY: the manager holds the creation reference and its memory lock.
+        unsafe { slate_xtx_bridge_ugem_take_creation(gem) }
     }
 
     fn gem_put(&mut self, gem: u64) {
@@ -402,6 +402,17 @@ impl MemoryBridge for KernelMemory {
 
 /// User copies and sync objects; used only outside the memory lock.
 pub(crate) struct KernelUser;
+
+impl GemPublisher for KernelUser {
+    fn publish_gem(&mut self, drm_file: u64, gem: u64) -> Result<u32> {
+        let mut handle = 0;
+        // SAFETY: the ioctl holds the DRM file and PendingGem owns the creation reference.
+        let result = unsafe { slate_xtx_bridge_ugem_handle_create(drm_file, gem, &mut handle) };
+        unsafe { slate_xtx_bridge_ugem_put(gem) };
+        status(result)?;
+        Ok(handle)
+    }
+}
 
 impl UserBridge for KernelUser {
     fn copy_to_user(&mut self, user: u64, source: &[u8]) -> Result<()> {
@@ -642,9 +653,6 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, device: &ProbedDevice) -> Re
         doorbell_words: KernelSlice::new(
             slate_xtx::memory::doorbell::DoorbellPool::<KernelSlice<u64>>::storage_words(doorbell_bytes),
         )?,
-        clean_words: KernelSlice::new(slate_xtx::memory::clean::CleanMap::<KernelSlice<u64>>::storage_words(
-            vram_pages,
-        ))?,
         extents: KernelSlice::new(EXTENT_CAPACITY)?,
         bos: KernelSlice::new(BO_CAPACITY)?,
         metadata: KernelSlice::new(METADATA_CAPACITY)?,

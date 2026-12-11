@@ -11,16 +11,18 @@
 
 use crate::error::{Error, Result};
 use crate::memory::bo::{BoId, Domain};
-use crate::memory::bridge::{write_entries, MemoryBridge, SystemPages};
+use crate::memory::bridge::{read_entry, write_entries, MemoryBridge, SystemPages};
 use crate::memory::fences::{FenceOps, Usage};
 use crate::memory::gtt::GartRange;
 use crate::memory::manager::{MemoryManager, MemoryStorage, VM_IDLE_WAIT_MS};
 use crate::memory::mappings::{Mapping, NIL};
 use crate::memory::pte::{
-    backing_flags, bo_mapping_flags, mapping_flags, pde_entry, prt_entry, with_fragment, Backing, PDE_PTE, PTE_ADDR_MASK, VM_PAGE_PRT,
+    backing_flags, bo_mapping_flags, mapping_flags, pde_entry, prt_entry, with_fragment, Backing, PDE_PTE, PTE_ADDR_MASK,
+    PTE_VALID, VM_PAGE_PRT,
 };
 use crate::memory::vm::{
     level_index, Vm, DIRECTORY_LEVELS, ENTRY_BYTES, GPU_PAGE_BYTES, GPU_PAGE_SHIFT, HUGE_ENTRY, NO_TABLE, TABLE_ENTRIES,
+    VA_HOLE_MASK,
 };
 
 /// Bytes one PDB0 entry maps as a huge page.
@@ -198,7 +200,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// Allocates and zeroes one table page in visible VRAM (amdgpu_vm_pt_create).
     fn new_table<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<u64> {
         let page = self.vram.alloc_page(self.vram.visible_pages())?;
-        self.clean.set(page, 1, false);
 
         if let Err(error) = self.pt_fill(bridge, page << VRAM_PAGE_SHIFT, TABLE_ENTRIES as u64) {
             self.vram.free_page(page);
@@ -676,6 +677,47 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         Ok(())
+    }
+
+    /// Compare the VRAM entries for one mapped address with the software VM.
+    /// Used to distinguish a bad CPU command header from broken page-table writes.
+    pub fn check_vm_entries<B: MemoryBridge>(&self, bridge: &mut B, file: FileId, va: u64) -> Result<bool> {
+        let vm = &self.file(file)?.vm;
+        let page = (va & VA_HOLE_MASK) >> GPU_PAGE_SHIFT;
+        let mapping = self.mappings.find(vm.mappings, page).ok_or(Error::NoEntry)?;
+        let mut directory = vm.root;
+
+        for level in 0..DIRECTORY_LEVELS {
+            let record = self.directories.get(directory);
+            let index = level_index(page, level);
+            let offset = (u64::from(record.vram_page) << VRAM_PAGE_SHIFT) + index as u64 * ENTRY_BYTES;
+            let observed = read_entry(bridge, offset)?;
+            let child = record.children[index];
+
+            if child == NO_TABLE {
+                return Ok(false);
+            }
+            if level + 1 == DIRECTORY_LEVELS {
+                if child == HUGE_ENTRY {
+                    let start = page & !(TABLE_ENTRIES as u64 - 1);
+                    return Ok(self.huge_entry(mapping, start)? == Some(observed));
+                }
+                if observed != pde_entry(self.physical(u64::from(child))) {
+                    return Ok(false);
+                }
+                let pte = (u64::from(child) << VRAM_PAGE_SHIFT)
+                    + level_index(page, DIRECTORY_LEVELS) as u64 * ENTRY_BYTES;
+                let mut expected = [0];
+                self.mapping_entries(bridge, mapping, page, &mut expected)?;
+                return Ok(read_entry(bridge, pte)? == expected[0] && expected[0] & PTE_VALID != 0);
+            }
+            directory = child;
+            if observed != pde_entry(self.physical(u64::from(self.directories.get(child).vram_page))) {
+                return Ok(false);
+            }
+        }
+
+        Ok(false)
     }
 
     /// Physical address of a VRAM page, as directory entries hold it.

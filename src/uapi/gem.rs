@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::memory::bo::{
     create, domains_are_valid, BoId, DOMAIN_DOORBELL, DOMAIN_GDS, DOMAIN_GWS, DOMAIN_MASK, DOMAIN_OA,
 };
-use crate::memory::bridge::{MemoryBridge, UserBridge};
+use crate::memory::bridge::{GemPublisher, MemoryBridge, PendingGem, UserBridge};
 use crate::memory::fences::{FenceOps, FenceSet};
 use crate::memory::manager::{wait_fence_sets, MemoryManager, MemoryStorage};
 use crate::memory::onchip::OnChip;
@@ -114,8 +114,9 @@ fn relative_timeout_ms<U: UserBridge>(user: &mut U, absolute_ns: u64) -> u64 {
 }
 
 /// Work left for after the memory lock is dropped.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum After {
+    Publish(PendingGem),
     Nothing,
     /// Copy the first length staging bytes to a user pointer.
     CopyOut {
@@ -269,7 +270,7 @@ pub fn handle<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
 }
 
 /// Finishes an ioctl after the lock is dropped.
-pub fn after_unlock<U: UserBridge, F: FenceOps>(
+pub fn after_unlock<U: UserBridge + GemPublisher, F: FenceOps>(
     user: &mut U,
     fences: &mut F,
     drm_file: u64,
@@ -278,6 +279,11 @@ pub fn after_unlock<U: UserBridge, F: FenceOps>(
     staging: &[u8],
 ) -> Result<()> {
     match after {
+        After::Publish(pending) => {
+            let handle = pending.publish(user)?;
+            argument[..GEM_CREATE_BYTES].fill(0);
+            write_u32(argument, 0, handle)
+        }
         After::Nothing => Ok(()),
         After::CopyOut { user: address, length } => {
             let bytes = staging.get(..length).ok_or(Error::InvalidArgument)?;
@@ -387,16 +393,9 @@ fn gem_create<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
 
     flags |= create::VRAM_CLEARED;
 
-    if domains as u32 == DOMAIN_DOORBELL {
-        let (_, handle) = manager.create_doorbell(bridge, file, size, flags)?;
-
-        argument[..GEM_CREATE_BYTES].fill(0);
-        write_u32(argument, 0, handle)?;
-
-        return Ok(After::Nothing);
-    }
-
-    if domains as u32 & (DOMAIN_GDS | DOMAIN_GWS | DOMAIN_OA) != 0 {
+    let (_, pending) = if domains as u32 == DOMAIN_DOORBELL {
+        manager.prepare_create_doorbell(bridge, file, size, flags)?
+    } else if domains as u32 & (DOMAIN_GDS | DOMAIN_GWS | DOMAIN_OA) != 0 {
         if flags & create::VM_ALWAYS_VALID != 0 {
             return Err(Error::InvalidArgument);
         }
@@ -408,21 +407,12 @@ fn gem_create<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
             DOMAIN_GWS => OnChip::Gws,
             _ => OnChip::Oa,
         };
-        let (_, handle) = manager.create_onchip(bridge, file, pool, size, alignment, flags)?;
-
-        argument[..GEM_CREATE_BYTES].fill(0);
-        write_u32(argument, 0, handle)?;
-
-        return Ok(After::Nothing);
-    }
-
-    let request = CreateRequest { size, alignment, domains: domains as u32, flags };
-    let (_, handle) = manager.create(bridge, fences, file, &request)?;
-
-    argument[..GEM_CREATE_BYTES].fill(0);
-    write_u32(argument, 0, handle)?;
-
-    Ok(After::Nothing)
+        manager.prepare_create_onchip(bridge, file, pool, size, alignment, flags)?
+    } else {
+        let request = CreateRequest { size, alignment, domains: domains as u32, flags };
+        manager.prepare_create(bridge, fences, file, &request)?
+    };
+    Ok(After::Publish(pending))
 }
 
 fn lookup_id<S: MemoryStorage, B: MemoryBridge>(

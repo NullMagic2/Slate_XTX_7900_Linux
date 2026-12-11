@@ -218,6 +218,17 @@ pub fn schedule(hw: &mut (impl Hardware + GpuMemory), ring: &mut Ring, job: &Job
     let mut need_pipe_sync =
         funcs.emit_pipeline_sync.is_some() && (job.explicit_sync || need_ctx_switch || job.vm_flush.is_some());
 
+    let first_flags = job.ibs[0].flags;
+    if first_flags & IB_FLAG_EMIT_MEM_SYNC != 0 {
+        if let Some(sync) = funcs.emit_mem_sync {
+            sync(ring);
+        }
+    }
+
+    if let Some(start) = funcs.insert_start {
+        start(ring);
+    }
+
     // amdgpu_vm_flush: sync first, flush the VMID, then a fence for the flush.
     if let (Some(pd), Some(flush)) = (job.vm_flush, funcs.emit_vm_flush) {
         if need_pipe_sync {
@@ -232,17 +243,6 @@ pub fn schedule(hw: &mut (impl Hardware + GpuMemory), ring: &mut Ring, job: &Job
 
     if need_pipe_sync {
         if let Some(sync) = funcs.emit_pipeline_sync {
-            sync(ring);
-        }
-    }
-
-    if let Some(start) = funcs.insert_start {
-        start(ring);
-    }
-
-    let first_flags = job.ibs[0].flags;
-    if first_flags & IB_FLAG_EMIT_MEM_SYNC != 0 {
-        if let Some(sync) = funcs.emit_mem_sync {
             sync(ring);
         }
     }

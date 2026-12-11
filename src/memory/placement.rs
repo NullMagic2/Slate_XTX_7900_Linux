@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::memory::bo::{
     allowed_domains, create, BoId, BoRecord, BoState, Domain, DOMAIN_CPU, DOMAIN_GTT, DOMAIN_VRAM,
 };
-use crate::memory::bridge::{GemObject, MemoryBridge, SystemPages};
+use crate::memory::bridge::{GemObject, GemPublisher, MemoryBridge, PendingGem, SystemPages};
 use crate::memory::buddy::Direction;
 use crate::memory::extents::Chain;
 use crate::memory::fences::{FenceOps, Usage};
@@ -69,15 +69,15 @@ impl<S: MemoryStorage> MemoryManager<S> {
         Err(Error::OutOfMemory)
     }
 
-    /// Creates a buffer and a userspace handle for it, retrying as GEM_CREATE does:
+    /// Prepares a buffer for publication, retrying as GEM_CREATE does:
     /// first without CPU_ACCESS_REQUIRED, then VRAM-only requests also in GTT.
-    pub fn create<B: MemoryBridge, F: FenceOps>(
+    pub fn prepare_create<B: MemoryBridge, F: FenceOps>(
         &mut self,
         bridge: &mut B,
         fences: &mut F,
         file: FileId,
         request: &CreateRequest,
-    ) -> Result<(BoId, u32)> {
+    ) -> Result<(BoId, PendingGem)> {
         let drm_file = self.file(file)?.drm_file;
         let client = self.creating_client(file);
         let size = request.size.next_multiple_of(VRAM_PAGE_BYTES);
@@ -104,19 +104,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.note_created(bridge, id);
 
         let gem = self.record(id)?.gem.as_ref().map(GemObject::handle).ok_or(Error::NoDevice)?;
-        let handle = bridge.gem_handle_create(drm_file, gem);
-
-        // The handle now holds the object; on failure the put frees it and the
-        // bridge reports the release, which the next locked call processes.
-        bridge.gem_put(gem);
-
-        Ok((id, handle?))
+        Ok((id, PendingGem::new(bridge, drm_file, gem)))
     }
 
     /// GEM_CREATE in the GDS, GWS or OA domain (amdgpu_bo_create): size and alignment
     /// count units (GDS rounded to 4), the range comes from the on-chip pool, and the
     /// buffer has no CPU access. Its GEM size is units << PAGE_SHIFT, as upstream.
-    pub fn create_onchip<B: MemoryBridge>(
+    pub fn prepare_create_onchip<B: MemoryBridge>(
         &mut self,
         bridge: &mut B,
         file: FileId,
@@ -124,7 +118,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         size: u64,
         alignment: u64,
         flags: u64,
-    ) -> Result<(BoId, u32)> {
+    ) -> Result<(BoId, PendingGem)> {
         let drm_file = self.file(file)?.drm_file;
         let (units, align) = match pool {
             OnChip::Gds => (size.next_multiple_of(GDS_GRANULE), alignment.next_multiple_of(GDS_GRANULE)),
@@ -174,21 +168,18 @@ impl<S: MemoryStorage> MemoryManager<S> {
         record.state = BoState::Live;
         self.touch(id);
 
-        let handle = bridge.gem_handle_create(drm_file, handle_object);
-        bridge.gem_put(handle_object);
-
-        Ok((id, handle?))
+        Ok((id, PendingGem::new(bridge, drm_file, handle_object)))
     }
 
     /// GEM_CREATE in the DOORBELL domain (AMDGPU_PL_DOORBELL): whole pages of the doorbell
     /// BAR past the kernel's, mmapped uncached by userspace and mapped in its VM.
-    pub fn create_doorbell<B: MemoryBridge>(
+    pub fn prepare_create_doorbell<B: MemoryBridge>(
         &mut self,
         bridge: &mut B,
         file: FileId,
         size: u64,
         flags: u64,
-    ) -> Result<(BoId, u32)> {
+    ) -> Result<(BoId, PendingGem)> {
         let drm_file = self.file(file)?.drm_file;
         let size = size.next_multiple_of(crate::memory::doorbell::DOORBELL_PAGE_BYTES);
         let pages = size / crate::memory::doorbell::DOORBELL_PAGE_BYTES;
@@ -232,10 +223,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         record.state = BoState::Live;
         self.touch(id);
 
-        let handle = bridge.gem_handle_create(drm_file, handle_object);
-        bridge.gem_put(handle_object);
-
-        Ok((id, handle?))
+        Ok((id, PendingGem::new(bridge, drm_file, handle_object)))
     }
 
     /// amdgpu_gem_object_create: a record, its first placement and its GEM object.
@@ -386,7 +374,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 // GEM_CREATE always asks for cleared VRAM (amdgpu_gem_create_ioctl); a move
                 // overwrites the whole placement, so it skips the clear.
                 if self.bos[id.slot as usize].flags & create::VRAM_CLEARED != 0 && !self.moving {
-                    match self.clear_placement(bridge, &chain) {
+                    match self.fill_vram(bridge, &chain, 0) {
                         Ok(Some(fence)) => {
                             // The clear runs on the engine; jobs and CPU faults wait for it.
                             let _ = self.bos[id.slot as usize].fences.add_fresh(&fence, Usage::Write);
@@ -400,13 +388,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
                         }
                     }
                 }
-
-                // The placement is the buffer's now; its pages stop counting as clean.
-                let clean = &mut self.clean;
-                let _ = self.vram.for_each_run(&chain, |first, pages| {
-                    clean.set(first, pages, false);
-                    Ok(())
-                });
 
                 let record = &mut self.bos[id.slot as usize];
                 record.vram = chain;
@@ -460,49 +441,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
     }
 
-    /// Zeroes the parts of a new placement not already known to be zero. Clean pages
-    /// were zeroed by an engine clear on free; the result waits for that clear too.
-    fn clear_placement<B: MemoryBridge>(&mut self, bridge: &mut B, chain: &Chain) -> Result<Option<FenceRef>> {
-        let engine = bridge.copy_engine_ready();
-        let clear_fence = self.clear_fence;
-        let mut used_clean = false;
-        let mut last = None;
-
-        // Without the engine, clean pages count only once their clear is known done.
-        let trust_clean =
-            engine || clear_fence.is_none_or(|fence| bridge.engine_wait(&fence, MOVE_IDLE_WAIT_MS).is_ok());
-        let base = self.vram_start;
-        let words_per_page = VRAM_PAGE_BYTES / 8;
-        let clean = &self.clean;
-
-        self.vram.for_each_run(chain, |first, pages| {
-            clean.for_each_run(first, pages, |start, count, is_clean| {
-                if is_clean && trust_clean {
-                    used_clean = true;
-                    return Ok(());
-                }
-
-                if engine {
-                    last = Some(bridge.engine_fill(base + (start << VRAM_PAGE_SHIFT), 0, count << VRAM_PAGE_SHIFT)?);
-                    Ok(())
-                } else {
-                    bridge.vram_fill64(start << VRAM_PAGE_SHIFT, 0, count * words_per_page)
-                }
-            })
-        })?;
-
-        if !engine {
-            bridge.flush_hdp()?;
-        }
-
-        // On one engine ring a later fill covers the earlier clear.
-        Ok(match (last, used_clean && engine) {
-            (Some(fence), _) => Some(fence),
-            (None, true) => clear_fence,
-            (None, false) => None,
-        })
-    }
-
     /// Writes value over every page of a VRAM placement: on the copy engine when it is
     /// ready (returning its fence), else through BAR 0. value repeats a 32-bit pattern.
     fn fill_vram<B: MemoryBridge>(&self, bridge: &mut B, chain: &Chain, value: u64) -> Result<Option<FenceRef>> {
@@ -552,28 +490,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let mut chain = core::mem::take(&mut self.bos[slot].vram);
 
         if !chain.is_empty() {
-            // Page tables come from visible VRAM by CPU, so poison visible pages by CPU and
-            // leave only invisible ones to the engine, whose later users queue behind it.
+            // Clear new allocations on allocation. A queued clear on free
+            // could write into pages already reused by a CPU access or another ring.
             let flags = self.bos[slot].flags;
-            let clear_on_free = bridge.copy_engine_ready()
-                && flags & create::VRAM_CLEARED != 0
-                && flags & create::VRAM_WIPE_ON_RELEASE == 0;
-
-            // A cleared buffer is zeroed on free by the engine (amdgpu_bo_release_notify), so
-            // the next cleared buffer that gets these pages need not clear them.
-            let mut cleared = false;
-            if clear_on_free {
-                if let Ok(Some(fence)) = self.fill_vram(bridge, &chain, 0) {
-                    self.clear_fence = Some(fence);
-                    cleared = true;
-                }
-            }
-
-            let clean = &mut self.clean;
-            let _ = self.vram.for_each_run(&chain, |first, pages| {
-                clean.set(first, pages, cleared);
-                Ok(())
-            });
 
             if flags & create::VRAM_WIPE_ON_RELEASE != 0 {
                 if self.vram.is_visible(&chain) {
@@ -1069,5 +988,40 @@ impl<S: MemoryStorage> MemoryManager<S> {
             }),
             Domain::None | Domain::OnChip(_) => Err(Error::InvalidArgument),
         }
+    }
+
+    pub fn create<B: MemoryBridge + GemPublisher, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        file: FileId,
+        request: &CreateRequest,
+    ) -> Result<(BoId, u32)> {
+        let (id, pending) = self.prepare_create(bridge, fences, file, request)?;
+        Ok((id, pending.publish(bridge)?))
+    }
+
+    pub fn create_onchip<B: MemoryBridge + GemPublisher>(
+        &mut self,
+        bridge: &mut B,
+        file: FileId,
+        pool: OnChip,
+        size: u64,
+        alignment: u64,
+        flags: u64,
+    ) -> Result<(BoId, u32)> {
+        let (id, pending) = self.prepare_create_onchip(bridge, file, pool, size, alignment, flags)?;
+        Ok((id, pending.publish(bridge)?))
+    }
+
+    pub fn create_doorbell<B: MemoryBridge + GemPublisher>(
+        &mut self,
+        bridge: &mut B,
+        file: FileId,
+        size: u64,
+        flags: u64,
+    ) -> Result<(BoId, u32)> {
+        let (id, pending) = self.prepare_create_doorbell(bridge, file, size, flags)?;
+        Ok((id, pending.publish(bridge)?))
     }
 }

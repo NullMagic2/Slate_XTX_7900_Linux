@@ -1637,6 +1637,12 @@ pub fn service_interrupts<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDev
         }
     }
 
+    // Associate each kernel queue fault with the work present when IH was drained,
+    // before polling fences and dispatching new jobs on the same hardware slot.
+    for ring in device.irq_stats.pending_cp_faults.iter().flatten().filter_map(|fault| fault.ring) {
+        device.sched.fault_ring(&device.submit, ring);
+    }
+
     service_jobs(bridge, device, &mut |_| {})?;
     serviced
 }

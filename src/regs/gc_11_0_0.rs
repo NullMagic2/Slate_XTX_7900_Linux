@@ -2187,6 +2187,57 @@ pub mod cp_hqd_eop_control {
     pub const PEND_SIG_SEM: Field = Field::new(31, 0x80000000);
 }
 
+pub const CP_HQD_IB_BASE_ADDR: Reg = Reg::new(GC_HWID, 0x1fbb, 0);
+pub const CP_HQD_IB_BASE_ADDR_DEFAULT: u32 = 0x00000000;
+
+pub mod cp_hqd_ib_base_addr {
+    use super::Field;
+
+    pub const IB_BASE_ADDR: Field = Field::new(2, 0xfffffffc);
+}
+
+pub const CP_HQD_IB_BASE_ADDR_HI: Reg = Reg::new(GC_HWID, 0x1fbc, 0);
+pub const CP_HQD_IB_BASE_ADDR_HI_DEFAULT: u32 = 0x00000000;
+
+pub mod cp_hqd_ib_base_addr_hi {
+    use super::Field;
+
+    pub const IB_BASE_ADDR_HI: Field = Field::new(0, 0x0000ffff);
+}
+
+pub const CP_HQD_IB_RPTR: Reg = Reg::new(GC_HWID, 0x1fbd, 0);
+pub const CP_HQD_IB_RPTR_DEFAULT: u32 = 0x00000000;
+
+pub mod cp_hqd_ib_rptr {
+    use super::Field;
+
+    pub const CONSUMED_OFFSET: Field = Field::new(0, 0x000fffff);
+}
+
+pub const CP_IB1_BASE_LO: Reg = Reg::new(GC_HWID, 0x20cc, 1);
+
+pub const CP_IB1_BASE_HI: Reg = Reg::new(GC_HWID, 0x20cd, 1);
+
+pub const CP_IB1_BUFSZ: Reg = Reg::new(GC_HWID, 0x20ce, 1);
+
+pub const CP_PFP_HEADER_DUMP: Reg = Reg::new(GC_HWID, 0x0f42, 0);
+pub const CP_PFP_HEADER_DUMP_DEFAULT: u32 = 0xdef0def0;
+
+pub mod cp_pfp_header_dump {
+    use super::Field;
+
+    pub const PFP_HEADER_DUMP: Field = Field::new(0, 0xffffffff);
+}
+
+pub const CP_ME_HEADER_DUMP: Reg = Reg::new(GC_HWID, 0x0f41, 0);
+pub const CP_ME_HEADER_DUMP_DEFAULT: u32 = 0xdef0def0;
+
+pub mod cp_me_header_dump {
+    use super::Field;
+
+    pub const ME_HEADER_DUMP: Field = Field::new(0, 0xffffffff);
+}
+
 pub const CP_HQD_IB_CONTROL: Reg = Reg::new(GC_HWID, 0x1fbe, 0);
 pub const CP_HQD_IB_CONTROL_DEFAULT: u32 = 0x00300000;
 
