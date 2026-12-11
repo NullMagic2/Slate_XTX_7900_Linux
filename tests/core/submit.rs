@@ -528,6 +528,30 @@ fn cs_parser_reads_every_chunk_kind_and_resolves_syncobjs() {
 }
 
 #[test]
+fn shared_buffers_with_one_producer_use_one_watch_and_no_cpu_wait() {
+    let mut sync = Sync::default();
+    let mut parsed = CsParsed::default();
+    let mut foreign = [const { None }; cs::FOREIGN_KEEP];
+    let mut bufs = CsBuffers { ibs: &mut [], deps: &mut [], post: &mut [], foreign: &mut foreign, staged: &mut [] };
+    let shared = new_fence();
+    for _ in 0..12 {
+        let fence = FenceHold::get(&mut sync, shared).unwrap();
+        cs::keep_reservation_fence(&mut sync, 1, &mut parsed, &mut bufs, fence).unwrap();
+    }
+    assert_eq!(parsed.num_foreign, 1);
+    assert_eq!(sync.watches, 1);
+    assert_eq!(sync.now, 0);
+
+    // A fifth distinct, unfinished fence must still be satisfied before submission.
+    for _ in 1..cs::FOREIGN_KEEP {
+        let fence = FenceHold::get(&mut sync, new_fence()).unwrap();
+        cs::keep_reservation_fence(&mut sync, 1, &mut parsed, &mut bufs, fence).unwrap();
+    }
+    let fence = FenceHold::get(&mut sync, new_fence()).unwrap();
+    assert_eq!(cs::keep_reservation_fence(&mut sync, 1, &mut parsed, &mut bufs, fence), Err(Error::TimedOut));
+}
+
+#[test]
 fn cs_array_copies_cover_partial_batches_and_report_missing_bytes() {
     let mut user = User::default();
     let mut sync = Sync::default();

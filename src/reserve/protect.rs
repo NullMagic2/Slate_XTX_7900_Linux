@@ -151,13 +151,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
     }
 
-    /// Page bounds of a VRAM request: ordinary buffers stay above the scanout window,
-    /// a buffer moving in for scanout stays inside it.
+    /// Page bounds of a VRAM request: ordinary buffers stay above the scanout window; a
+    /// buffer being pinned for scanout may use all of VRAM, the window included.
     pub(crate) fn vram_bounds(&self, scanout: bool, low: u64, high: u64) -> (u64, u64) {
         let (start, end) = self.window_pages();
 
         if scanout && self.scanout_move {
-            (start, end)
+            (start, high)
         } else {
             (low.max(end), high)
         }
@@ -355,9 +355,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     // ---- scanout window
 
-    /// Pins a buffer for scanout inside the kernel floor's window, moving it there when
-    /// it lives elsewhere, so a modeset or a re-pin after reset never waits for user
-    /// buffers to leave (RS02). Returns its VRAM byte offset.
+    /// amdgpu_bo_pin for a framebuffer: a buffer that is already one run of VRAM is pinned
+    /// where it is; any other is first moved into one run of VRAM. The kernel floor's
+    /// window is room only these moves may use, so a modeset or a re-pin after a reset
+    /// finds space when user buffers fill the rest (RS02). Returns its VRAM byte offset.
     pub fn pin_scanout<B: MemoryBridge, F: FenceOps>(
         &mut self,
         bridge: &mut B,
@@ -370,22 +371,25 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Err(Error::InvalidArgument);
         }
 
-        if !(record.scanout && record.domain == Domain::Vram && self.in_window(&record.vram)) {
+        let in_place = record.domain == Domain::Vram && self.vram.extents().is_contiguous(&record.vram);
+        if !in_place {
             if record.is_pinned() {
                 return Err(Error::Busy);
             }
 
+            let was_scanout = record.scanout;
             self.bos[id.slot as usize].scanout = true;
             self.scanout_move = true;
-            let moved = self.move_with::<false, B, F>(bridge, fences, id, Domain::Vram);
+            let moved = self.move_with::<true, B, F>(bridge, fences, id, Domain::Vram);
             self.scanout_move = false;
 
             if let Err(error) = moved {
-                self.bos[id.slot as usize].scanout = false;
+                self.bos[id.slot as usize].scanout = was_scanout;
                 return Err(error);
             }
         }
 
+        self.bos[id.slot as usize].scanout = true;
         let record = &mut self.bos[id.slot as usize];
         record.pins += 1;
 

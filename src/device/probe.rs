@@ -2287,22 +2287,23 @@ pub struct DeviceInterrupts {
     pub vectors: IrqVectors,
 }
 
-/// Allocates one MSI or MSI-X vector, a work item that drains IH and the hard handler
-/// that queues it. The kernel layer passes both callbacks with the device's cookie.
+/// Allocates one MSI or MSI-X vector, the interrupt thread that drains IH, and a work
+/// item for wake-ups that are not interrupts. The kernel layer passes both callbacks
+/// with the device's cookie.
 pub fn install_interrupts<B: ProbeBridge>(
     bridge: &mut B,
     device: &mut ProbedDevice,
-    top_half: CallbackFn,
-    bottom_half: CallbackFn,
+    irq_thread: CallbackFn,
+    work: CallbackFn,
     cookie: u64,
 ) -> Result<u64, Error> {
     let mut objects = bridge.objects();
     let vectors = IrqVectors::alloc(&mut objects, 1, 1)?;
-    let work = WorkItem::create(&mut objects, bottom_half, cookie)?;
-    let work_handle = work.handle();
-    let handler = IrqHandler::request(&mut objects, &vectors, 0, top_half, cookie)?;
+    let work_item = WorkItem::create(&mut objects, work, cookie)?;
+    let work_handle = work_item.handle();
+    let handler = IrqHandler::request(&mut objects, &vectors, 0, irq_thread, cookie)?;
 
-    device.interrupts = Some(DeviceInterrupts { handler, work, vectors });
+    device.interrupts = Some(DeviceInterrupts { handler, work: work_item, vectors });
     Ok(work_handle)
 }
 

@@ -67,6 +67,7 @@ DISPATCHERS = {
 CUT_PATTERN = re.compile(
     r"create_resource_pool|clk_mgr_(construct|destroy)|hw_(factory|translate)_d\w+_init|cmd_tbl_helper_dce\d+"
     r"|construct_soc_and_ip_translator|^dmub_dcn\d+b?_|^dmub_srv_dcn\d+b?_regs|^dscl\d+_spl_calc"
+    r"|^dml\d+(v2)?_(ModeSupportAndSystemConfigurationFull|recalculate|rq_dlg_get_(dlg|rq)_reg)$"
 )
 
 # The case labels a dispatcher takes for Navi 31. Whatever such a case group calls stays
@@ -219,10 +220,14 @@ class Objects:
                 self.edges[current].add(re.split(r"[+-]", fields[4])[0])
 
     def resolve(self, name, symbol):
-        if symbol.startswith("."):
-            return (name, symbol)
+        # Local labels such as .LC16 (constant pools holding function pointers) are
+        # symbols too; only a name that is no symbol is a section.
+        local = self.locals.get((name, symbol))
 
-        return self.locals.get((name, symbol)) or self.globals.get(symbol)
+        if local or not symbol.startswith("."):
+            return local or self.globals.get(symbol)
+
+        return (name, symbol)
 
 
 def foreign(node):

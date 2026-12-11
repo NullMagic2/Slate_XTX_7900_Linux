@@ -181,7 +181,7 @@ fn floor_has_a_window_for_every_pipe_and_shrinks_on_small_cards() {
 }
 
 #[test]
-fn ordinary_buffers_stay_out_of_the_scanout_window_and_pins_land_in_it() {
+fn ordinary_buffers_stay_out_of_the_scanout_window_and_pins_always_find_room() {
     let _guard = serial();
     let floor = KernelFloor { window_start: 2 * MIB, window_end: 10 * MIB, ..KernelFloor::default() };
     let (mut manager, mut bridge, mut fences) = manager_with(0, floor);
@@ -202,11 +202,23 @@ fn ordinary_buffers_stay_out_of_the_scanout_window_and_pins_land_in_it() {
     let created = manager.create(&mut bridge, &mut fences, file, &request(4 * MIB, DOMAIN_VRAM | DOMAIN_GTT));
     let (surface, _) = created.unwrap_or_else(|error| panic!("surface: {error:?}, {} held", held.len()));
     let offset = manager.pin_scanout(&mut bridge, &mut fences, surface).unwrap();
-    assert!((2 * MIB..10 * MIB).contains(&offset));
     assert_eq!(domain(&manager, surface), Domain::Vram);
     assert!(manager.bo_ref(surface).unwrap().placement().contiguous);
-
+    // A buffer that is already one run of VRAM is pinned where it is (amdgpu_bo_pin).
+    assert_eq!(manager.pin_scanout(&mut bridge, &mut fences, surface), Ok(offset));
     manager.unpin_scanout(surface).unwrap();
+
+    // More framebuffers than the window holds (three of 4 MiB in 8 MiB) are all pinned.
+    let mut pinned = vec![surface];
+    for _ in 0..2 {
+        let (extra, _) = manager.create(&mut bridge, &mut fences, file, &request(4 * MIB, DOMAIN_VRAM | DOMAIN_GTT)).unwrap();
+        manager.pin_scanout(&mut bridge, &mut fences, extra).unwrap();
+        assert!(manager.bo_ref(extra).unwrap().placement().contiguous);
+        pinned.push(extra);
+    }
+    for id in pinned {
+        manager.unpin_scanout(id).unwrap();
+    }
     assert_eq!(manager.unpin_scanout(surface), Err(Error::InvalidArgument));
     manager.file_close(&mut bridge, &mut fences, file);
 }

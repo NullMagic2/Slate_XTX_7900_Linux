@@ -161,7 +161,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             let mut last = None;
             let mut offset = 0;
 
-            let issued = self.vram.for_each_run(chain, |first, run| {
+            let issued = self.vram.for_each_buffer_run(chain, window.pages, |first, run| {
                 let vram_address = base + (first << VRAM_PAGE_SHIFT);
                 let bytes = run << VRAM_PAGE_SHIFT;
                 let (source, destination) =
@@ -183,7 +183,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         let mut buffer = [0u8; BACKUP_CHUNK_BYTES];
 
-        for page in 0..chain.pages() {
+        for page in 0..pages.count() {
             let (vram_page, _) = self.vram.page_at(chain, page).ok_or(Error::InvalidArgument)?;
             let mut done = 0;
 

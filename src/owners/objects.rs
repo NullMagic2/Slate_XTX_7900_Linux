@@ -265,7 +265,7 @@ pub struct IrqHandler {
 }
 
 impl IrqHandler {
-    /// Installs callback on vector index; it runs in hard IRQ context with context.
+    /// Installs callback on vector index; it runs on the interrupt thread with context.
     pub fn request<B: ObjectBridge>(
         bridge: &mut B,
         vectors: &IrqVectors,
@@ -314,7 +314,7 @@ impl WorkItem {
         bridge.queue_work(self.object.handle())
     }
 
-    /// The bridge handle, so a hard IRQ handler can queue the work without the owner.
+    /// The bridge handle, so the work can be queued without the owner.
     pub fn handle(&self) -> u64 {
         self.object.handle()
     }

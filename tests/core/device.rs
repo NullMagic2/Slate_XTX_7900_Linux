@@ -1075,6 +1075,67 @@ fn submit_cs(
 }
 
 #[test]
+fn shared_buffer_wait_pipelines_behind_a_producer_on_the_same_hardware_ring() {
+    use slate_xtx::device::probe::{service_jobs, with_submission};
+    use slate_xtx::ip::pm4::{packet3, WAIT_REG_MEM};
+    use slate_xtx::owners::BridgeObject;
+    use slate_xtx::submit::cs::{CsIb, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_COMPUTE, HW_IP_GFX, PRIORITY_NORMAL};
+    use slate_xtx::submit::sched::{Dependency, VmBinding};
+    use slate_xtx::submit::state::RING_GFX0;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+    let caller = Caller { file: 1, may_raise_priority: false };
+    let ctx = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+    let other_ctx = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+    let gfx = CsIb { flags: 0, va: ib, bytes: 20, engine: (HW_IP_GFX, 0, 0) };
+    let compute = CsIb { engine: (HW_IP_COMPUTE, 0, 0), ..gfx };
+    let prepared = Prepared { vm: VmBinding { vm_id: 2, pd_address: 0x1000, generation: 1 }, ..Prepared::default() };
+
+    for (target, inputs, explicit, pipeline) in [
+        (ctx, &[gfx][..], false, true),
+        (ctx, &[gfx][..], true, false),
+        (other_ctx, &[gfx][..], false, true),
+        (ctx, &[compute][..], false, false),
+        (ctx, &[gfx, compute][..], false, false),
+    ] {
+        let first = submit_cs(&mut bridge, &mut bound, &caller, ctx, &[gfx], &[], vec![], &prepared).unwrap();
+        let fence = BridgeObject::adopt(OwnerKind::FenceReference, first.leader_dma.unwrap(), release_objects);
+        let dep = if explicit {
+            Dependency::Foreign { fence, watch: None }
+        } else {
+            Dependency::Reservation { fence, watch: None }
+        };
+        let ring = bound.submit.ring(RING_GFX0).unwrap();
+        let (start, prior_seq) = (ring.wptr, ring.fence.sync_seq());
+        let next = submit_cs(&mut bridge, &mut bound, &caller, target, inputs, &[], vec![Some(dep)], &prepared).unwrap();
+        assert!(!bound.sched.is_signaled(&first.leader.unwrap()));
+        for member in next.members.iter().flatten() {
+            assert_eq!(bound.sched.is_scheduled(member), pipeline);
+        }
+        if pipeline {
+            with_submission(&mut bridge, &mut bound, |hw, s, _, _, _| {
+                let ring = s.ring(RING_GFX0).unwrap();
+                let word = |hw: &mut _, i: u64| {
+                    let at = ring.vram_offset + ((start + i) & u64::from(ring.buf_mask)) * 4;
+                    slate_xtx::submit::read_vram32(hw, at).unwrap()
+                };
+                assert_eq!(word(hw, 0), packet3(WAIT_REG_MEM, 5));
+                assert_eq!(word(hw, 2), ring.fence.gpu_address() as u32);
+                assert_eq!(word(hw, 4), prior_seq);
+            }).unwrap();
+        }
+        for _ in 0..4 {
+            service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+        }
+        assert!(next.members.iter().flatten().all(|f| bound.sched.is_signaled(f)));
+    }
+    remove(&mut bridge, &mut bound);
+}
+
+#[test]
 fn cs_jobs_run_on_the_model_in_dependency_order_and_signal_their_fences() {
     use slate_xtx::device::probe::{service_jobs, with_submission};
     use slate_xtx::ip::pm4::{packet3, write_data_dst_sel, WRITE_DATA};

@@ -61,7 +61,7 @@ int slate_xtx_bridge_device_lock(u32 index)
     return 0;
 }
 
-/* Interrupt work uses this, so remove can cancel the work while holding the lock. */
+/* For deferred work that must not wait on a thread that may be waiting on it. */
 int slate_xtx_bridge_device_trylock(u32 index)
 {
     if (index >= SLATE_XTX_DEVICE_LOCKS)

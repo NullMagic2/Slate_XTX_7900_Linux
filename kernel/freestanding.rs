@@ -221,6 +221,7 @@ extern "C" {
     fn slate_xtx_bridge_ugem_handle_create(drm_file: u64, gem: u64, handle: *mut u32) -> i32;
     fn slate_xtx_bridge_ugem_take_creation(gem: u64);
     fn slate_xtx_bridge_cs_batch_create(capacity: u32) -> u64;
+    fn slate_xtx_bridge_cs_batch_lookup(batch: u64, drm_file: u64, name: u32, id: *mut u64) -> i32;
     fn slate_xtx_bridge_cs_batch_hold(batch: u64, gem: u64) -> i32;
     fn slate_xtx_bridge_cs_batch_lock(batch: u64, slots: u32) -> i32;
     fn slate_xtx_bridge_cs_batch_input(batch: u64, index: u32, explicit_sync: u32, fence: *mut u64) -> i32;
@@ -231,7 +232,7 @@ extern "C" {
     fn slate_xtx_bridge_ugem_mmap_offset(gem: u64, offset: *mut u64) -> i32;
     fn slate_xtx_bridge_ugem_unmap_cpu(gem: u64);
     fn slate_xtx_bridge_ugem_detach(gem: u64);
-    fn slate_xtx_bridge_fault_insert_vram(vmf: u64, pdev: u64, bar_offset: u64) -> i32;
+    fn slate_xtx_bridge_fault_insert_vram(vmf: u64, pdev: u64, bar_offset: u64, run_pages: u64) -> i32;
     fn slate_xtx_bridge_doorbell_facts(pdev: u64, start: *mut u64, length: *mut u64);
     fn slate_xtx_bridge_fault_insert_doorbell(vmf: u64, pdev: u64, bar_offset: u64) -> i32;
     fn slate_xtx_bridge_fault_insert_page(vmf: u64, pages: u64, index: u64) -> i32;
@@ -870,7 +871,7 @@ impl Slot {
 
 static SLOTS: [Slot; MAX_DEVICES] = [const { Slot::new() }; MAX_DEVICES];
 
-/// Each bound slot's IH work item handle, for the hard IRQ handler; zero when none.
+/// Each bound slot's IH work item handle; zero when none.
 static IRQ_WORK: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
 
 fn queue_irq_work(index: usize) {
@@ -882,30 +883,25 @@ fn queue_irq_work(index: usize) {
     }
 }
 
-/// Hard IRQ: hand the IH ring to process context (amdgpu_irq_handler runs IH there).
-fn irq_top_half(cookie: u64) -> bool {
+/// The interrupt thread (process context): serve the device, as amdgpu_irq_handler does.
+fn irq_thread(cookie: u64) -> bool {
     match slot_index(cookie) {
-        Some(index) if IRQ_WORK[index].load(Ordering::Acquire) != 0 => {
-            queue_irq_work(index);
-            true
-        }
+        Some(index) if IRQ_WORK[index].load(Ordering::Acquire) != 0 => irq_bottom_half(cookie),
         _ => false,
     }
 }
 
-/// Process context: drain IH while holding the slot; a slot busy with an ioctl or a
-/// reset re-queues the work instead of waiting.
+/// Drains IH and runs the scheduler under the device lock. Runs on the interrupt thread
+/// and, for wake-ups that are not interrupts (a dependency signalled, a timer), on the
+/// work item. Remove frees both with the lock released, so waiting for it here is safe.
 fn irq_bottom_half(cookie: u64) -> bool {
     let index = match slot_index(cookie) {
         Some(index) => index,
         None => return false,
     };
-    // Try only: remove cancels this work while holding the lock, so blocking here
-    // could deadlock; a busy device gets the work queued again instead.
-    // SAFETY: index is below MAX_DEVICES.
-    if unsafe { slate_xtx_bridge_device_trylock(index as u32) } < 0 {
-        queue_irq_work(index);
-        return true;
+    // SAFETY: index is below MAX_DEVICES; both callers run in process context.
+    if unsafe { slate_xtx_bridge_device_lock(index as u32) } < 0 {
+        return false;
     }
 
     let slot = &SLOTS[index];
@@ -1290,7 +1286,7 @@ pub extern "C" fn slate_xtx_rust_probe(pdev: u64, vendor: u16, device_id: u16, r
             }
 
             // Interrupts are optional: without them fences are polled.
-            match install_interrupts(&mut bridge, device, irq_top_half, irq_bottom_half, cookie) {
+            match install_interrupts(&mut bridge, device, irq_thread, irq_bottom_half, cookie) {
                 Ok(work) => IRQ_WORK[index].store(work, Ordering::Release),
                 Err(error) => log(LOG_WARNING, format_args!("no interrupts ({:?}); fences will be polled", error)),
             }

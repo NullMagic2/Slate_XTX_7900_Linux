@@ -889,6 +889,27 @@ fn cp_fault_expires_only_the_job_present_on_its_ring() {
     assert_eq!(rig.sched.find_timed_out(&rig.submit, 103).unwrap().hw_seq, second.hw_seq);
 }
 
+#[test]
+fn queue_reset_replays_in_hardware_order_after_a_credit_slot_is_reused() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_, _, entity) = rig.alloc_user_context(100, HW_IP_GFX);
+    let (_, first_seq) = rig.submit_user_job(entity, RING_GFX0, 100);
+    rig.submit_user_job(entity, RING_GFX0, 101);
+    let wb = rig.fence_vram_offset(RING_GFX0);
+    write_vram32(&mut rig.hw, wb, first_seq).unwrap();
+    rig.submit.ring_mut(RING_GFX0).unwrap().fence.signaled(&mut rig.hw, first_seq).unwrap();
+    assert_eq!(rig.sched.retire(&rig.submit, &mut rig.objects, &mut |_| {}), 1);
+    let older = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap().fence;
+    rig.submit_user_job(entity, RING_GFX0, 102);
+
+    let replayed = rig.sched.recover_ring_after_queue_reset(
+        &mut rig.hw, &mut rig.submit, &mut rig.objects, RING_GFX0, None, 103, &mut |_| {},
+    ).unwrap();
+    assert_eq!(replayed, 2);
+    assert_eq!(rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap().fence, older);
+}
+
 // ---- RC02: reserve-backed devcoredump capture, 64 KiB cap and duplicate suppression
 
 #[test]

@@ -850,8 +850,8 @@ pub fn gem_fault(cookie: u64, raw: u64, page: u64, vmf: u64) -> i32 {
         // memory lock is held, and a later move zaps the mapping before freeing it.
         let inserted = unsafe {
             match target {
-                FaultTarget::Vram { bar_offset } => {
-                    slate_xtx_bridge_fault_insert_vram(vmf, state.bridge.pdev, bar_offset)
+                FaultTarget::Vram { bar_offset, run_pages } => {
+                    slate_xtx_bridge_fault_insert_vram(vmf, state.bridge.pdev, bar_offset, run_pages)
                 }
                 FaultTarget::System { pages, index } => slate_xtx_bridge_fault_insert_page(vmf, pages, index),
                 FaultTarget::Doorbell { bar_offset } => {

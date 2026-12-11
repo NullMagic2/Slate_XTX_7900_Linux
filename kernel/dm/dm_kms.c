@@ -916,6 +916,10 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     bool flipped[SLATE_DM_MAX_CRTCS] = { false };
     int index;
 
+    /* As amdgpu_dm_atomic_commit_tail: the vblank code times each CRTC from the mode set here. */
+    drm_atomic_helper_update_legacy_modeset_state(drm, state);
+    drm_atomic_helper_calc_timestamping_constants(state);
+
     slate_dm_mst_wait_for_dependencies(state);
     wait_event(dm->thaw, !dm->frozen);
 

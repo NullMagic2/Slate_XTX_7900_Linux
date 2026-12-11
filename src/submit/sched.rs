@@ -101,7 +101,7 @@ const PRIORITIES: [Priority; 4] = [Priority::Kernel, Priority::High, Priority::N
 /// Something a job waits on before it may run.
 #[derive(Debug)]
 pub enum Dependency {
-    /// A job of another entity on this device, until it finishes.
+    /// A job of another entity on this device: until it is on the same ring, or finishes.
     Job(FenceRef),
     /// A job of this device, until it starts on its ring (the scheduled fence that gang
     /// leaders and SCHEDULED_DEPENDENCIES wait for).
@@ -109,6 +109,17 @@ pub enum Dependency {
     /// Any other dma_fence (a syncobj or another driver's), held by reference, with the
     /// callback that requeues the scheduler when it signals.
     Foreign { fence: BridgeObject, watch: Option<BridgeObject> },
+    /// An implicit dma_resv input: met once its producer is on the same ring, or signalled.
+    Reservation { fence: BridgeObject, watch: Option<BridgeObject> },
+}
+
+impl Dependency {
+    pub(super) fn dma_handle(&self) -> Option<u64> {
+        match self {
+            Self::Foreign { fence, .. } | Self::Reservation { fence, .. } => Some(fence.handle()),
+            _ => None,
+        }
+    }
 }
 
 /// The VM a job runs in: its identity, page directory and page-table generation.
@@ -406,12 +417,12 @@ impl Scheduler {
             Some(entity) => entity,
             None => return true,
         };
-        let pending = self
-            .jobs
-            .iter()
-            .any(|job| job.in_use && timeline(job.entity as usize) == fence.ring() && job.seq == fence.seqno());
-
-        fence.seqno() < entity.next_seq && !pending
+        if fence.seqno() >= entity.next_seq {
+            return false;
+        }
+        // A canceled queued job may finish before an older job still on hardware.
+        // Only the exact last completion can bypass the job-table lookup.
+        fence.seqno() == entity.completed || self.find_job(fence).is_none()
     }
 
     /// True once the job of fence started on its ring or finished.
@@ -564,14 +575,32 @@ impl Scheduler {
     }
 
     /// drm_sched_entity_is_ready plus the dependency walk of drm_sched_job_dependency.
-    fn job_ready<B: ObjectBridge>(&self, bridge: &mut B, slot: usize) -> bool {
+    fn job_ready<B: ObjectBridge>(&self, bridge: &mut B, slot: usize, ring: u32) -> bool {
         let job = &self.jobs[slot];
 
         job.deps.iter().flatten().all(|dep| match dep {
-            Dependency::Job(fence) => self.is_signaled(fence),
+            Dependency::Job(fence) => {
+                self.find_job(fence).is_some_and(|producer| self.pipelines(producer, ring)) || self.is_signaled(fence)
+            }
             Dependency::Scheduled(fence) => self.is_scheduled(fence),
             Dependency::Foreign { fence, .. } => bridge.fence_signaled(fence.handle()),
+            Dependency::Reservation { fence, .. } => {
+                let producer = self.inflight[ring as usize].iter().flatten().find(|slot| {
+                    self.jobs[**slot as usize].fence.as_ref().is_some_and(|f| f.handle() == fence.handle())
+                });
+                producer.is_some_and(|slot| self.pipelines(*slot as usize, ring))
+                    || bridge.fence_signaled(fence.handle())
+            }
         })
+    }
+
+    /// drm_sched_entity_add_dependency_cb: a dependency on a job of the same ring is met
+    /// once that job is on the ring, because the ring runs in order (and ib::schedule
+    /// emits the pipeline sync for a consumer with dependencies). Failed jobs and the
+    /// kernel's own jobs (page-table updates, DRM_SCHED_FENCE_DONT_PIPELINE) are waited for.
+    fn pipelines(&self, producer: usize, ring: u32) -> bool {
+        let producer = &self.jobs[producer];
+        producer.vm.is_some() && producer.fault.is_none() && producer.hw.is_some_and(|(on, _)| on == ring)
     }
 
     /// drm_sched_pick_best: an unbound entity takes the allowed ring with the least work,
@@ -732,7 +761,7 @@ impl Scheduler {
 
                 let entity = &self.entities[index];
                 let slot = entity.queue[entity.head] as usize;
-                if self.job_ready(bridge, slot) {
+                if self.job_ready(bridge, slot, ring) {
                     // VMID pressure is temporary. Leave this job queued and try
                     // another entity instead of popping it and returning EBUSY.
                     let binding = match self.jobs[slot].vm {
@@ -775,9 +804,9 @@ impl Scheduler {
     ) -> Result<()> {
         let slot = self.dequeue(entity);
 
+        // Keep the hardware wait in the saved descriptor for queue-reset replay.
+        self.jobs[slot].desc.explicit_sync = self.jobs[slot].deps.iter().any(|dep| dep.is_some());
         let mut desc = self.jobs[slot].desc;
-        let explicit = self.jobs[slot].deps.iter().any(|dep| dep.is_some());
-        desc.explicit_sync = explicit;
 
         if let Some(vm) = self.jobs[slot].vm {
             desc.vmid = vmid;
@@ -1172,6 +1201,7 @@ impl Scheduler {
         // Software job fences still follow the failure/replay paths below.
         let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
         ring.fence.realign_writeback(hw)?;
+        let last_emitted = ring.fence.sync_seq();
 
         let guilty_entity = guilty_slot
             .filter(|&slot| slot < MAX_JOBS && self.jobs[slot].in_use)
@@ -1181,7 +1211,7 @@ impl Scheduler {
             self.mark_entity_guilty(bridge, entity, done);
         }
 
-        let mut innocent = [None; HW_SUBMISSION];
+        let mut innocent = [(0usize, 0u32); HW_SUBMISSION];
         let mut innocent_count = 0usize;
 
         for place in 0..HW_SUBMISSION {
@@ -1197,15 +1227,18 @@ impl Scheduler {
                 self.jobs[slot].guilty = true;
                 self.finish(bridge, slot, Some(Error::TimedOut), done);
             } else if self.jobs[slot].in_use {
-                innocent[innocent_count] = Some(slot as u16);
+                let (_, seq) = self.jobs[slot].hw.ok_or(Error::InvalidArgument)?;
+                innocent[innocent_count] = (slot, last_emitted.wrapping_sub(seq));
                 innocent_count += 1;
             }
         }
 
-        // Re-emit every innocent in-flight job on the reset ring with fresh deadlines.
+        // A new job can reuse a lower slot while an older job is in flight. Replay
+        // oldest first so a consumer's pipeline wait still follows its producer.
+        let innocent = &mut innocent[..innocent_count];
+        innocent.sort_unstable_by_key(|&(_, age)| core::cmp::Reverse(age));
         let mut reemitted = 0u32;
-        for slot in innocent[..innocent_count].iter().flatten() {
-            let slot = *slot as usize;
+        for &(slot, _) in innocent.iter() {
             let mut desc = self.jobs[slot].desc;
             if let Some(vm) = self.jobs[slot].vm {
                 let (vmid, _) = self.choose_vmid(s, &vm, ring_id).ok_or(Error::Busy)?;

@@ -35,6 +35,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
+#include <drm/ttm/ttm_bo.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_syncobj.h>
 #include <drm/drm_vma_manager.h>
@@ -1569,6 +1570,33 @@ u64 slate_xtx_bridge_cs_batch_create(u32 capacity)
     return (u64)(uintptr_t)batch;
 }
 
+static int slate_ugem_id(struct drm_gem_object *object, u64 *id)
+{
+    if (object->funcs != &slate_xtx_ugem_funcs ||
+        (atomic_read(&slate_xtx_to_ugem(object)->state) & SLATE_XTX_UGEM_DETACHED))
+        return -ENOENT;
+
+    *id = slate_xtx_to_ugem(object)->rust_id;
+    return 0;
+}
+
+/* Transfer the lookup reference directly to the submission. Even on a later
+ * validation error the caller drops the batch outside the memory mutex. */
+int slate_xtx_bridge_cs_batch_lookup(u64 handle, u64 drm_file, u32 name, u64 *id)
+{
+    struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
+    struct drm_gem_object *object;
+
+    if (batch->count >= batch->capacity)
+        return -EINVAL;
+    object = drm_gem_object_lookup((struct drm_file *)(uintptr_t)drm_file, name);
+    if (!object)
+        return -ENOENT;
+
+    batch->objects[batch->count++] = object;
+    return slate_ugem_id(object, id);
+}
+
 int slate_xtx_bridge_cs_batch_hold(u64 handle, u64 gem)
 {
     struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
@@ -1663,12 +1691,7 @@ int slate_xtx_bridge_ugem_lookup(u64 drm_file, u32 handle, u64 *id)
     if (!object)
         return -ENOENT;
 
-    if (object->funcs != &slate_xtx_ugem_funcs ||
-        (atomic_read(&slate_xtx_to_ugem(object)->state) & SLATE_XTX_UGEM_DETACHED))
-        error = -ENOENT;
-    else
-        *id = slate_xtx_to_ugem(object)->rust_id;
-
+    error = slate_ugem_id(object, id);
     drm_gem_object_put(object);
     return error;
 }
@@ -1708,17 +1731,48 @@ void slate_xtx_bridge_ugem_detach(u64 gem)
         drm_gem_object_put(&bo->base);
 }
 
-int slate_xtx_bridge_fault_insert_vram(u64 vmf, u64 pdev, u64 bar_offset)
+/* As in ttm_bo_vm_fault_reserved, install a bounded group under the backing
+ * lock. Only the requested page determines the result returned to the VM. */
+static vm_fault_t slate_xtx_prefault(struct vm_fault *fault, u64 available, struct page **pages,
+                                     unsigned long first_pfn, pgprot_t prot)
+{
+    unsigned long addr = fault->address;
+    u64 count = min_t(u64, available, TTM_BO_VM_NUM_PREFAULT);
+    u64 i;
+
+    count = min_t(u64, count, (fault->vma->vm_end - addr) >> PAGE_SHIFT);
+    if (!count)
+        return VM_FAULT_SIGBUS;
+
+    for (i = 0; i < count; i++, addr += PAGE_SIZE) {
+        unsigned long pfn = first_pfn + i;
+        vm_fault_t result;
+
+        if (pages) {
+            if (!pages[i])
+                return i ? VM_FAULT_NOPAGE : VM_FAULT_SIGBUS;
+            pfn = page_to_pfn(pages[i]);
+        }
+        result = vmf_insert_pfn_prot(fault->vma, addr, pfn, prot);
+        if (result != VM_FAULT_NOPAGE)
+            return i ? VM_FAULT_NOPAGE : result;
+    }
+    return VM_FAULT_NOPAGE;
+}
+
+int slate_xtx_bridge_fault_insert_vram(u64 vmf, u64 pdev, u64 bar_offset, u64 run_pages)
 {
     struct vm_fault *fault = (struct vm_fault *)(uintptr_t)vmf;
     struct pci_dev *device = (struct pci_dev *)(uintptr_t)pdev;
     unsigned long pfn = (pci_resource_start(device, SLATE_XTX_VRAM_BAR) + bar_offset) >> PAGE_SHIFT;
     pgprot_t protection = pgprot_writecombine(vm_get_page_prot(fault->vma->vm_flags));
 
-    if (bar_offset >= pci_resource_len(device, SLATE_XTX_VRAM_BAR))
-        return VM_FAULT_SIGBUS;
+    u64 length = pci_resource_len(device, SLATE_XTX_VRAM_BAR);
 
-    return vmf_insert_pfn_prot(fault->vma, fault->address, pfn, protection);
+    if (bar_offset >= length)
+        return VM_FAULT_SIGBUS;
+    run_pages = min_t(u64, run_pages, (length - bar_offset) >> PAGE_SHIFT);
+    return slate_xtx_prefault(fault, run_pages, NULL, pfn, protection);
 }
 
 /* Bus address and length of the doorbell BAR, for DOORBELL-domain buffers. */
@@ -1749,13 +1803,16 @@ int slate_xtx_bridge_fault_insert_page(u64 vmf, u64 handle, u64 index)
     struct slate_xtx_pages *pages = (struct slate_xtx_pages *)(uintptr_t)handle;
     pgprot_t protection = vm_get_page_prot(fault->vma->vm_flags);
 
-    if (index >= pages->filled)
+    struct drm_gem_object *object = fault->vma->vm_private_data;
+    u64 limit = min_t(u64, pages->filled, object->size >> PAGE_SHIFT);
+
+    if (index >= limit || !pages->pages)
         return VM_FAULT_SIGBUS;
 
     if (!pages->cached)
         protection = pgprot_writecombine(protection);
 
-    return vmf_insert_pfn_prot(fault->vma, fault->address, page_to_pfn(pages->pages[index]), protection);
+    return slate_xtx_prefault(fault, limit - index, &pages->pages[index], 0, protection);
 }
 
 /* ---- user copies and sync objects */

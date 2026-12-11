@@ -30,6 +30,7 @@ No selector (or --list) lists suites without running anything; there is no "all"
   gpu:soak PCI_ADDRESS ... --yes    Leak soak on a card already bound to slate_xtx_7900 (root; TD05)
   gpu:bringup PCI_ADDRESS STAGE... --yes  Staged first bind, checks, ROCm and restore with logs (root)
   gpu:perf [PCI_ADDRESS]      HIP checks and compute benchmarks under the current driver (root, via sudo)
+  gpu:profile SECONDS [LABEL] Read-only CPU profile and DRM ioctl timing while a workload runs (root)
   gpu:blocked                 Read-only check for stalled Slate workers and device references (root)
   gpu:crashlog                Copy new kdump kernel logs into /var/log/slate-xtx-tests (root, via sudo)
 
@@ -133,6 +134,9 @@ case "$selector" in
         ;;
     gpu:blocked)
         bash tests/gpu/blocked.sh
+        ;;
+    gpu:profile)
+        bash tests/gpu/profile.sh "$@"
         ;;
     gpu:crashlog)
         bash tests/gpu/crashlog.sh

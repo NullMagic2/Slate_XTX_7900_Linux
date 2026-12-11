@@ -475,7 +475,7 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
 
     let mut job = cs_scratch::<CsJob>()?;
     let CsJob { prepared, plan } = &mut job[0];
-    let (mut entries, count, reservations, held) = with_memory(index, |state| -> Result<_> {
+    let (mut entries, reservations, resolved) = with_memory(index, |state| -> Result<_> {
         let list_len = match (parsed.bo_handles, parsed.bo_list_handle) {
             (None, handle) if handle != 0 => lists(index)?.entries(file, handle)?.len(),
             _ => handles,
@@ -487,25 +487,33 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
             (None, handle) => BoSource::Ids(lists(index)?.entries(file, handle)?),
         };
 
-        let count = cs::resolve_buffers(&state.manager, &mut state.bridge, FileId(file), &parsed, source, &mut entries)?;
-        // SAFETY: resolve_buffers bounded count by the allocated entries array.
-        let batch = unsafe { crate::slate_xtx_bridge_cs_batch_create(count as u32) };
+        let capacity = list_len + usize::from(parsed.user_fence.is_some());
+        // SAFETY: the batch has one reference slot per resolved entry.
+        let batch = unsafe { crate::slate_xtx_bridge_cs_batch_create(capacity as u32) };
         if batch == 0 {
             return Err(Error::OutOfMemory);
         }
         let reservations = CsReservations(batch);
-        let held = entries[..count].iter().try_for_each(|entry| {
-            let gem = state.manager.gem_handle(entry.bo.id)?;
-            // SAFETY: the memory lock keeps the wrapper allocated; hold uses get_unless_zero.
-            status(unsafe { crate::slate_xtx_bridge_cs_batch_hold(batch, gem) })
+        let resolved = cs::resolve_with_lookup(&parsed, source, &mut entries, |handle| {
+            let mut raw = 0;
+            // SAFETY: the calling DRM file is live and the batch owns the lookup reference.
+            status(unsafe { crate::slate_xtx_bridge_cs_batch_lookup(batch, drm_file, handle, &mut raw) })?;
+            state.manager.bo_ref(BoId::from_raw(raw).ok_or(Error::NoEntry)?)
+        }, |id| {
+            let bo = state.manager.bo_ref(id)?;
+            let gem = state.manager.gem_handle(id)?;
+            // SAFETY: the memory mutex protects the saved-list object during get_unless_zero.
+            status(unsafe { crate::slate_xtx_bridge_cs_batch_hold(batch, gem) })?;
+            Ok(bo)
         });
         // Even a partial list drops its last GEM references outside the memory mutex.
-        Ok((entries, count, reservations, held))
+        Ok((entries, reservations, resolved))
     }).ok_or(Error::NoDevice)??;
-    held?;
-    // dma-buf attachment callbacks can take the memory mutex with dma_resv already held.
+    let count = resolved?;
+    // Every gang member needs an IB. A single-IB submission publishes just one fence.
+    let slots = parsed.num_ibs.min(cs::GANG_SIZE);
     // SAFETY: the batch owns the resolved objects and has not been locked before.
-    status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, cs::GANG_SIZE as u32) })?;
+    status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) })?;
     for (i, entry) in entries[..count].iter().enumerate() {
         let mut raw = 0;
         let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
@@ -513,8 +521,7 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         status(unsafe { crate::slate_xtx_bridge_cs_batch_input(reservations.0, i as u32, explicit as u32, &mut raw) })?;
         if raw != 0 {
             let fence = FenceHold::adopt(&sync, raw)?;
-            let dep = syncobj::foreign_dependency(&mut sync, fence, cookie)?;
-            cs::keep_foreign(&mut sync, &mut parsed, &mut bufs, dep)?;
+            cs::keep_reservation_fence(&mut sync, cookie, &mut parsed, &mut bufs, fence)?;
         }
     }
     let entries = &mut entries[..count];

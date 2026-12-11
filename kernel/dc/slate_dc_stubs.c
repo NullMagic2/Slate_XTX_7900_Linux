@@ -768,30 +768,6 @@ void dml31_rq_dlg_get_rq_reg(void)
     slate_dc_unreachable("dml31_rq_dlg_get_rq_reg");
 }
 
-void dml32_ModeSupportAndSystemConfigurationFull(void);
-void dml32_ModeSupportAndSystemConfigurationFull(void)
-{
-    slate_dc_unreachable("dml32_ModeSupportAndSystemConfigurationFull");
-}
-
-void dml32_recalculate(void);
-void dml32_recalculate(void)
-{
-    slate_dc_unreachable("dml32_recalculate");
-}
-
-void dml32_rq_dlg_get_dlg_reg(void);
-void dml32_rq_dlg_get_dlg_reg(void)
-{
-    slate_dc_unreachable("dml32_rq_dlg_get_dlg_reg");
-}
-
-void dml32_rq_dlg_get_rq_reg(void);
-void dml32_rq_dlg_get_rq_reg(void)
-{
-    slate_dc_unreachable("dml32_rq_dlg_get_rq_reg");
-}
-
 void dmub_dcn20_backdoor_load(void);
 void dmub_dcn20_backdoor_load(void)
 {

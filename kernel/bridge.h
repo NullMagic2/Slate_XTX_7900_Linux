@@ -210,6 +210,7 @@ SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_ugem_take_creation(u64 gem);
 struct dma_fence;
 void slate_xtx_hold_fence_module(struct dma_fence *fence);
 SLATE_BRIDGE_CALLBACK u64 slate_xtx_bridge_cs_batch_create(u32 capacity);
+SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_cs_batch_lookup(u64 batch, u64 drm_file, u32 name, u64 *id);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_cs_batch_hold(u64 batch, u64 gem);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_cs_batch_lock(u64 batch, u32 slots);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_cs_batch_input(u64 batch, u32 index, u32 explicit_sync, u64 *fence);
@@ -220,7 +221,7 @@ SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_ugem_lookup(u64 drm_file, u32 handle,
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_ugem_mmap_offset(u64 gem, u64 *offset);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_ugem_unmap_cpu(u64 gem);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_ugem_detach(u64 gem);
-SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_fault_insert_vram(u64 vmf, u64 pdev, u64 bar_offset);
+SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_fault_insert_vram(u64 vmf, u64 pdev, u64 bar_offset, u64 run_pages);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_doorbell_facts(u64 pdev, u64 *start, u64 *length);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_fault_insert_doorbell(u64 vmf, u64 pdev, u64 bar_offset);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_fault_insert_page(u64 vmf, u64 pages, u64 index);

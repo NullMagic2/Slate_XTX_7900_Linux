@@ -41,8 +41,8 @@ pub struct CreateRequest {
 /// Where a CPU fault on a buffer page is served from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultTarget {
-    /// Byte offset in the VRAM BAR (BAR 0).
-    Vram { bar_offset: u64 },
+    /// Byte offset in BAR 0 and contiguous pages remaining inside this buffer.
+    Vram { bar_offset: u64, run_pages: u64 },
     /// A page of a system page array.
     System { pages: u64, index: u64 },
     /// Byte offset in the doorbell BAR, mapped uncached.
@@ -691,7 +691,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let mut offset = 0;
         let background = self.background_move;
 
-        let issued = self.vram.for_each_run(&vram, |first, run| {
+        let issued = self.vram.for_each_buffer_run(&vram, window.pages, |first, run| {
             let vram_address = base + (first << VRAM_PAGE_SHIFT);
             let system_address = gart + offset;
             let bytes = run << VRAM_PAGE_SHIFT;
@@ -727,7 +727,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         old_vram: &Chain,
     ) -> Result<()> {
         let new_vram = self.bos[id.slot as usize].vram;
-        let pages = old_vram.pages().min(new_vram.pages());
+        let pages = self.record(id)?.pages_count();
         let mut done = 0;
         let mut last = None;
 
@@ -976,8 +976,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         match record.domain {
             Domain::Vram => {
-                let (page, _) = self.vram.page_at(&record.vram, index).ok_or(Error::InvalidArgument)?;
-                Ok(FaultTarget::Vram { bar_offset: page << VRAM_PAGE_SHIFT })
+                let (page, run) = self.vram.page_at(&record.vram, index).ok_or(Error::InvalidArgument)?;
+                Ok(FaultTarget::Vram { bar_offset: page << VRAM_PAGE_SHIFT, run_pages: run.min(record.pages_count() - index) })
             }
             Domain::Gtt | Domain::Cpu => {
                 let pages = record.pages.as_ref().ok_or(Error::InvalidArgument)?;

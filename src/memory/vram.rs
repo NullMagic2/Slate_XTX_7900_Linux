@@ -325,6 +325,27 @@ impl<W: DerefMut<Target = [u64]>, E: DerefMut<Target = [Extent]>> VramManager<W,
         self.extents.page_at(chain, offset)
     }
 
+    /// Visit the buffer's pages in allocation order. The final VRAM block can
+    /// include alignment padding beyond the end of the system backing.
+    pub fn for_each_buffer_run(
+        &self,
+        chain: &Chain,
+        mut pages: u64,
+        mut visit: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        if pages > chain.pages() {
+            return Err(Error::InvalidArgument);
+        }
+        self.extents.for_each(chain, |first, run| {
+            let count = run.min(pages);
+            if count > 0 {
+                visit(first, count)?;
+                pages -= count;
+            }
+            Ok(())
+        })
+    }
+
     /// Calls visit for each run of a placement.
     pub fn for_each_run<F: FnMut(u64, u64) -> Result<()>>(&self, chain: &Chain, visit: F) -> Result<()> {
         self.extents.for_each(chain, visit)

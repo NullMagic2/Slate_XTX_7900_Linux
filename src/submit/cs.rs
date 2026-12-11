@@ -21,7 +21,7 @@ use super::sync::{syncobj_dependency, FenceHold, PostDep, SyncBridge};
 use super::GpuMemory;
 use crate::error::{Error, Result};
 use crate::ip::Hardware;
-use crate::memory::bo::create;
+use crate::memory::bo::{create, BoId, BoRef};
 use crate::memory::bridge::{MemoryBridge, UserBridge};
 use crate::memory::fences::{FenceOps, Usage};
 use crate::memory::manager::{MemoryManager, MemoryStorage, Reservation, ReserveEntry};
@@ -350,10 +350,32 @@ pub fn keep_foreign<S: SyncBridge>(
         return Ok(());
     }
 
-    if let Dependency::Foreign { fence, .. } = &dep {
-        sync.fence_wait(fence.handle(), u64::MAX)?;
+    if let Some(handle) = dep.dma_handle() {
+        if !sync.fence_wait(handle, u64::MAX)? {
+            return Err(Error::TimedOut);
+        }
     }
     Ok(())
+}
+
+/// One producer often wrote several buffers used by the same submission. Keep
+/// one reference and callback per distinct fence before considering a CPU wait.
+pub fn keep_reservation_fence<S: SyncBridge>(
+    sync: &mut S,
+    token: u64,
+    parsed: &mut CsParsed,
+    bufs: &mut CsBuffers<'_>,
+    fence: FenceHold,
+) -> Result<()> {
+    if bufs.foreign[..parsed.num_foreign].iter().flatten().any(|dep| dep.dma_handle() == Some(fence.handle())) {
+        return Ok(());
+    }
+    let dep = super::sync::foreign_dependency(sync, fence, token)?;
+    let dep = match dep {
+        Some(Dependency::Foreign { fence, watch }) => Some(Dependency::Reservation { fence, watch }),
+        other => other,
+    };
+    keep_foreign(sync, parsed, bufs, dep)
 }
 
 /// Reads the BO_HANDLES array into entries; raw_id holds the GEM handle until resolved.
@@ -410,6 +432,17 @@ pub fn resolve_buffers<S: MemoryStorage, B: MemoryBridge>(
     source: BoSource<'_>,
     entries: &mut [ReserveEntry],
 ) -> Result<usize> {
+    resolve_with_lookup(parsed, source, entries, |handle| mm.lookup(bridge, file, handle), |id| mm.bo_ref(id))
+}
+
+/// The kernel lookup callbacks also retain each GEM reference in reservation order.
+pub fn resolve_with_lookup(
+    parsed: &CsParsed,
+    source: BoSource<'_>,
+    entries: &mut [ReserveEntry],
+    mut lookup: impl FnMut(u32) -> Result<BoRef>,
+    mut by_id: impl FnMut(BoId) -> Result<BoRef>,
+) -> Result<usize> {
     let mut count = 0;
 
     let list = match source {
@@ -418,8 +451,8 @@ pub fn resolve_buffers<S: MemoryStorage, B: MemoryBridge>(
     };
     for item in list {
         let bo = match source {
-            BoSource::Handles(_) => mm.lookup(bridge, file, item.raw_id as u32)?,
-            _ => mm.bo_ref(item.id().ok_or(Error::NoEntry)?)?,
+            BoSource::Handles(_) => lookup(item.raw_id as u32)?,
+            _ => by_id(item.id().ok_or(Error::NoEntry)?)?,
         };
         *entries.get_mut(count).ok_or(Error::InvalidArgument)? = ReserveEntry { bo, usage: Usage::Write };
         count += 1;
@@ -427,7 +460,7 @@ pub fn resolve_buffers<S: MemoryStorage, B: MemoryBridge>(
 
     // amdgpu_cs_p1_user_fence: one GTT page, the fence inside it.
     if let Some((handle, offset)) = parsed.user_fence {
-        let bo = mm.lookup(bridge, file, handle).map_err(|_| Error::InvalidArgument)?;
+        let bo = lookup(handle).map_err(|_| Error::InvalidArgument)?;
         let gtt = crate::memory::bo::DOMAIN_GTT;
         if bo.size() != USER_FENCE_BO_BYTES || offset as u64 > USER_FENCE_BO_BYTES - USER_FENCE_BYTES {
             return Err(Error::InvalidArgument);
@@ -798,7 +831,7 @@ pub fn plan_submit<B: ObjectBridge>(
     // Implicit sync skips fences of the same file (AMDGPU_SYNC_NE_OWNER).
     for fence in prepared.implicit.iter().flatten() {
         let owner = Scheduler::fence_entity(fence).and_then(|entity| ctx.entity_file(entity));
-        if !sched.is_signaled(fence) && owner != Some(file) {
+        if owner != Some(file) && !sched.is_signaled(fence) {
             add_dep(&mut candidates, &mut count, *fence, false);
         }
     }
@@ -1100,6 +1133,14 @@ fn push_job<B: ObjectBridge>(
             None => {
                 for foreign in foreign.iter_mut() {
                     if let Some(dep) = foreign.take() {
+                        // Other gang members depend on this first job being scheduled.
+                        // Its external inputs must finish before those rings may start.
+                        let dep = match dep {
+                            Dependency::Reservation { fence, watch } if plan.gang_size > 1 => {
+                                Dependency::Foreign { fence, watch }
+                            }
+                            dep => dep,
+                        };
                         deps[count] = Some(dep);
                         count += 1;
                     }

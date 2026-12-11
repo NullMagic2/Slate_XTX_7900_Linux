@@ -95,11 +95,17 @@ void slate_xtx_bridge_irq_vectors_free(u64 handle)
     kfree(vectors);
 }
 
-static irqreturn_t slate_xtx_irq_handler(int irq, void *data)
+/*
+ * The interrupt thread: the handler takes the device mutex, so it runs in process
+ * context, woken straight from the interrupt on the CPU that took it.
+ */
+static irqreturn_t slate_xtx_irq_thread(int irq, void *data)
 {
     struct slate_xtx_irq *handler = data;
 
-    return slate_xtx_rust_irq(handler->token) ? IRQ_HANDLED : IRQ_NONE;
+    /* The MSI vector is this device's alone, so every interrupt on it is ours. */
+    slate_xtx_rust_irq(handler->token);
+    return IRQ_HANDLED;
 }
 
 int slate_xtx_bridge_irq_request(u64 vectors, u32 index, u64 token, u64 *handle)
@@ -124,7 +130,7 @@ int slate_xtx_bridge_irq_request(u64 vectors, u32 index, u64 token, u64 *handle)
     handler->irq = irq;
     handler->token = token;
 
-    error = request_irq(irq, slate_xtx_irq_handler, 0, SLATE_XTX_MODULE_NAME, handler);
+    error = request_threaded_irq(irq, NULL, slate_xtx_irq_thread, IRQF_ONESHOT, SLATE_XTX_MODULE_NAME, handler);
     if (error) {
         kfree(handler);
         return error;
@@ -134,7 +140,7 @@ int slate_xtx_bridge_irq_request(u64 vectors, u32 index, u64 token, u64 *handle)
     return 0;
 }
 
-/* free_irq waits for a running handler, so the token is unused once this returns. */
+/* free_irq waits for the running thread, so the token is unused once this returns. */
 u64 slate_xtx_bridge_irq_free(u64 handle)
 {
     struct slate_xtx_irq *handler = (struct slate_xtx_irq *)(uintptr_t)handle;

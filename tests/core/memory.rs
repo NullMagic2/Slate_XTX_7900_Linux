@@ -471,6 +471,24 @@ fn wipe_on_release_poisons_vram() {
 }
 
 #[test]
+fn cpu_prefault_stops_before_vram_alignment_padding() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let mut req = request(3 * PAGE, DOMAIN_VRAM, 0);
+    req.alignment = 16 * PAGE;
+    let (id, _) = manager.create(&mut bridge, &mut fences, file, &req).unwrap();
+    let base = manager.bo_ref(id).unwrap().placement().offset;
+    for index in 0..3 {
+        assert_eq!(
+            manager.fault(&mut bridge, &mut fences, id, index).unwrap(),
+            FaultTarget::Vram { bar_offset: base + index * PAGE, run_pages: 3 - index }
+        );
+    }
+    assert!(manager.fault(&mut bridge, &mut fences, id, 3).is_err());
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
 fn move_to_gtt_keeps_contents_and_fault_targets_follow() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences, file) = setup();
@@ -484,7 +502,7 @@ fn move_to_gtt_keeps_contents_and_fault_targets_follow() {
 
     assert_eq!(
         manager.fault(&mut bridge, &mut fences, id, 1).unwrap(),
-        FaultTarget::Vram { bar_offset: offset as u64 + PAGE }
+        FaultTarget::Vram { bar_offset: offset as u64 + PAGE, run_pages: 1 }
     );
 
     manager.move_to(&mut bridge, &mut fences, id, Domain::Gtt).unwrap();
@@ -1169,6 +1187,32 @@ fn suspend_is_sized_first_refused_when_ram_is_short_and_tables_rebuild() {
 
     manager.unpin_job(&mut bridge, &mut fences, pin);
     manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn aligned_buffer_copies_stop_at_the_end_of_the_system_backing() {
+    let _guard = serial();
+    for engine in [true, false] {
+        let (mut manager, mut bridge, mut fences, file) = setup();
+        let mut req = request(3 * PAGE, DOMAIN_VRAM | DOMAIN_GTT, 0);
+        req.alignment = 16 * PAGE;
+        let (id, _) = manager.create(&mut bridge, &mut fences, file, &req).unwrap();
+        bridge.engine = engine;
+        let last = (req.size - 1) as usize;
+        let start = manager.bo_ref(id).unwrap().placement().offset as usize;
+        bridge.vram[start + last] = 0xa5;
+        manager.evict_for_suspend(&mut bridge, &mut fences).unwrap();
+        manager.move_to(&mut bridge, &mut fences, id, Domain::Vram).unwrap();
+        let start = manager.bo_ref(id).unwrap().placement().offset as usize;
+        assert_eq!(bridge.vram[start + last], 0xa5);
+        let pin = manager.pin_for_job(&manager.bo_ref(id).unwrap()).unwrap();
+        assert_eq!(manager.backup_pinned(&mut bridge, &mut fences).unwrap(), 1);
+        bridge.vram[start + last] = 0;
+        assert_eq!(manager.restore_pinned(&mut bridge, &mut fences).unwrap(), 1);
+        assert_eq!(bridge.vram[start + last], 0xa5);
+        manager.unpin_job(&mut bridge, &mut fences, pin);
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
 }
 
 #[test]
