@@ -333,7 +333,7 @@ fn parse_chunk<U: UserBridge, S: SyncBridge>(
 
 /// Keeps a foreign fence as a dependency, or waits for it now when the job's dependency
 /// slots for foreign fences are taken.
-fn keep_foreign<S: SyncBridge>(
+pub fn keep_foreign<S: SyncBridge>(
     sync: &mut S,
     parsed: &mut CsParsed,
     bufs: &mut CsBuffers<'_>,
@@ -401,22 +401,15 @@ pub struct Prepared {
     pub vcn: VcnCheck,
 }
 
-/// amdgpu_cs_parser_bos and amdgpu_cs_vm_handling under the memory lock: resolves and
-/// reserves the buffers, validates them, finds the user fence address and collects
-/// the fences of buffers that are not explicitly synced.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-pub fn prepare_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
-    mm: &mut MemoryManager<S>,
+/// Resolve the exact set once, including the user fence, before taking Linux reservation locks.
+pub fn resolve_buffers<S: MemoryStorage, B: MemoryBridge>(
+    mm: &MemoryManager<S>,
     bridge: &mut B,
-    fences: &mut F,
     file: FileId,
     parsed: &CsParsed,
     source: BoSource<'_>,
     entries: &mut [ReserveEntry],
-    prepared: &mut Prepared,
-) -> Result<Reservation> {
-    *prepared = Prepared::default();
+) -> Result<usize> {
     let mut count = 0;
 
     let list = match source {
@@ -433,25 +426,56 @@ pub fn prepare_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
     }
 
     // amdgpu_cs_p1_user_fence: one GTT page, the fence inside it.
-    let user_fence = match parsed.user_fence {
-        Some((handle, offset)) => {
-            let bo = mm.lookup(bridge, file, handle).map_err(|_| Error::InvalidArgument)?;
-            let gtt = crate::memory::bo::DOMAIN_GTT;
-            if bo.size() != USER_FENCE_BO_BYTES || offset as u64 > USER_FENCE_BO_BYTES - USER_FENCE_BYTES {
-                return Err(Error::InvalidArgument);
-            }
-            if bo.preferred_domains() != gtt && bo.allowed_domains() != gtt {
-                return Err(Error::InvalidArgument);
-            }
-            *entries.get_mut(count).ok_or(Error::InvalidArgument)? = ReserveEntry { bo, usage: Usage::Write };
-            count += 1;
-            Some((bo.id, offset))
+    if let Some((handle, offset)) = parsed.user_fence {
+        let bo = mm.lookup(bridge, file, handle).map_err(|_| Error::InvalidArgument)?;
+        let gtt = crate::memory::bo::DOMAIN_GTT;
+        if bo.size() != USER_FENCE_BO_BYTES || offset as u64 > USER_FENCE_BO_BYTES - USER_FENCE_BYTES {
+            return Err(Error::InvalidArgument);
         }
-        None => None,
-    };
+        if bo.preferred_domains() != gtt && bo.allowed_domains() != gtt {
+            return Err(Error::InvalidArgument);
+        }
+        *entries.get_mut(count).ok_or(Error::InvalidArgument)? = ReserveEntry { bo, usage: Usage::Write };
+        count += 1;
+    }
 
-    let reservation = mm.reserve(&entries[..count])?;
-    if let Err(error) = mm.validate(bridge, fences, &reservation, &entries[..count]) {
+    Ok(count)
+}
+
+/// Resolve and validate under one memory lock for callers without an external reservation phase.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
+    mm: &mut MemoryManager<S>,
+    bridge: &mut B,
+    fences: &mut F,
+    file: FileId,
+    parsed: &CsParsed,
+    source: BoSource<'_>,
+    entries: &mut [ReserveEntry],
+    prepared: &mut Prepared,
+) -> Result<Reservation> {
+    let count = resolve_buffers(mm, bridge, file, parsed, source, entries)?;
+    prepare_resolved_buffers(mm, bridge, fences, file, parsed, &entries[..count], prepared)
+}
+
+/// Validate the referenced buffers after acquiring their reservation locks. Only the IDs
+/// and immutable creation flags from the earlier lookup are used across this boundary.
+#[inline(never)]
+pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
+    mm: &mut MemoryManager<S>,
+    bridge: &mut B,
+    fences: &mut F,
+    file: FileId,
+    parsed: &CsParsed,
+    entries: &[ReserveEntry],
+    prepared: &mut Prepared,
+) -> Result<Reservation> {
+    *prepared = Prepared::default();
+    let user_fence = parsed.user_fence.map(|(_, offset)| {
+        entries.last().map(|entry| (entry.bo.id, offset)).ok_or(Error::InvalidArgument)
+    }).transpose()?;
+    let reservation = mm.reserve(entries)?;
+    if let Err(error) = mm.validate(bridge, fences, &reservation, entries) {
         mm.release(reservation);
         return Err(error);
     }
@@ -489,7 +513,7 @@ pub fn prepare_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
 
     // amdgpu_cs_sync_rings: every fence of a buffer that is not explicitly synced.
     let mut implicit = 0;
-    for entry in &entries[..count] {
+    for entry in entries {
         if entry.bo.flags() & create::EXPLICIT_SYNC != 0 {
             continue;
         }
@@ -497,7 +521,7 @@ pub fn prepare_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
             mm.for_each_fence(entry.bo.id, |fence, _write| add_fence(&mut prepared.implicit, &mut implicit, *fence));
     }
 
-    prepared.entries = count;
+    prepared.entries = entries.len();
     Ok(reservation)
 }
 
@@ -877,6 +901,27 @@ pub fn push_submit<B: ObjectBridge>(
     prepared: &Prepared,
     plan: &Plan,
 ) -> Result<Submitted> {
+    push_submit_with_fences(sched, ctx, s, hw, bridge, caller, parsed, bufs, prepared, plan, &mut |_, _| {})
+}
+
+/// Publish each accepted job while the scheduler owns its fence, before hardware
+/// execution or any later job allocation can fail. Chunks on one timeline replace
+/// older fences on that timeline in the reservation.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn push_submit_with_fences<B: ObjectBridge>(
+    sched: &mut Scheduler,
+    ctx: &mut ContextManager,
+    s: &mut SubmitState,
+    hw: &mut (impl Hardware + GpuMemory),
+    bridge: &mut B,
+    caller: &Caller,
+    parsed: &CsParsed,
+    bufs: &mut CsBuffers<'_>,
+    prepared: &Prepared,
+    plan: &Plan,
+    publish: &mut impl FnMut(u64, Usage),
+) -> Result<Submitted> {
     if !s.accel_working {
         return Err(Error::Busy);
     }
@@ -961,6 +1006,11 @@ pub fn push_submit<B: ObjectBridge>(
                 &firsts,
                 first_pushed,
             );
+            if let Ok(fence) = &pushed {
+                if let Some(dma) = sched.dma_fence(fence) {
+                    publish(dma, if member == plan.leader { Usage::Write } else { Usage::Read });
+                }
+            }
             let fence = match (pushed, copies) {
                 (Ok(fence), Some(ib)) => {
                     sched.attach_pool_ib(&fence, ib)?;

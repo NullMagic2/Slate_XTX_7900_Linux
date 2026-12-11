@@ -189,6 +189,23 @@ static inline int slate_xtx_resv_reserve(struct dma_resv *resv, unsigned int cou
 #endif
 }
 
+static inline int slate_xtx_resv_input(struct dma_resv *resv, bool explicit_sync, struct dma_fence **fence)
+{
+#ifdef SLATE_XTX_HAVE_DMA_RESV_SINGLETON
+    return dma_resv_get_singleton(resv, explicit_sync ? DMA_RESV_USAGE_KERNEL : DMA_RESV_USAGE_READ, fence);
+#else
+    long ret;
+
+#ifdef SLATE_XTX_HAVE_DMA_RESV_USAGE
+    ret = dma_resv_wait_timeout(resv, explicit_sync ? DMA_RESV_USAGE_KERNEL : DMA_RESV_USAGE_READ,
+                                true, MAX_SCHEDULE_TIMEOUT);
+#else
+    ret = explicit_sync ? 1 : dma_resv_wait_timeout_rcu(resv, true, true, MAX_SCHEDULE_TIMEOUT);
+#endif
+    return ret < 0 ? (int)ret : 0;
+#endif
+}
+
 static inline void slate_xtx_resv_add_fence(struct dma_resv *resv, struct dma_fence *fence, bool write)
 {
 #ifdef SLATE_XTX_HAVE_DMA_RESV_USAGE

@@ -23,7 +23,7 @@ use crate::{
     log, slate_xtx_bridge_hwmon_register, slate_xtx_bridge_hwmon_unregister, slate_xtx_bridge_power_sysfs_add,
     slate_xtx_bridge_power_sysfs_remove, slate_xtx_bridge_power_work_cancel, slate_xtx_bridge_power_work_schedule,
     slate_xtx_bridge_runpm_fini, slate_xtx_bridge_runpm_get, slate_xtx_bridge_runpm_init, slate_xtx_bridge_runpm_put,
-    with_device, LOG_INFO, LOG_WARNING, MAX_DEVICES,
+    with_device, KernelProbe, LOG_INFO, LOG_WARNING, MAX_DEVICES,
 };
 
 /// Bits of PowerSysfsAttr numbers a slot shows; at most 32 files.
@@ -349,7 +349,7 @@ pub(crate) fn hwmon_write(cookie: u64, number: u32, value: i64) -> i32 {
 
 /// dev_pm_ops suspend, freeze and poweroff: the blocks stop after the memory phases
 /// (prepare evicted VRAM). The GFXOFF work is idle afterwards.
-pub(crate) fn pm_suspend(cookie: u64) -> i32 {
+pub(crate) fn pm_suspend(cookie: u64, stop_blocks: impl FnOnce(&mut KernelProbe, &mut ProbedDevice) -> Result<()>) -> i32 {
     let Some(index) = index_of(cookie) else {
         return 0;
     };
@@ -358,7 +358,7 @@ pub(crate) fn pm_suspend(cookie: u64) -> i32 {
 
     // amdgpu_userq_suspend: user queues come off MES while it still runs (M12).
     let result = crate::userq::suspend(index, false);
-    let result = result.and_then(|()| with_device(index, probe::suspend_blocks).unwrap_or(Ok(())));
+    let result = result.and_then(|()| with_device(index, stop_blocks).unwrap_or(Ok(())));
     match result {
         Ok(()) => 0,
         Err(error) => {

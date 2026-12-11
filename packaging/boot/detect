@@ -9,7 +9,8 @@ for dev in /sys/bus/pci/devices/*; do
 done
 [ -n "$found" ] || exit 1
 target="${found##*/},$(cat "$found/subsystem_vendor"),$(cat "$found/subsystem_device")"
-case "$(basename "$(readlink -f "$found/driver")")" in
+driver=$(basename "$(readlink -f "$found/driver")")
+case "$driver" in
     vfio-pci)
         # During our passthrough boot VRAM is unavailable. Reuse only this
         # card's previously verified target, never enroll a new card via VFIO.
@@ -27,6 +28,12 @@ case "$(cat "$found/driver_override")" in
     ''|'(null)'|slate_xtx_7900) ;;
     *) exit 1 ;;
 esac
-vram=$(cat "$found/mem_info_vram_total")
+if [ "$driver" = slate_xtx_7900 ]; then
+    # Slate exposes physical VRAM through its reserve query, including on older installations.
+    vram=$(slate-xtx-ctl --card "${found##*/}" query --vram-bytes) || exit 1
+else
+    vram=$(cat "$found/mem_info_vram_total") || exit 1
+fi
+case "$vram" in ''|*[!0-9]*) exit 1 ;; esac
 [ "$vram" -ge 24696061952 ] && [ "$vram" -le 25769803776 ] || exit 1
 printf '%s\n' "$target"

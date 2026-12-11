@@ -2407,6 +2407,15 @@ pub fn suspend_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice)
     parts.blocks.system_suspend(bridge, parts.submit)
 }
 
+/// The shutdown handoff on a native host asks MP1 to unload at its normal place
+/// in the suspend sequence. A passthrough guest only quiesces the blocks.
+pub fn shutdown_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice, native: bool) -> Result<(), Error> {
+    device.smu.unload_on_suspend = native;
+    let result = suspend_blocks(bridge, device);
+    device.smu.unload_on_suspend = false;
+    result
+}
+
 /// amdgpu_device_resume's hardware half: post the card when firmware left it unposted
 /// (amdgpu_device_need_post), resume the blocks in the upstream phases with late_init,
 /// then the IB tests. Memory comes back after this (memory::resume_memory).

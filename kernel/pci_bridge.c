@@ -537,6 +537,25 @@ static int slate_xtx_pm_restore(struct device *dev)
     return slate_xtx_rust_pm_resume(slate_xtx_pm_cookie(dev), 0);
 }
 
+/* As in amdgpu_pci_shutdown, prepare memory and suspend before firmware
+ * regains control. The PCI core has already requested runtime resume. */
+static void slate_xtx_pci_shutdown(struct pci_dev *pdev)
+{
+    u64 cookie = slate_xtx_pm_cookie(&pdev->dev);
+    int error;
+
+    if (!cookie || pdev->current_state != PCI_D0 || pdev->dev.power.is_suspended ||
+        pm_runtime_status_suspended(&pdev->dev) || pci_channel_offline(pdev) || !pci_device_is_present(pdev))
+        return;
+
+    error = slate_xtx_rust_pm_prepare(cookie);
+    if (error)
+        dev_warn(&pdev->dev, "shutdown memory preparation failed (%d)\n", error);
+    error = slate_xtx_rust_shutdown(cookie, !boot_cpu_has(X86_FEATURE_HYPERVISOR));
+    if (error)
+        dev_warn(&pdev->dev, "shutdown suspend failed (%d)\n", error);
+}
+
 /* Runtime PM through BACO or BAMACO (amdgpu_pmops_runtime_*, PM05). */
 static int slate_xtx_pm_runtime_idle(struct device *dev)
 {
@@ -584,6 +603,7 @@ static struct pci_driver slate_xtx_pci_driver = {
     .id_table = slate_xtx_pci_ids,
     .probe = slate_xtx_pci_probe,
     .remove = slate_xtx_pci_remove,
+    .shutdown = slate_xtx_pci_shutdown,
     .driver.pm = &slate_xtx_pm_ops,
     /* The reserve's sysfs files appear after probe and go before remove (M06). The PCI core
      * copies pci_driver.dev_groups over driver.dev_groups at registration, so it goes here. */

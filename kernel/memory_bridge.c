@@ -25,6 +25,7 @@
 #include <linux/pci-p2pdma.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -72,6 +73,7 @@ struct slate_xtx_ugem {
     struct sg_table *sgt;
     /* A dumb buffer (drm_bridge.c): kernel maps go through the VRAM BAR (fbdev, M10). */
     bool dumb;
+    bool exported;
     /* On slate_xtx_ugem_live while it has an mmap offset, so teardown can name objects
      * whose last reference never went (drm_mm_takedown would only warn). */
     struct list_head live;
@@ -958,8 +960,10 @@ static struct dma_buf *slate_xtx_ugem_export(struct drm_gem_object *object, int 
 {
     struct dma_buf *dmabuf = drm_gem_prime_export(object, flags);
 
-    if (!IS_ERR(dmabuf))
+    if (!IS_ERR(dmabuf)) {
+        WRITE_ONCE(slate_xtx_to_ugem(object)->exported, true);
         dmabuf->ops = &slate_xtx_dmabuf_ops;
+    }
     return dmabuf;
 }
 
@@ -1545,6 +1549,109 @@ void slate_xtx_bridge_ugem_put(u64 gem)
 
     atomic_andnot(SLATE_XTX_UGEM_CREATION, &bo->state);
     drm_gem_object_put(&bo->base);
+}
+
+/* Keep references in lookup order, with a second, deduplicated list for ww locking.
+ * Distinct imports may share one reservation object. */
+struct slate_cs_batch {
+    struct ww_acquire_ctx acquire;
+    u32 capacity, count, unique;
+    bool locked;
+    struct drm_gem_object *objects[];
+};
+
+u64 slate_xtx_bridge_cs_batch_create(u32 capacity)
+{
+    struct slate_cs_batch *batch = kvzalloc(struct_size(batch, objects, (size_t)capacity * 2), GFP_KERNEL);
+
+    if (batch)
+        batch->capacity = capacity;
+    return (u64)(uintptr_t)batch;
+}
+
+int slate_xtx_bridge_cs_batch_hold(u64 handle, u64 gem)
+{
+    struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
+    struct slate_xtx_ugem *bo = (void *)(uintptr_t)gem;
+
+    if (batch->count >= batch->capacity || !kref_get_unless_zero(&bo->base.refcount))
+        return -ENOENT;
+    batch->objects[batch->count++] = &bo->base;
+    return 0;
+}
+
+static int slate_resv_cmp(const void *a, const void *b)
+{
+    struct drm_gem_object *const *left = a, *const *right = b;
+    unsigned long x = (unsigned long)(*left)->resv, y = (unsigned long)(*right)->resv;
+
+    return (x > y) - (x < y);
+}
+
+int slate_xtx_bridge_cs_batch_lock(u64 handle, u32 slots)
+{
+    struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
+    struct drm_gem_object **locks = batch->objects + batch->capacity;
+    unsigned int i;
+    int ret;
+
+    memcpy(locks, batch->objects, array_size(batch->count, sizeof(*locks)));
+    sort(locks, batch->count, sizeof(*locks), slate_resv_cmp, NULL);
+    for (i = 0; i < batch->count; i++) {
+        if (!batch->unique || locks[i]->resv != locks[batch->unique - 1]->resv)
+            locks[batch->unique++] = locks[i];
+    }
+
+    ret = drm_gem_lock_reservations(locks, batch->unique, &batch->acquire);
+    if (ret)
+        return ret;
+    batch->locked = true;
+    for (i = 0; i < batch->unique; i++) {
+        ret = slate_xtx_resv_reserve(locks[i]->resv, slots);
+        if (ret)
+            return ret;
+    }
+    return 0;
+}
+
+int slate_xtx_bridge_cs_batch_input(u64 handle, u32 index, u32 explicit_sync, u64 *out)
+{
+    struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
+    struct drm_gem_object *obj = batch->objects[index];
+    struct dma_fence *fence = NULL;
+    int ret;
+
+    *out = 0;
+    if (!obj->import_attach && !READ_ONCE(slate_xtx_to_ugem(obj)->exported))
+        return 0;
+    ret = slate_xtx_resv_input(obj->resv, explicit_sync, &fence);
+    if (!ret)
+        *out = (u64)(uintptr_t)fence;
+    return ret;
+}
+
+void slate_xtx_bridge_cs_batch_publish(u64 handle, u64 fence, u32 write)
+{
+    struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
+    struct drm_gem_object **locks = batch->objects + batch->capacity;
+    unsigned int i;
+
+    if (batch->unique)
+        slate_xtx_hold_fence_module((struct dma_fence *)(uintptr_t)fence);
+    for (i = 0; i < batch->unique; i++)
+        slate_xtx_resv_add_fence(locks[i]->resv, (struct dma_fence *)(uintptr_t)fence, write);
+}
+
+void slate_xtx_bridge_cs_batch_free(u64 handle)
+{
+    struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
+    unsigned int i;
+
+    if (batch->locked)
+        drm_gem_unlock_reservations(batch->objects + batch->capacity, batch->unique, &batch->acquire);
+    for (i = 0; i < batch->count; i++)
+        drm_gem_object_put(batch->objects[i]);
+    kvfree(batch);
 }
 
 /* Resolves a handle to the Rust id; an object of another driver or a detached one is ENOENT. */

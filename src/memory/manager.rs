@@ -537,6 +537,12 @@ impl<S: MemoryStorage> MemoryManager<S> {
         BoRef::new(id, record, placement, gpu_address)
     }
 
+    /// Borrowed under the memory lock. The DRM submission takes its own reference
+    /// before releasing this lock to acquire the reservation objects.
+    pub fn gem_handle(&self, id: BoId) -> Result<u64> {
+        self.record(id)?.gem.as_ref().map(|gem| gem.handle()).ok_or(Error::NoEntry)
+    }
+
     /// Resolves a userspace handle of a file to its buffer (drm_gem_object_lookup).
     pub fn lookup<B: MemoryBridge>(&self, bridge: &mut B, file: FileId, handle: u32) -> Result<BoRef> {
         let drm_file = self.file(file)?.drm_file;

@@ -98,13 +98,22 @@ ln -s "$ROOT/sys/bus/pci/drivers/$1" "$ROOT/sys/bus/pci/devices/0000:03:00.0/dri
     assert "Ubuntu" in stock and token not in stock and "systemd.unit=" not in stock
     assert run(grub, GRUB_DEFAULT="saved") == ""
     assert 'then set timeout=10' in cfg.read_text()
+    driver.unlink()
+    driver.symlink_to(root / "sys/bus/pci/drivers/slate_xtx_7900")
+    override.write_text("slate_xtx_7900\n")
+    vram.unlink()
+    write("bin/slate-xtx-ctl", '#!/bin/sh\n[ "$*" = "--card 0000:03:00.0 query --vram-bytes" ] || exit 2\ncat "$ROOT/size"\n', 0o755)
+    size = write("size", "21474836480\n")
+    run(detect, ok=False)
+    size.write_text("25753026560\n")
+    assert "Reboot" in run(postinst, "configure", "previous-version")
+    assert token in cfg.read_text() and driver.resolve().name == "slate_xtx_7900"
     vfio = root / "sys/bus/pci/drivers/vfio-pci"
     vfio.mkdir()
     driver.unlink()
     driver.symlink_to(vfio)
     override.write_text("vfio-pci\n")
     cmdline = write("proc/cmdline", "quiet slate.vfio=1\n")
-    vram.unlink()
     state = root / "var/lib/slate-xtx-7900/boot-device"
     saved = state.read_text()
     state.unlink()

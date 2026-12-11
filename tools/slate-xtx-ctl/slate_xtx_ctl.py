@@ -109,7 +109,11 @@ def command_set_reserved(arguments):
 
 def command_query(arguments):
     with open(render_node(pick_card(arguments.card)), "rb") as node:
-        print_figures(reserve_ioctl(node.fileno(), OP_QUERY))
+        figures = reserve_ioctl(node.fileno(), OP_QUERY)
+    if arguments.vram_bytes:
+        print(figures["vram_bytes"])
+    else:
+        print_figures(figures)
 
 
 def command_run(arguments):
@@ -140,7 +144,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("show", help="print every reserve sysfs file").set_defaults(run=command_show)
-    commands.add_parser("query", help="ledger figures through the ioctl").set_defaults(run=command_query)
+    query = commands.add_parser("query", help="ledger figures through the ioctl")
+    query.add_argument("--vram-bytes", action="store_true", help="print only the physical VRAM size in bytes")
+    query.set_defaults(run=command_query)
 
     set_reserved = commands.add_parser("set-reserved", help="set the reserved VRAM minimum in MiB (root)")
     set_reserved.add_argument("megabytes", type=int)

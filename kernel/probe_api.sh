@@ -25,6 +25,7 @@ optional|SLATE_XTX_HAVE_WEDGED_EVENT|include/drm/drm_drv.h|int drm_dev_wedged_ev
 optional|SLATE_XTX_HAVE_WEDGED_EVENT_TASK|include/drm/drm_drv.h|drm_dev_wedged_event\([^)]*drm_wedge_task_info
 optional|SLATE_XTX_HAVE_IMPORT_NS_STRING|include/linux/module.h|MODULE_INFO\(import_ns, ns\)
 optional|SLATE_XTX_HAVE_IOSYS_MAP|include/linux/iosys-map.h|struct iosys_map \{
+optional|SLATE_XTX_HAVE_DMA_RESV_SINGLETON|include/linux/dma-resv.h|int dma_resv_get_singleton\(
 optional|SLATE_XTX_HAVE_DMA_RESV_USAGE|include/linux/dma-resv.h|enum dma_resv_usage \{
 optional|SLATE_XTX_HAVE_FENCE_SET_DEADLINE|include/linux/dma-fence.h|\(\*set_deadline\)
 optional|SLATE_XTX_HAVE_SHRINKER_ALLOC|include/linux/shrinker.h|struct shrinker \*shrinker_alloc\(

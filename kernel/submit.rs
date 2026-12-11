@@ -430,6 +430,17 @@ fn log_boot_cp_ibs(index: usize, state: &mut MemoryState, file: FileId, ibs: &[C
     }
 }
 
+/// Holds the Linux GEM references across the gap between looking up BOs under
+/// Slate's memory mutex and acquiring dma_resv locks outside that mutex.
+struct CsReservations(u64);
+
+impl Drop for CsReservations {
+    fn drop(&mut self) {
+        // SAFETY: this handle owns the ww context and all references in the batch.
+        unsafe { crate::slate_xtx_bridge_cs_batch_free(self.0) }
+    }
+}
+
 /// amdgpu_cs_ioctl: parse, buffers and plan under the memory lock with the device
 /// lock nested for planning and pushing, then the syncobj signals without locks.
 #[inline(never)]
@@ -448,7 +459,7 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
     let mut user = KernelUser;
     let mut sync = KernelSync;
 
-    let parsed = cs::parse(&mut user, &mut sync, drm_file, cookie, arg, &mut bufs)?;
+    let mut parsed = cs::parse(&mut user, &mut sync, drm_file, cookie, arg, &mut bufs)?;
 
     // The JPEG IBs are copied and checked under the memory lock (parse_cs).
     staged = jpeg_staging(&parsed, bufs.ibs)?;
@@ -464,7 +475,7 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
 
     let mut job = cs_scratch::<CsJob>()?;
     let CsJob { prepared, plan } = &mut job[0];
-    let leader = with_memory(index, |state| -> Result<Option<FenceHold>> {
+    let (mut entries, count, reservations, held) = with_memory(index, |state| -> Result<_> {
         let list_len = match (parsed.bo_handles, parsed.bo_list_handle) {
             (None, handle) if handle != 0 => lists(index)?.entries(file, handle)?.len(),
             _ => handles,
@@ -476,17 +487,42 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
             (None, handle) => BoSource::Ids(lists(index)?.entries(file, handle)?),
         };
 
-        let reservation = cs::prepare_buffers(
-            &mut state.manager,
-            &mut state.bridge,
-            &mut state.fences,
-            FileId(file),
-            &parsed,
-            source,
-            &mut entries,
-            prepared,
+        let count = cs::resolve_buffers(&state.manager, &mut state.bridge, FileId(file), &parsed, source, &mut entries)?;
+        // SAFETY: resolve_buffers bounded count by the allocated entries array.
+        let batch = unsafe { crate::slate_xtx_bridge_cs_batch_create(count as u32) };
+        if batch == 0 {
+            return Err(Error::OutOfMemory);
+        }
+        let reservations = CsReservations(batch);
+        let held = entries[..count].iter().try_for_each(|entry| {
+            let gem = state.manager.gem_handle(entry.bo.id)?;
+            // SAFETY: the memory lock keeps the wrapper allocated; hold uses get_unless_zero.
+            status(unsafe { crate::slate_xtx_bridge_cs_batch_hold(batch, gem) })
+        });
+        // Even a partial list drops its last GEM references outside the memory mutex.
+        Ok((entries, count, reservations, held))
+    }).ok_or(Error::NoDevice)??;
+    held?;
+    // dma-buf attachment callbacks can take the memory mutex with dma_resv already held.
+    // SAFETY: the batch owns the resolved objects and has not been locked before.
+    status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, cs::GANG_SIZE as u32) })?;
+    for (i, entry) in entries[..count].iter().enumerate() {
+        let mut raw = 0;
+        let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
+        // SAFETY: every entry is referenced and its reservation is locked.
+        status(unsafe { crate::slate_xtx_bridge_cs_batch_input(reservations.0, i as u32, explicit as u32, &mut raw) })?;
+        if raw != 0 {
+            let fence = FenceHold::adopt(&sync, raw)?;
+            let dep = syncobj::foreign_dependency(&mut sync, fence, cookie)?;
+            cs::keep_foreign(&mut sync, &mut parsed, &mut bufs, dep)?;
+        }
+    }
+    let entries = &mut entries[..count];
+    let leader = with_memory(index, |state| -> Result<Option<FenceHold>> {
+        let reservation = cs::prepare_resolved_buffers(
+            &mut state.manager, &mut state.bridge, &mut state.fences,
+            FileId(file), &parsed, entries, prepared,
         )?;
-
         let video = cs::prepare_video(&state.manager, &mut state.bridge, FileId(file), &parsed, &mut bufs, prepared);
         if let Err(error) = video {
             state.manager.release(reservation);
@@ -497,13 +533,13 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
             log_boot_cp_ibs(index, state, FileId(file), &bufs.ibs[..parsed.num_ibs]);
         }
 
-        let submitted = plan_and_push(index, &caller, &parsed, &mut bufs, prepared, plan, &mut state.fences);
+        let submitted = plan_and_push(index, &caller, &parsed, &mut bufs, prepared, plan, &mut state.fences, &reservations);
         let result = submitted.and_then(|(submitted, hold)| {
             cs::attach_submit(
                 &mut state.manager,
                 &mut state.fences,
                 &reservation,
-                &mut entries[..prepared.entries],
+                entries,
                 FileId(file),
                 plan,
                 &submitted,
@@ -517,6 +553,7 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
     })
     .ok_or(Error::NoDevice)??;
 
+    drop(reservations);
     let post = &bufs.post[..parsed.num_post];
     if !post.is_empty() {
         let fence = match leader {
@@ -552,6 +589,7 @@ fn plan_and_push(
     prepared: &cs::Prepared,
     plan: &mut cs::Plan,
     fences: &mut JobFences,
+    reservations: &CsReservations,
 ) -> Result<(cs::Submitted, Option<FenceHold>)> {
     // User-queue fences on the buffers are no scheduler dependency: CS waits for them on
     // the CPU first (amdgpu_sync_resv would add them as foreign fences).
@@ -574,7 +612,14 @@ fn plan_and_push(
 
     with_device(index, |bridge, device| {
         let submitted = with_submission(bridge, device, |hw, s, sched, contexts, objects| {
-            let submitted = cs::push_submit(sched, contexts, s, hw, objects, caller, parsed, bufs, prepared, plan)?;
+            let submitted = cs::push_submit_with_fences(
+                sched, contexts, s, hw, objects, caller, parsed, bufs, prepared, plan,
+                &mut |dma, usage| {
+                    let write = usage == slate_xtx::memory::fences::Usage::Write;
+                    // SAFETY: the job owns dma; every locked reservation has a slot for this timeline.
+                    unsafe { crate::slate_xtx_bridge_cs_batch_publish(reservations.0, dma, write as u32) };
+                },
+            )?;
             // The scheduler still owns this reference while the device lock is held.
             let hold = if parsed.num_post == 0 {
                 None

@@ -19,7 +19,7 @@ use slate_xtx::device::identity::PciIdentity;
 use slate_xtx::device::ownership::NAVI31_IP_SET;
 use slate_xtx::device::probe::VbiosFacts;
 use slate_xtx::device::probe::{
-    install_interrupts, probe, remove, service_interrupts, ProbeBridge, ProbeStage, ProbedDevice,
+    install_interrupts, probe, remove, shutdown_blocks, suspend_blocks, service_interrupts, ProbeBridge, ProbeStage, ProbedDevice,
 };
 use slate_xtx::display::{DisplayOp, DisplaySetup};
 use slate_xtx::error::Error;
@@ -220,6 +220,12 @@ extern "C" {
     fn slate_xtx_bridge_ugem_create(drm: u64, cookie: u64, size: u64, id: u64, handle: *mut u64) -> i32;
     fn slate_xtx_bridge_ugem_handle_create(drm_file: u64, gem: u64, handle: *mut u32) -> i32;
     fn slate_xtx_bridge_ugem_take_creation(gem: u64);
+    fn slate_xtx_bridge_cs_batch_create(capacity: u32) -> u64;
+    fn slate_xtx_bridge_cs_batch_hold(batch: u64, gem: u64) -> i32;
+    fn slate_xtx_bridge_cs_batch_lock(batch: u64, slots: u32) -> i32;
+    fn slate_xtx_bridge_cs_batch_input(batch: u64, index: u32, explicit_sync: u32, fence: *mut u64) -> i32;
+    fn slate_xtx_bridge_cs_batch_publish(batch: u64, fence: u64, write: u32);
+    fn slate_xtx_bridge_cs_batch_free(batch: u64);
     fn slate_xtx_bridge_ugem_put(gem: u64);
     fn slate_xtx_bridge_ugem_lookup(drm_file: u64, handle: u32, id: *mut u64) -> i32;
     fn slate_xtx_bridge_ugem_mmap_offset(gem: u64, offset: *mut u64) -> i32;
@@ -1900,7 +1906,12 @@ pub unsafe extern "C" fn slate_xtx_rust_vcn_fwlog_read(
 
 #[no_mangle]
 pub extern "C" fn slate_xtx_rust_pm_suspend(cookie: u64) -> i32 {
-    power::pm_suspend(cookie)
+    power::pm_suspend(cookie, suspend_blocks)
+}
+
+#[no_mangle]
+pub extern "C" fn slate_xtx_rust_shutdown(cookie: u64, native: u32) -> i32 {
+    power::pm_suspend(cookie, |bridge, device| shutdown_blocks(bridge, device, native != 0))
 }
 
 #[no_mangle]

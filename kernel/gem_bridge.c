@@ -11,6 +11,7 @@
 
 #include <linux/dma-fence.h>
 #include <linux/mempool.h>
+#include <linux/module.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -31,6 +32,7 @@ struct slate_xtx_fence {
     struct dma_fence base;
     spinlock_t lock;
     bool pooled;
+    bool published;
 };
 
 /* Fences kept back for allocations under memory pressure; NULL before Rust sizes it. */
@@ -66,7 +68,25 @@ static void slate_xtx_fence_free_rcu(struct rcu_head *head)
 /* The default release, kfree_rcu, with the pool's elements going back to the pool. */
 static void slate_xtx_fence_release(struct dma_fence *base)
 {
+    struct slate_xtx_fence *fence = container_of(base, struct slate_xtx_fence, base);
+    bool published = fence->published;
+
     call_rcu(&base->rcu, slate_xtx_fence_free_rcu);
+    if (published)
+        module_put(THIS_MODULE);
+}
+
+/* A PRIME consumer can retain this fence after the last Slate file closes.
+ * Publication is serialized by the scheduler lock and holds a live reference.
+ * Module exit drains queued RCU callbacks before destroying the pool. */
+void slate_xtx_hold_fence_module(struct dma_fence *base)
+{
+    struct slate_xtx_fence *fence = container_of(base, struct slate_xtx_fence, base);
+
+    if (!fence->published) {
+        __module_get(THIS_MODULE);
+        fence->published = true;
+    }
 }
 
 static const struct dma_fence_ops slate_xtx_fence_ops = {

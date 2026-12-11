@@ -1163,10 +1163,12 @@ fn parse_u64(input: &str) -> Result<u64> {
 #[derive(Debug)]
 pub struct Smu13Block {
     pub manager: PowerManager,
+    /// PP_MP1_STATE_UNLOAD only during native PCI shutdown.
+    pub(crate) unload_on_suspend: bool,
 }
 
 impl Smu13Block {
-    pub const INITIAL: Smu13Block = Smu13Block { manager: PowerManager::INITIAL };
+    pub const INITIAL: Smu13Block = Smu13Block { manager: PowerManager::INITIAL, unload_on_suspend: false };
 }
 
 impl<C: PowerContext> IpBlock<C> for Smu13Block {
@@ -1199,8 +1201,11 @@ impl<C: PowerContext> IpBlock<C> for Smu13Block {
         self.manager.hw_fini(ctx, unload)
     }
 
-    fn suspend(&mut self, _ctx: &mut C) -> Result<()> {
+    fn suspend(&mut self, ctx: &mut C) -> Result<()> {
         self.manager.suspend();
+        if self.unload_on_suspend {
+            return self.manager.hw_fini(ctx, true);
+        }
         Ok(())
     }
 

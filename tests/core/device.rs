@@ -1057,7 +1057,20 @@ fn submit_cs(
 
     with_submission(bridge, bound, |hw, s, sched, contexts, objects| {
         cs::plan_submit(sched, contexts, objects, caller, &parsed, &bufs, prepared, &mut plan)?;
-        cs::push_submit(sched, contexts, s, hw, objects, caller, &parsed, &mut bufs, prepared, &plan)
+        let mut published = Vec::new();
+        let submitted = cs::push_submit_with_fences(
+            sched, contexts, s, hw, objects, caller, &parsed, &mut bufs, prepared, &plan,
+            &mut |fence, usage| published.push((fence, usage)),
+        )?;
+        use slate_xtx::memory::fences::Usage;
+        for (member, last) in submitted.members.iter().enumerate() {
+            if let Some(fence) = last.as_ref().and_then(|f| sched.dma_fence(f)) {
+                let usage = if member == plan.leader { Usage::Write } else { Usage::Read };
+                assert!(published.contains(&(fence, usage)));
+            }
+        }
+        assert_eq!(published.last().map(|(_, usage)| *usage), Some(Usage::Write));
+        Ok(submitted)
     })?
 }
 
@@ -1879,6 +1892,22 @@ fn probe_brings_the_smu_up_and_powers_video_through_it() {
     // GFX gating at late_init released GFXOFF; the kernel arms the 100 ms delay.
     assert!(bound.gfxoff.supported && bound.smu.manager.supported & features::GFXOFF != 0);
     assert!(gfxoff_delay_pending(&bound));
+}
+
+#[test]
+fn shutdown_quiesces_both_paths_and_requests_mp1_unload_only_on_the_host() {
+    use slate_xtx::device::probe::shutdown_blocks;
+    use slate_xtx::ip::smu13::PPSMC_MSG_PREPARE_MP1_FOR_UNLOAD;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for native in [false, true] {
+        let mut bridge = FakeBridge::with_image(None);
+        let (mut bound, _) = recovery_device(&mut bridge);
+        shutdown_blocks(&mut bridge, &mut bound, native).unwrap();
+        assert!(bound.ip_status.iter().all(|status| !status.hw));
+        assert_eq!(bridge.smu.sent(PPSMC_MSG_PREPARE_MP1_FOR_UNLOAD).len(), usize::from(native));
+        remove(&mut bridge, &mut bound);
+    }
 }
 
 #[test]
