@@ -35,6 +35,11 @@ fi
 state=/var/lib/slate-xtx-7900
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
+    # A Slate device that is already up gets its /dev/kfd view without a restart.
+    if [ -e /dev/slate_kfd ]; then
+        udevadm trigger --action=change /sys/devices/virtual/slate_kfd/slate_kfd || true
+        systemctl start slate-xtx-kfd.service || true
+    fi
 fi
 if [ "$built_running" = 1 ] && [ -d /run/systemd/system ] &&
    [ -x /etc/grub.d/10_linux ] && [ -x /etc/grub.d/09_slate_xtx ] &&

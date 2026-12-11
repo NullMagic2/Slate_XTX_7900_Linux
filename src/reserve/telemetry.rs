@@ -3,11 +3,14 @@
 //! Created: 2026-12-09
 //! Architecture: kernel/reserve.rs takes a Snapshot under the memory lock and the pool
 //! lock, so one read sees one consistent ledger even while a reset changes it, and
-//! formats it here. Attribute numbers are mirrored in kernel/reserve_bridge.c.
+//! formats it here. Attribute numbers are mirrored in kernel/reserve_bridge.c. The
+//! mem_info_* files are amdgpu's (amdgpu_ttm.c amdgpu_mem_info_*_show): totals and usage
+//! in bytes, which tools read to size a card's VRAM.
 
 use core::fmt::{self, Write};
 use core::ops::DerefMut;
 
+use crate::memory::vm_fault::MemoryInfo;
 use crate::reserve::floor::KernelFloor;
 use crate::reserve::ledger::{Client, Ledger, LedgerTotals, MIB};
 use crate::reserve::pool::{ReserveStats, ReserveUse, PAGES_PER_MIB};
@@ -27,10 +30,16 @@ pub enum Attribute {
     ProtectedTotalMb,
     ReserveClients,
     VramMoves,
+    MemInfoVramTotal,
+    MemInfoVramUsed,
+    MemInfoVisVramTotal,
+    MemInfoVisVramUsed,
+    MemInfoGttTotal,
+    MemInfoGttUsed,
 }
 
 /// Number of attributes.
-pub const ATTRIBUTE_COUNT: usize = 11;
+pub const ATTRIBUTE_COUNT: usize = 17;
 
 impl Attribute {
     pub const ALL: [Attribute; ATTRIBUTE_COUNT] = [
@@ -45,6 +54,12 @@ impl Attribute {
         Attribute::ProtectedTotalMb,
         Attribute::ReserveClients,
         Attribute::VramMoves,
+        Attribute::MemInfoVramTotal,
+        Attribute::MemInfoVramUsed,
+        Attribute::MemInfoVisVramTotal,
+        Attribute::MemInfoVisVramUsed,
+        Attribute::MemInfoGttTotal,
+        Attribute::MemInfoGttUsed,
     ];
 
     pub fn from_index(index: u32) -> Option<Attribute> {
@@ -65,6 +80,12 @@ impl Attribute {
             Attribute::ProtectedTotalMb => "protected_total_mb",
             Attribute::ReserveClients => "reserve_clients",
             Attribute::VramMoves => "vram_moves",
+            Attribute::MemInfoVramTotal => "mem_info_vram_total",
+            Attribute::MemInfoVramUsed => "mem_info_vram_used",
+            Attribute::MemInfoVisVramTotal => "mem_info_vis_vram_total",
+            Attribute::MemInfoVisVramUsed => "mem_info_vis_vram_used",
+            Attribute::MemInfoGttTotal => "mem_info_gtt_total",
+            Attribute::MemInfoGttUsed => "mem_info_gtt_used",
         }
     }
 }
@@ -76,6 +97,8 @@ pub struct Snapshot {
     pub totals: LedgerTotals,
     pub floor: KernelFloor,
     pub moves: MoveStats,
+    /// amdgpu's memory figures, in bytes.
+    pub memory: MemoryInfo,
     pub under_pressure: bool,
     /// Reserved fence objects and how many of them are free now.
     pub fences_reserved: u64,
@@ -147,6 +170,12 @@ pub fn write_attribute<W: Write + ?Sized>(out: &mut W, attribute: Attribute, sna
             writeln!(out, "pressure_events {}", moves.pressure_events)?;
             writeln!(out, "under_pressure {}", snapshot.under_pressure as u32)
         }
+        Attribute::MemInfoVramTotal => writeln!(out, "{}", snapshot.memory.vram_total),
+        Attribute::MemInfoVramUsed => writeln!(out, "{}", snapshot.memory.vram_used),
+        Attribute::MemInfoVisVramTotal => writeln!(out, "{}", snapshot.memory.visible_total),
+        Attribute::MemInfoVisVramUsed => writeln!(out, "{}", snapshot.memory.visible_used),
+        Attribute::MemInfoGttTotal => writeln!(out, "{}", snapshot.memory.gtt_total),
+        Attribute::MemInfoGttUsed => writeln!(out, "{}", snapshot.memory.gtt_used),
     }
 }
 

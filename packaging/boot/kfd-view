@@ -1,0 +1,34 @@
+#!/bin/sh
+# Module: packaging.boot.kfd_view
+# Purpose: Show Slate's KFD device and topology at the standard kfd paths while amdgpu
+# holds the kfd name for another GPU.
+# Created: 2026-12-11
+# Architecture: Linux has one kfd device and class, which amdgpu registers whenever it
+# loads (its module init fails without them), so Slate registers slate_kfd beside it.
+# ROCm programs only read /dev/kfd and /sys/devices/virtual/kfd/kfd. This binds Slate's
+# device and topology over those two paths for the whole system; amdgpu keeps driving
+# the other GPU's display, GL, Vulkan and video. slate-xtx-kfd.service runs it.
+# Usage: kfd-view start|stop
+set -eu
+device=/dev/slate_kfd
+topology=/sys/devices/virtual/slate_kfd/slate_kfd
+shown_device=/dev/kfd
+shown_topology=/sys/devices/virtual/kfd/kfd
+
+case "${1:-}" in
+    start)
+        # Without amdgpu's kfd, Slate holds the standard name itself.
+        [ -e "$device" ] && [ -d "$topology" ] || exit 0
+        [ -e "$shown_device" ] && [ -d "$shown_topology" ] || exit 0
+        mountpoint -q "$shown_topology" || mount --bind "$topology" "$shown_topology"
+        mountpoint -q "$shown_device" || mount --bind "$device" "$shown_device"
+        ;;
+    stop)
+        ! mountpoint -q "$shown_device" || umount "$shown_device"
+        ! mountpoint -q "$shown_topology" || umount "$shown_topology"
+        ;;
+    *)
+        echo "usage: kfd-view start|stop" >&2
+        exit 2
+        ;;
+esac

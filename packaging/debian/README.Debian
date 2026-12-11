@@ -37,7 +37,12 @@ suspend when disconnected and idle. The module options are stored in
 
 ROCm
 ----
-When amdgpu holds /dev/kfd for another GPU, Slate uses /dev/slate_kfd.
-Run ROCm programs inside a private mount namespace with the supplied launcher.
+amdgpu registers /dev/kfd whenever it loads, also for an integrated GPU, so beside
+it Slate registers /dev/slate_kfd. slate-xtx-kfd.service then shows Slate's device
+and topology at /dev/kfd and /sys/devices/virtual/kfd/kfd for the whole system, so
+ROCm programs find the XTX. amdgpu keeps driving the other GPU's display, OpenGL,
+Vulkan and video; only its compute device is hidden. Boot with slate.kfd=amdgpu to
+leave amdgpu's compute device in place, and run programs for the XTX through the
+slate-xtx-rocm launcher instead.
 
   sudo slate-xtx-rocm rocminfo

@@ -205,6 +205,12 @@ enum slate_xtx_reserve_attribute {
     SLATE_XTX_PROTECTED_TOTAL_MB,
     SLATE_XTX_RESERVE_CLIENTS,
     SLATE_XTX_VRAM_MOVES,
+    SLATE_XTX_MEM_INFO_VRAM_TOTAL,
+    SLATE_XTX_MEM_INFO_VRAM_USED,
+    SLATE_XTX_MEM_INFO_VIS_VRAM_TOTAL,
+    SLATE_XTX_MEM_INFO_VIS_VRAM_USED,
+    SLATE_XTX_MEM_INFO_GTT_TOTAL,
+    SLATE_XTX_MEM_INFO_GTT_USED,
 };
 
 struct slate_xtx_reserve_attr {
@@ -261,6 +267,12 @@ SLATE_XTX_RESERVE_RO(app_reserved_mb, SLATE_XTX_APP_RESERVED_MB);
 SLATE_XTX_RESERVE_RO(protected_total_mb, SLATE_XTX_PROTECTED_TOTAL_MB);
 SLATE_XTX_RESERVE_RO(reserve_clients, SLATE_XTX_RESERVE_CLIENTS);
 SLATE_XTX_RESERVE_RO(vram_moves, SLATE_XTX_VRAM_MOVES);
+SLATE_XTX_RESERVE_RO(mem_info_vram_total, SLATE_XTX_MEM_INFO_VRAM_TOTAL);
+SLATE_XTX_RESERVE_RO(mem_info_vram_used, SLATE_XTX_MEM_INFO_VRAM_USED);
+SLATE_XTX_RESERVE_RO(mem_info_vis_vram_total, SLATE_XTX_MEM_INFO_VIS_VRAM_TOTAL);
+SLATE_XTX_RESERVE_RO(mem_info_vis_vram_used, SLATE_XTX_MEM_INFO_VIS_VRAM_USED);
+SLATE_XTX_RESERVE_RO(mem_info_gtt_total, SLATE_XTX_MEM_INFO_GTT_TOTAL);
+SLATE_XTX_RESERVE_RO(mem_info_gtt_used, SLATE_XTX_MEM_INFO_GTT_USED);
 
 static struct attribute *slate_xtx_reserve_attrs[] = {
     &slate_xtx_attr_reserve_sysram_mb.attr.attr,
@@ -282,7 +294,23 @@ static const struct attribute_group slate_xtx_reserve_group = {
     .attrs = slate_xtx_reserve_attrs,
 };
 
+/* amdgpu's mem_info_* files, directly in the device directory where tools look for them. */
+static struct attribute *slate_xtx_mem_info_attrs[] = {
+    &slate_xtx_attr_mem_info_vram_total.attr.attr,
+    &slate_xtx_attr_mem_info_vram_used.attr.attr,
+    &slate_xtx_attr_mem_info_vis_vram_total.attr.attr,
+    &slate_xtx_attr_mem_info_vis_vram_used.attr.attr,
+    &slate_xtx_attr_mem_info_gtt_total.attr.attr,
+    &slate_xtx_attr_mem_info_gtt_used.attr.attr,
+    NULL,
+};
+
+static const struct attribute_group slate_xtx_mem_info_group = {
+    .attrs = slate_xtx_mem_info_attrs,
+};
+
 const struct attribute_group *slate_xtx_reserve_groups[] = {
     &slate_xtx_reserve_group,
+    &slate_xtx_mem_info_group,
     NULL,
 };

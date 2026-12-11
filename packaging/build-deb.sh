@@ -26,7 +26,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-1"
+deb_version="$version~$target-3"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -57,9 +57,11 @@ install -D -m 0755 packaging/boot/00-slate-xtx "$root/usr/share/initramfs-tools/
 install -D -m 0755 packaging/boot/09_slate_xtx "$root/etc/grub.d/09_slate_xtx"
 install -D -m 0755 packaging/boot/activate "$root/usr/lib/$name/activate"
 install -D -m 0755 packaging/boot/detect "$root/usr/lib/$name/detect"
+install -D -m 0755 packaging/boot/kfd-view "$root/usr/lib/$name/kfd-view"
 install -D -m 0644 packaging/boot/72-slate-xtx-desktop.rules "$root/usr/lib/udev/rules.d/72-slate-xtx-desktop.rules"
 units="$root/usr/lib/systemd/system"
 install -D -m 0644 packaging/boot/slate-xtx.service "$units/slate-xtx.service"
+install -D -m 0644 packaging/boot/slate-xtx-kfd.service "$units/slate-xtx-kfd.service"
 mkdir -p "$units/multi-user.target.wants"
 ln -s ../slate-xtx.service "$units/multi-user.target.wants/slate-xtx.service"
 doc="$root/usr/share/doc/$name"

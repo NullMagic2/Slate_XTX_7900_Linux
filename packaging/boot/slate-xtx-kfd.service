@@ -1,0 +1,11 @@
+[Unit]
+Description=Show the Slate XTX compute device at /dev/kfd
+ConditionKernelCommandLine=!slate.kfd=amdgpu
+BindsTo=dev-slate_kfd.device
+After=dev-slate_kfd.device
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/slate-xtx-7900/kfd-view start
+ExecStop=/usr/lib/slate-xtx-7900/kfd-view stop
+RemainAfterExit=yes

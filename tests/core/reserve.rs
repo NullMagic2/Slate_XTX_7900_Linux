@@ -547,6 +547,14 @@ fn ioctl_and_sysfs_report_the_ledger_after_each_step() {
     assert_eq!(text(Attribute::ProtectedTotalMb, &snapshot), "20\n");
     assert_eq!(text(Attribute::KernelFloorMb, &snapshot), "2\n");
 
+    // amdgpu's mem_info_* files report bytes.
+    let memory = manager.memory_info();
+    let snapshot = Snapshot { memory, ..Snapshot::default() };
+    assert!(memory.vram_total > 0 && memory.vram_used > 0);
+    assert_eq!(text(Attribute::MemInfoVramTotal, &snapshot), format!("{}\n", memory.vram_total));
+    assert_eq!(text(Attribute::MemInfoVramUsed, &snapshot), format!("{}\n", memory.vram_used));
+    assert_eq!(text(Attribute::MemInfoGttTotal, &snapshot), format!("{}\n", memory.gtt_total));
+
     let mut clients = String::new();
     write_clients(&mut clients, manager.ledger()).unwrap();
     assert_eq!(clients.lines().nth(1).unwrap(), "77 1 1 4 0 1");
@@ -609,11 +617,14 @@ fn ioctl_layout_and_sysfs_names_match_the_bridge() {
         .sum();
     assert_eq!(bytes, RESERVE_ARGS_BYTES);
 
-    // The attribute table lists the files in the order of telemetry::Attribute.
-    let table = bridge.split("slate_xtx_reserve_attrs[] = {").nth(1).unwrap();
+    // The C attribute numbers follow telemetry::Attribute, and every file is declared
+    // with its own number and listed in a group.
+    let numbers = bridge.split("enum slate_xtx_reserve_attribute {").nth(1).unwrap();
     for (index, attribute) in Attribute::ALL.iter().enumerate() {
-        let line = table.lines().nth(index + 1).unwrap();
-        assert!(line.contains(&format!("slate_xtx_attr_{}.", attribute.name())), "{} out of order", attribute.name());
+        let number = format!("SLATE_XTX_{}", attribute.name().to_uppercase());
+        assert_eq!(numbers.lines().nth(index + 1).unwrap().trim(), format!("{number},"), "{number} out of order");
+        assert!(bridge.contains(&format!("({}, {number});", attribute.name())));
+        assert!(bridge.contains(&format!("    &slate_xtx_attr_{}.attr.attr,", attribute.name())));
     }
 
     assert!(bridge

@@ -604,6 +604,7 @@ pub fn show(cookie: u64, attribute: u32, bytes: &mut [u8]) -> i64 {
             totals: manager.reserve_totals(None).0,
             floor: *manager.floor(),
             moves: manager.throttle().stats,
+            memory: manager.memory_info(),
             under_pressure: manager.throttle().under_pressure(),
             fences_reserved: FENCE_RESERVE_OBJECTS,
             // SAFETY: a plain read of the pool's free count.

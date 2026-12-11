@@ -738,26 +738,72 @@ static int slate_dm_atomic_check(struct drm_device *drm, struct drm_atomic_state
     return error;
 }
 
-/* The page-flip or vblank event of one CRTC: armed for the flip interrupt when a
- * surface was flipped on a running CRTC, sent at once otherwise. */
-static void slate_dm_arm_event(struct slate_dm *dm, struct drm_crtc *base, struct drm_crtc_state *state,
-                               bool flipped)
+/* prepare_flip_isr: hands the commit's event to the flip interrupt. As in
+ * amdgpu_dm_commit_planes this happens before DC programs the flip, because the
+ * interrupt can arrive as soon as the new address is written; an event armed afterwards
+ * could miss its interrupt and would never be sent. */
+static bool slate_dm_arm_flip(struct slate_dm *dm, struct drm_crtc *base, struct drm_crtc_state *state)
 {
     struct slate_dm_crtc *crtc = to_slate_crtc(base);
+    unsigned long flags;
+
+    if (!state->event || !state->active || dm->lost || drm_atomic_crtc_needs_modeset(state))
+        return false;
+
+    if (drm_crtc_vblank_get(base) != 0)
+        return false;
+
+    spin_lock_irqsave(&dm->drm->event_lock, flags);
+
+    /* The flip before this one never saw its interrupt: its event goes out now, and
+     * its vblank reference serves this flip. */
+    if (drm_WARN_ON_ONCE(dm->drm, crtc->flip_pending)) {
+        if (crtc->event)
+            drm_crtc_send_vblank_event(base, crtc->event);
+        drm_crtc_vblank_put(base);
+    }
+
+    crtc->event = state->event;
+    crtc->flip_pending = true;
+    state->event = NULL;
+    spin_unlock_irqrestore(&dm->drm->event_lock, flags);
+
+    return true;
+}
+
+/* DC flipped nothing, so no flip interrupt will come for the armed event: send it. */
+static void slate_dm_disarm_flip(struct slate_dm *dm, struct drm_crtc *base)
+{
+    struct slate_dm_crtc *crtc = to_slate_crtc(base);
+    unsigned long flags;
+
+    spin_lock_irqsave(&dm->drm->event_lock, flags);
+
+    if (crtc->flip_pending) {
+        crtc->flip_pending = false;
+
+        if (crtc->event) {
+            drm_crtc_send_vblank_event(base, crtc->event);
+            crtc->event = NULL;
+        }
+
+        drm_crtc_vblank_put(base);
+    }
+
+    spin_unlock_irqrestore(&dm->drm->event_lock, flags);
+}
+
+/* An event no flip interrupt was armed for (a modeset, a disabled CRTC, a commit
+ * without surfaces) is sent at once, as at the end of amdgpu_dm_atomic_commit_tail. */
+static void slate_dm_send_event(struct slate_dm *dm, struct drm_crtc *base, struct drm_crtc_state *state)
+{
     unsigned long flags;
 
     if (!state->event)
         return;
 
     spin_lock_irqsave(&dm->drm->event_lock, flags);
-
-    if (flipped && state->active && !dm->lost && drm_crtc_vblank_get(base) == 0) {
-        crtc->event = state->event;
-        crtc->flip_pending = true;
-    } else {
-        drm_crtc_send_vblank_event(base, state->event);
-    }
-
+    drm_crtc_send_vblank_event(base, state->event);
     state->event = NULL;
     spin_unlock_irqrestore(&dm->drm->event_lock, flags);
 }
@@ -851,22 +897,23 @@ static bool slate_dm_fill_surface(struct slate_dm *dm, struct drm_plane_state *b
 }
 
 /* amdgpu_dm_commit_planes for one CRTC: every plane on it (primary and overlays, MPO),
- * in z order, through dc_update_planes_and_stream. After the state swap plane->state
- * is the new state of every plane, in the commit or not. */
-static bool slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, struct slate_dm_crtc_state *crtc_state,
+ * in z order, through dc_update_planes_and_stream, with the commit's event armed for
+ * the flip interrupt first. After the state swap plane->state is the new state of
+ * every plane, in the commit or not. */
+static void slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, struct slate_dm_crtc_state *crtc_state,
                                    bool full)
 {
     struct slate_dm_surface *surfaces;
     struct drm_plane *plane;
-    bool result;
+    bool armed;
     int count = 0;
 
     if (!crtc_state->stream)
-        return false;
+        return;
 
     surfaces = kcalloc(MAX_SURFACES, sizeof(*surfaces), GFP_KERNEL);
     if (!surfaces)
-        return false;
+        return;
 
     drm_for_each_plane_mask(plane, crtc->dev, crtc_state->base.plane_mask) {
         if (plane->type == DRM_PLANE_TYPE_CURSOR || count == MAX_SURFACES)
@@ -879,8 +926,10 @@ static bool slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, s
     if (!count) {
         dc_update_planes_and_stream(dm->dc, NULL, 0, crtc_state->stream, NULL);
         kfree(surfaces);
-        return false;
+        return;
     }
+
+    armed = slate_dm_arm_flip(dm, crtc, &crtc_state->base);
 
     {
         struct dc_surface_update updates[MAX_SURFACES];
@@ -894,16 +943,18 @@ static bool slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, s
         stream_update.stream = crtc_state->stream;
         stream_update.out_transfer_func = &crtc_state->stream->out_transfer_func;
         stream_update.gamut_remap = &crtc_state->stream->gamut_remap_matrix;
-        result = dc_update_planes_and_stream(dm->dc, updates, count, crtc_state->stream,
-                                             full && crtc_state->base.color_mgmt_changed ? &stream_update : NULL);
+        if (!dc_update_planes_and_stream(dm->dc, updates, count, crtc_state->stream,
+                                         full && crtc_state->base.color_mgmt_changed ? &stream_update : NULL) &&
+            armed)
+            slate_dm_disarm_flip(dm, crtc);
     }
 
     kfree(surfaces);
-    return result;
 }
 
 /* amdgpu_dm_atomic_commit_tail, reduced: wait out a reset, commit the validated
- * streams, program planes, arm events, cursors, then the helpers' bookkeeping. */
+ * streams, program planes with their flip events armed, cursors, send the remaining
+ * events, then the helpers' bookkeeping. */
 static void slate_dm_commit_tail(struct drm_atomic_state *state)
 {
     struct drm_device *drm = state->dev;
@@ -913,7 +964,6 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     struct drm_plane_state *old_plane, *new_plane;
     struct drm_plane *plane;
     struct drm_crtc *crtc;
-    bool flipped[SLATE_DM_MAX_CRTCS] = { false };
     int index;
 
     /* As amdgpu_dm_atomic_commit_tail: the vblank code times each CRTC from the mode set here. */
@@ -944,7 +994,6 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
 
         for_each_new_crtc_in_state(state, crtc, new_base, index) {
             struct slate_dm_crtc_state *crtc_state = to_slate_crtc_state(new_base);
-            int inst = to_slate_crtc(crtc)->otg_inst;
 
             if (!new_base->active || !crtc_state->stream)
                 continue;
@@ -953,8 +1002,7 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
             if (new_base->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(new_base))
                 slate_dm_color_update_crtc(crtc_state);
 
-            flipped[inst] = slate_dm_commit_planes(dm, crtc, crtc_state,
-                                                   dm_state->context != NULL || new_base->color_mgmt_changed);
+            slate_dm_commit_planes(dm, crtc, crtc_state, dm_state->context != NULL || new_base->color_mgmt_changed);
             slate_dm_update_vrr(dm, to_slate_crtc(crtc), crtc_state);
         }
     }
@@ -971,12 +1019,8 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
             slate_dm_cursor_update(dm, plane, old_plane);
     }
 
-    /* A modeset's first frame has no flip interrupt to wait for; its event goes now. */
-    for_each_new_crtc_in_state(state, crtc, new_base, index) {
-        bool modeset = drm_atomic_crtc_needs_modeset(new_base);
-
-        slate_dm_arm_event(dm, crtc, new_base, flipped[to_slate_crtc(crtc)->otg_inst] && !modeset);
-    }
+    for_each_new_crtc_in_state(state, crtc, new_base, index)
+        slate_dm_send_event(dm, crtc, new_base);
 
     slate_dm_commit_audio(dm, state);
     drm_atomic_helper_commit_hw_done(state);

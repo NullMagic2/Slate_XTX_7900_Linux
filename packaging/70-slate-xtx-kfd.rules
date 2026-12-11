@@ -4,5 +4,7 @@
 # Architecture: installed to /usr/lib/udev/rules.d by the package; kernel/kfd_bridge.c
 # creates the device under the kfd_name module parameter: kfd when it is free (the
 # default, auto), slate_kfd otherwise.
-SUBSYSTEM=="slate_kfd", KERNEL=="slate_kfd", GROUP="render", MODE="0660"
+# amdgpu holds the kfd name: Slate's device gets the same access as /dev/kfd, and
+# slate-xtx-kfd.service shows it at the standard paths.
+SUBSYSTEM=="slate_kfd", KERNEL=="slate_kfd", GROUP="render", MODE="0660", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="slate-xtx-kfd.service"
 SUBSYSTEM=="kfd", KERNEL=="kfd", GROUP="render", MODE="0660"
