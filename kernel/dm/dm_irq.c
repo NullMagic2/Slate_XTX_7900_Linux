@@ -13,6 +13,7 @@
  * detection runs on the display thread, never in the interrupt path.
  */
 
+#include <drm/drm_drv.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -95,7 +96,7 @@ static void slate_dm_vblank(struct slate_dm *dm, struct slate_dm_crtc *crtc)
 
     drm_crtc_handle_vblank(&crtc->base);
 
-    spin_lock_irqsave(&dm->drm->event_lock, flags);
+    spin_lock_irqsave(&crtc->stream_lock, flags);
 
     if (crtc->irq_stream && dm->freesync &&
         (crtc->vrr_params.state == VRR_STATE_ACTIVE_VARIABLE || crtc->vrr_params.state == VRR_STATE_ACTIVE_FIXED)) {
@@ -103,7 +104,7 @@ static void slate_dm_vblank(struct slate_dm *dm, struct slate_dm_crtc *crtc)
         dc_stream_adjust_vmin_vmax(dm->dc, crtc->irq_stream, &crtc->vrr_params.adjust);
     }
 
-    spin_unlock_irqrestore(&dm->drm->event_lock, flags);
+    spin_unlock_irqrestore(&crtc->stream_lock, flags);
 }
 
 /* dm_pflip_high_irq: DC latched the new address; the page flip event goes out. */
@@ -187,6 +188,78 @@ void slate_dm_irq(struct slate_dm *dm, u32 src_id, u32 context)
     }
 }
 
+/* Like amdgpu_dm's dm_restore_drm_connector_state. A monitor can return
+ * on the same port before the compositor disables the old stream. In that
+ * case even an identical mode needs a new stream for the replacement sink.
+ * Called with the modeset locks held, outside dc_lock. */
+static int slate_dm_restore_hdmi(struct slate_dm_connector *connector,
+                                 struct drm_modeset_acquire_ctx *ctx)
+{
+    struct drm_connector *base = &connector->base;
+    struct drm_crtc *crtc = base->state ? base->state->crtc : NULL;
+    struct dc_stream_state *stream;
+    struct drm_atomic_state *state;
+    struct drm_connector_state *conn_state;
+    struct drm_crtc_state *crtc_state;
+    int error;
+
+    if (!connector->sink || !crtc || !crtc->state || !crtc->state->enable || !crtc->state->active)
+        return 0;
+
+    stream = to_slate_crtc_state(crtc->state)->stream;
+    if (!stream || stream->sink == connector->sink)
+        return 0;
+
+    state = drm_atomic_state_alloc(base->dev);
+    if (!state)
+        return -ENOMEM;
+
+    state->acquire_ctx = ctx;
+    conn_state = drm_atomic_get_connector_state(state, base);
+    if (IS_ERR(conn_state)) {
+        error = PTR_ERR(conn_state);
+        goto out;
+    }
+
+    crtc_state = drm_atomic_get_crtc_state(state, crtc);
+    if (IS_ERR(crtc_state)) {
+        error = PTR_ERR(crtc_state);
+        goto out;
+    }
+
+    /* Keep the FreeSync timing shortcut from reusing the stale stream.
+     * slate_dm_atomic_check adds all affected planes on a modeset. Don't
+     * wait for fence completion on the worker that also runs GPU recovery. */
+    crtc_state->connectors_changed = true;
+    error = drm_atomic_nonblocking_commit(state);
+    if (!error)
+        dev_info_ratelimited(base->dev->dev, "%s: queued HDMI stream restore\n", base->name);
+out:
+    drm_atomic_state_put(state);
+    return error;
+}
+
+/* A powered-up HDMI receiver can toggle HPD several times before it is
+ * ready. Keep the last valid connector visible while the signal settles.
+ * All work is serialized on dm->wq, without delaying other ports or reset. */
+#define SLATE_HDMI_SETTLE_MS 1500
+
+void slate_dm_hdmi_work(struct work_struct *work)
+{
+    struct slate_dm_connector *connector = container_of(to_delayed_work(work), struct slate_dm_connector, hdmi_work);
+    struct slate_dm *dm = connector->dm;
+
+    set_bit(connector->link->link_index, &dm->hdmi_ready);
+    queue_work(dm->wq, &dm->hotplug_work);
+}
+
+static bool slate_dm_same_monitor(const struct dc_sink *a, const struct dc_sink *b)
+{
+    return a && b && a->sink_signal == b->sink_signal && a->dc_edid.length &&
+           a->dc_edid.length == b->dc_edid.length &&
+           !memcmp(a->dc_edid.raw_edid, b->dc_edid.raw_edid, a->dc_edid.length);
+}
+
 /* handle_hpd_irq and handle_hpd_rx_irq on the display thread: detect the link
  * again, update its connector and tell userspace. A short pulse only redetects
  * when DC reports the downstream port changed or the link was lost. */
@@ -198,16 +271,17 @@ void slate_dm_hotplug_work(struct work_struct *work)
 
     for (index = 0; index < SLATE_DM_MAX_LINKS; index++) {
         bool hpd = test_and_clear_bit(index, &dm->hpd_pending);
+        bool settled = test_and_clear_bit(index, &dm->hdmi_ready);
         bool rx = test_and_clear_bit(index, &dm->hpd_rx_pending);
         struct dc_link *link;
-        bool detect = hpd;
+        bool detect = hpd || settled;
 
-        if (!hpd && !rx)
+        if (!detect && !rx)
             continue;
 
         /* A short pulse on a link in MST mode usually carries sideband messages; DRM
          * handles them here, outside dc_lock, and DC's handler is not needed. */
-        link = rx && !hpd && dm->hw_ready && !dm->lost ? dc_get_link_at_index(dm->dc, index) : NULL;
+        link = rx && !detect && dm->hw_ready && !dm->lost ? dc_get_link_at_index(dm->dc, index) : NULL;
         if (link && slate_dm_mst_handle_irq(link->priv))
             continue;
 
@@ -215,7 +289,7 @@ void slate_dm_hotplug_work(struct work_struct *work)
 
         link = dm->hw_ready && !dm->lost && !dm->frozen ? dc_get_link_at_index(dm->dc, index) : NULL;
 
-        if (link && rx && !hpd) {
+        if (link && rx && !detect) {
             bool link_loss = false;
 
             detect = dc_link_handle_hpd_rx_irq(link, NULL, &link_loss, false, NULL);
@@ -224,14 +298,62 @@ void slate_dm_hotplug_work(struct work_struct *work)
                 dc_link_dp_handle_link_loss(link);
         }
 
-        if (link && detect)
+        if (link && hpd && link->priv) {
+            struct slate_dm_connector *connector = link->priv;
+
+            if (connector->base.connector_type == DRM_MODE_CONNECTOR_HDMIA &&
+                (settled || delayed_work_pending(&connector->hdmi_work))) {
+                mod_delayed_work(dm->wq, &connector->hdmi_work, msecs_to_jiffies(SLATE_HDMI_SETTLE_MS));
+                mutex_unlock(&dm->dc_lock);
+                continue;
+            }
+        }
+
+        if (link && detect) {
+            dc_exit_ips_for_hw_access(dm->dc);
             detect = dc_link_detect(link, DETECT_REASON_HPD);
+        }
 
         mutex_unlock(&dm->dc_lock);
 
         if (link && link->priv) {
-            slate_dm_connector_update(link->priv);
-            changed = true;
+            struct slate_dm_connector *connector = link->priv;
+            struct drm_connector *base = &connector->base;
+            bool hdmi = (hpd || settled) && base->connector_type == DRM_MODE_CONNECTOR_HDMIA;
+            bool same = hdmi && settled && slate_dm_same_monitor(connector->sink, link->local_sink);
+
+            if (hdmi && !settled && (!detect || (connector->sink && !link->local_sink))) {
+                dev_info_ratelimited(base->dev->dev, "%s: waiting for HDMI signal to settle\n", base->name);
+                mod_delayed_work(dm->wq, &connector->hdmi_work, msecs_to_jiffies(SLATE_HDMI_SETTLE_MS));
+                continue;
+            }
+
+            /* An unresponsive HDMI EDID can leave a partially probed sink.
+             * Keep the last good connector state until detection succeeds. */
+            if (hdmi && !detect) {
+                dev_warn_ratelimited(base->dev->dev, "%s: HDMI detection failed\n", base->name);
+                continue;
+            }
+
+            slate_dm_connector_update(connector);
+            if (hdmi) {
+                struct drm_modeset_acquire_ctx ctx;
+                struct drm_device *drm = base->dev;
+                int error;
+
+                dev_info_ratelimited(drm->dev, "%s: HDMI hotplug %s\n", base->name,
+                                     connector->sink ? "connected" : "disconnected");
+                if (connector->sink) {
+                    DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, error);
+                    error = slate_dm_restore_hdmi(connector, &ctx);
+                    DRM_MODESET_LOCK_ALL_END(drm, ctx, error);
+                    if (error) {
+                        dev_warn_ratelimited(drm->dev, "%s: HDMI restore failed (%d)\n", base->name, error);
+                        same = false;
+                    }
+                }
+            }
+            changed |= !same;
         }
     }
 

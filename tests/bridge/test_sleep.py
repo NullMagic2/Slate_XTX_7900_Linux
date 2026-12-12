@@ -53,8 +53,8 @@ struct slate_dm_connector;
 #define for_each_oldnew_crtc_in_state(s,c,x,y,i) for (i=0,c=NULL,x=&(s)->a.base,y=&(s)->b.base; i<1; ++i)
 #define to_slate_crtc_state(p) ((struct slate_dm_crtc_state *)(p))
 #define slate_dm_crtc_connector(s,c,p) ((struct slate_dm_connector *)1)
-#define slate_dm_is_freesync_video_mode(c,m) false
-#define drm_atomic_crtc_needs_modeset(s) ((s)->active_changed || (s)->mode_changed)
+#define slate_dm_is_freesync_video_mode(c,m) (*(m) == 1)
+#define drm_atomic_crtc_needs_modeset(s) ((s)->active_changed || (s)->mode_changed || (s)->connectors_changed)
 #define dc_stream_release(s) (--(s)->refs)
 #define dc_stream_retain(s) (++(s)->refs)
 #define slate_dm_create_stream(c,m,s) (&stream_obj)
@@ -95,6 +95,21 @@ int main(void) {
         copies = image;
         assert(!slate_xtx_pm_restore(&d) && woke == 2);
     }
+
+    /* Same FreeSync mode, different HDMI sink. The connector change
+     * must rebuild the active stream even when timing stays identical. */
+    struct dc_stream_state old = {1};
+    state.b.stream = &old;
+    state.b.base.active_changed = false;
+    state.b.base.active = state.a.base.active = true;
+    state.b.base.mode = state.a.base.mode = 1;
+    state.b.base.mode_changed = true;
+    assert(!slate_dm_check_streams(&dm,&state,0));
+    assert(state.b.stream == &old && old.refs == 1 && !state.b.base.mode_changed);
+    state.b.base.connectors_changed = true;
+    assert(!slate_dm_check_streams(&dm,&state,0));
+    assert(state.b.stream == &stream_obj && !old.refs && stream_obj.refs == 1);
+    dc_stream_release(state.b.stream);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

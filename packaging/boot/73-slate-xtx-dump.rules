@@ -1,1 +1,2 @@
-ACTION=="add", SUBSYSTEM=="devcoredump", KERNEL=="devcd[0-9]*", DRIVERS=="slate_xtx_7900", TAG+="systemd", ENV{SYSTEMD_WANTS}+="slate-xtx-dump@%k.service"
+# devcd is virtual. The GPU is linked via failing_device, not a parent.
+ACTION=="add", SUBSYSTEM=="devcoredump", KERNEL=="devcd[0-9]*", TEST=="failing_device/driver/module/parameters/reserved_vram_mb", TAG+="systemd", ENV{SYSTEMD_WANTS}+="slate-xtx-dump@%k.service"

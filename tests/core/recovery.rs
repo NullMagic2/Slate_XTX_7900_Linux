@@ -98,6 +98,7 @@ struct MockHw {
     wb_vram_start: u64,
     wb_vram_end: u64,
     mes_auto_ack: bool,
+    scratch_replies: std::collections::VecDeque<u32>,
     mes_ack_delay_us: u32,
     mes_pending_ack: Option<u32>,
     smu_reply: u32,
@@ -127,6 +128,7 @@ impl MockHw {
             wb_vram_start: 0,
             wb_vram_end: 0,
             mes_auto_ack: true,
+            scratch_replies: Default::default(),
             mes_ack_delay_us: 0,
             mes_pending_ack: None,
             smu_reply: SMU_RESULT_OK,
@@ -161,7 +163,7 @@ impl MockHw {
         const AFTER: u32 = 0xDEAD_BEEF;
         let scratch = resolve(&self.map, SCRATCH_REG0, 0).unwrap();
         if self.regs.get(&scratch) == Some(&BEFORE) {
-            self.regs.insert(scratch, AFTER);
+            self.regs.insert(scratch, self.scratch_replies.pop_front().unwrap_or(AFTER));
         }
         let mut offset = self.wb_vram_start;
         while offset + 4 <= self.wb_vram_end {
@@ -1122,6 +1124,8 @@ fn rc02_coredump_capture_cap_and_duplicate_suppression() {
 
     let ring = &rig.submit.gfx[0];
     write_vram32(&mut rig.hw, ring.rptr_vram, 0).unwrap();
+    let producer = ring.buf_mask + 1 - 2 * (ring.funcs.align_mask + 1);
+    write_vram32(&mut rig.hw, ring.vram_offset + u64::from(producer) * 4, 0xc002_3f00).unwrap();
     write_vram32(&mut rig.hw, ring.vram_offset + u64::from(ring.buf_mask) * 4, 0x1234_abcd).unwrap();
     write_vram32(&mut rig.hw, ring.vram_offset, 0x9876_fedc).unwrap();
     let huge_ip = "X".repeat(COREDUMP_MAX_BYTES * 2);
@@ -1131,7 +1135,8 @@ fn rc02_coredump_capture_cap_and_duplicate_suppression() {
     assert_eq!(written, COREDUMP_MAX_BYTES);
     assert!(state.active);
     assert_eq!(state.captured, 1);
-    let text = core::str::from_utf8(&oversized[..2048]).unwrap();
+    let text = core::str::from_utf8(&oversized[..written]).unwrap();
+    assert!(text.contains("0600: c0023f00"));
     assert!(text.contains("trigger: job_timeout"));
     assert!(text.contains("guilty_pid: 777"));
     assert!(text.contains("[ring]"));
@@ -1150,6 +1155,86 @@ fn rc02_coredump_capture_cap_and_duplicate_suppression() {
 }
 
 // ---- RC03, RC04, RC05: per-queue resets for GFX, Compute and SDMA
+
+#[test]
+fn gfx_fault_rebuilds_an_unresponsive_queue_and_replays_the_desktop() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (app, app_ctx, guilty) = rig.alloc_user_context(301, HW_IP_GFX);
+    let (desktop, desktop_ctx, shell) = rig.alloc_user_context(302, HW_IP_GFX);
+    let (slot, hw_seq) = rig.submit_user_job(guilty, RING_GFX0, 100);
+    rig.sched.fault_ring(&rig.submit, RING_GFX0, 0);
+    rig.submit_user_job(shell, RING_GFX0, 101);
+    let mqd = rig.hw.reserve_vram(4096, 4096).unwrap();
+    rig.submit.gfx[0].mqd_vram = mqd;
+    rig.submit.gfx[0].mqd_gpu_addr = VRAM_BASE + mqd;
+    // MES acknowledges the reset but the scratch command never executes.
+    rig.hw.scratch_replies = [0, 0xBEEF_CAFE].into();
+    let mut finished = Vec::new();
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity: guilty, is_kernel: false },
+        &mut |job| finished.push(job.error),
+    );
+    assert_eq!(outcome, Ok(ResetOutcome::QueueReset { ring: Some(RING_GFX0), reemitted: 1 }));
+    assert_eq!(finished, [Some(Error::TimedOut)]);
+    assert_eq!(rig.recovery.total_full_resets, 0);
+    assert!(rig.hw.scratch_replies.is_empty());
+    assert_eq!(rig.contexts.check_submit(app, app_ctx), Err(Error::Canceled));
+    assert_eq!(rig.contexts.check_submit(desktop, desktop_ctx), Ok(()));
+    assert_eq!(rig.contexts.counters.vram_lost, 0);
+    let replay = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+    assert_eq!(replay.entity, shell);
+    let wb = rig.fence_vram_offset(RING_GFX0);
+    write_vram32(&mut rig.hw, wb, replay.hw_seq).unwrap();
+    assert!(rig.submit.gfx[0].fence.signaled(&mut rig.hw, replay.hw_seq).unwrap());
+    assert_eq!(rig.sched.retire(&rig.submit, &mut rig.objects, &mut |job| finished.push(job.error)), 1);
+    assert_eq!(finished, [Some(Error::TimedOut), None]);
+}
+
+#[test]
+fn gfx_reset_requires_a_firmware_ack_before_touching_the_ring() {
+    use slate_xtx::ip::gfx11::Gfx11;
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_, _, entity) = rig.alloc_user_context(303, HW_IP_GFX);
+    rig.submit_user_job(entity, RING_GFX0, 100);
+    let wptr = rig.submit.gfx[0].wptr;
+    assert_ne!(wptr, 0);
+    rig.hw.mes_auto_ack = false;
+    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, |_| {}), Err(Error::TimedOut));
+    assert_eq!(rig.submit.gfx[0].wptr, wptr);
+    assert!(!rig.submit.is_ready(RING_GFX0));
+}
+
+#[test]
+fn gfx_rebuild_never_clears_an_active_queue_or_accepts_an_old_scratch_write() {
+    use slate_xtx::ip::gfx11::Gfx11;
+    use slate_xtx::regs::gc_11_0_0::CP_GFX_HQD_ACTIVE;
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let mqd = rig.hw.reserve_vram(4096, 4096).unwrap();
+    rig.submit.gfx[0].mqd_vram = mqd;
+    rig.submit.gfx[0].mqd_gpu_addr = VRAM_BASE + mqd;
+    write_vram32(&mut rig.hw, mqd, 0x12345678).unwrap();
+    rig.hw.write(CP_GFX_HQD_ACTIVE, 1).unwrap();
+    rig.hw.scratch_replies = [0].into();
+    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, |_| {}), Err(Error::Busy));
+    assert_eq!(read_vram32(&mut rig.hw, mqd), Ok(0x12345678));
+    assert!(!rig.submit.is_ready(RING_GFX0));
+
+    rig.hw.write(CP_GFX_HQD_ACTIVE, 0).unwrap();
+    rig.hw.scratch_replies = [0, 0xDEAD_BEEF].into();
+    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, |_| {}), Err(Error::TimedOut));
+    assert!(rig.hw.scratch_replies.is_empty());
+    assert!(!rig.submit.is_ready(RING_GFX0));
+}
 
 #[test]
 fn rc03_gfx_per_queue_reset_and_fw06_gate_escalation() {

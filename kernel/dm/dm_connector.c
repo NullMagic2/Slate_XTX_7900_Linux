@@ -354,6 +354,9 @@ void slate_dm_connector_update(struct slate_dm_connector *connector)
 
     mutex_lock(&drm->mode_config.mutex);
 
+    /* Atomic stream creation reads the sink under the connection lock.
+     * Keep its reference valid across a concurrent hotplug update. */
+    drm_modeset_lock(&drm->mode_config.connection_mutex, NULL);
     if (connector->sink != sink) {
         if (connector->sink)
             dc_sink_release(connector->sink);
@@ -373,6 +376,7 @@ void slate_dm_connector_update(struct slate_dm_connector *connector)
     slate_dm_set_freesync_caps(connector, edid, sink ? sink->sink_signal : SIGNAL_TYPE_NONE);
     slate_dm_cec_set_edid(connector);
     connector->base.status = sink ? connector_status_connected : connector_status_disconnected;
+    drm_modeset_unlock(&drm->mode_config.connection_mutex);
 
     mutex_unlock(&drm->mode_config.mutex);
 }
@@ -705,6 +709,7 @@ int slate_dm_connector_init(struct slate_dm *dm, struct dc_link *link, int index
     connector->dm = dm;
     connector->link = link;
     connector->audio_inst = -1;
+    INIT_DELAYED_WORK(&connector->hdmi_work, slate_dm_hdmi_work);
 
     error = drm_encoder_init(drm, &connector->encoder, &slate_dm_encoder_funcs, DRM_MODE_ENCODER_TMDS, NULL);
     if (error) {

@@ -233,24 +233,27 @@ fn ring_regs<H: Hardware>(hw: &H, eng: u32, hdp_mask: u32, hdp_engine: u32) -> R
 
 /// gfx_v11_0_ring_test_ring: a scratch register write through the ring.
 pub fn ring_test<H: Hardware + GpuMemory>(hw: &mut H, ring: &mut Ring) -> Result<()> {
+    ring_test_pattern(hw, ring, 0xDEAD_BEEF)
+}
+
+fn ring_test_pattern<H: Hardware + GpuMemory>(hw: &mut H, ring: &mut Ring, after: u32) -> Result<()> {
     const BEFORE: u32 = 0xCAFE_DEAD;
-    const AFTER: u32 = 0xDEAD_BEEF;
     let scratch = ring.regs.scratch;
 
     hw.write_dword(scratch, BEFORE)?;
     ring.alloc(5)?;
 
     if ring.funcs.ring_type == RingType::Kiq {
-        gfx11_rings::emit_wreg(ring, scratch, AFTER);
+        gfx11_rings::emit_wreg(ring, scratch, after);
     } else {
         ring.write(packet3(SET_UCONFIG_REG, 1));
         ring.write(scratch - SET_UCONFIG_REG_START);
-        ring.write(AFTER);
+        ring.write(after);
     }
     ring.commit(hw)?;
 
     for _ in 0..USEC_TIMEOUT {
-        if hw.read_dword(scratch)? == AFTER {
+        if hw.read_dword(scratch)? == after {
             return Ok(());
         }
         hw.delay_us(1);
@@ -871,14 +874,18 @@ impl Gfx11 {
             grbm_select(hw, 0, 0, 0, 0)?;
         }
 
-        let ring = &mut s.gfx[0];
+        Self::init_gfx_queue(hw, &mut s.gfx[0], restarting)
+    }
+
+    fn init_gfx_queue<H: Hardware + GpuMemory>(hw: &mut H, ring: &mut Ring, restarting: bool) -> Result<()> {
         if restarting {
             ring.restart(hw)?;
         }
         ring.wptr = 0;
         grbm_select(hw, ring.place.me, ring.place.pipe, ring.place.queue, 0)?;
-        Self::gfx_mqd_init(hw, &MqdProps::from_ring(ring))?;
-        grbm_select(hw, 0, 0, 0, 0)
+        let result = Self::gfx_mqd_init(hw, &MqdProps::from_ring(ring));
+        grbm_select(hw, 0, 0, 0, 0)?;
+        result
     }
 
     /// amdgpu_gfx_enable_kcq: through MES legacy mapping, or KIQ packets on older MES.
@@ -969,20 +976,44 @@ impl Gfx11 {
         Ok(())
     }
 
-    /// gfx_v11_0_reset_kgq through amdgpu_gfx_mes_reset_queue (RC03): MES resets the hung
-    /// legacy gfx queue by its pipe, queue, MQD and VMID (use_mmio_for_reset is false for
-    /// ME on GFX 11, and the pipe-reset re-init is off), then the ring must pass its test.
-    /// The scheduler re-emits the innocent jobs after it.
-    pub fn reset_kgq<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState, vmid: u32) -> Result<()> {
+    /// A firmware reset and the following ring test can time out independently.
+    /// Never clear a queue if MES did not acknowledge its reset and removal.
+    pub fn reset_kgq<H: Hardware + GpuMemory>(
+        hw: &mut H,
+        s: &mut SubmitState,
+        vmid: u32,
+        mut trace: impl FnMut(core::fmt::Arguments<'_>),
+    ) -> Result<()> {
         if !s.mes.sched_ready || !s.mes.enable_legacy_queue_map {
             return Err(Error::NoDevice);
         }
 
-        mes11::reset_legacy_queue(hw, s, RING_GFX0, vmid)?;
-
-        let tested = ring_test(hw, &mut s.gfx[0]);
-        s.set_ready(RING_GFX0, tested.is_ok());
-        tested
+        s.set_ready(RING_GFX0, false);
+        if let Err(error) = mes11::reset_legacy_queue(hw, s, RING_GFX0, vmid) {
+            trace(format_args!("MES graphics reset failed: {:?}", error));
+            return Err(error);
+        }
+        match ring_test(hw, &mut s.gfx[0]) {
+            Err(Error::TimedOut) => {
+                trace(format_args!("MES reset acknowledged, graphics test stalled, rebuilding queue"));
+                mes11::unmap_legacy_queue(hw, s, RING_GFX0, mes11::RESET_QUEUES, (0, 0))?;
+                let place = s.gfx[0].place;
+                grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+                let active = hw.read(gc::CP_GFX_HQD_ACTIVE);
+                grbm_select(hw, 0, 0, 0, 0)?;
+                if active? & 1 != 0 {
+                    trace(format_args!("graphics queue still active after unmap"));
+                    return Err(Error::Busy);
+                }
+                Self::init_gfx_queue(hw, &mut s.gfx[0], true)?;
+                Self::enable_kgq(hw, s)?;
+                // A delayed write from the first test cannot pass this one.
+                ring_test_pattern(hw, &mut s.gfx[0], 0xBEEF_CAFE)?;
+            }
+            result => result?,
+        }
+        s.set_ready(RING_GFX0, true);
+        Ok(())
     }
 
     /// gfx_v11_0_reset_kcq through amdgpu_gfx_mes_reset_queue_start (RC04): GFX 11 resets

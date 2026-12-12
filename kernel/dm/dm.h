@@ -72,7 +72,9 @@ struct slate_dm_crtc {
     /* Protected by drm->event_lock: the event of a flip DC accepted, sent on its IRQ. */
     struct drm_pending_vblank_event *event;
     bool flip_pending;
-    /* FreeSync state the vblank handler needs, protected by drm->event_lock. */
+    /* DRM may already hold event_lock when it reads the frame counter.
+     * Protect the programmed stream and its FreeSync state separately. */
+    spinlock_t stream_lock;
     struct mod_vrr_params vrr_params;
     struct mod_freesync_config freesync_config;
     struct dc_stream_state *irq_stream;
@@ -106,6 +108,8 @@ struct slate_dm_connector {
     struct dc_link *link;
     /* The sink detection found, with one reference held; NULL when unplugged. */
     struct dc_sink *sink;
+    /* Only physical HDMI connectors use this work, on dm->wq. */
+    struct delayed_work hdmi_work;
     struct i2c_adapter i2c;
     struct drm_dp_aux aux;
     bool i2c_registered;
@@ -213,6 +217,7 @@ struct slate_dm {
 
     /* Hotplug work: bits are link indices whose HPD or HPD RX fired. */
     struct work_struct hotplug_work;
+    unsigned long hdmi_ready;
     unsigned long hpd_pending;
     unsigned long hpd_rx_pending;
 };
@@ -270,6 +275,8 @@ void slate_dm_irq_suspend(struct slate_dm *dm);
 void slate_dm_irq_resume(struct slate_dm *dm);
 void slate_dm_hpd_init(struct slate_dm *dm);
 void slate_dm_hotplug_work(struct work_struct *work);
+void slate_dm_hdmi_work(struct work_struct *work);
+void slate_dm_set_irq_stream(struct slate_dm_crtc *crtc, struct dc_stream_state *stream);
 
 /* dm_connector.c: links, sinks and streams. */
 int slate_dm_connector_init(struct slate_dm *dm, struct dc_link *link, int index);

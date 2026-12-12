@@ -125,6 +125,10 @@ void slate_dm_hw_fini(struct slate_dm *dm)
 {
     int index;
 
+    for (index = 0; index < dm->num_connectors; index++) {
+        if (dm->connectors[index])
+            cancel_delayed_work_sync(&dm->connectors[index]->hdmi_work);
+    }
     cancel_work_sync(&dm->hotplug_work);
     slate_dm_audio_fini(dm);
     /* MST managers talk through DC's AUX engines; they stop while DC is still up. */
@@ -135,6 +139,11 @@ void slate_dm_hw_fini(struct slate_dm *dm)
         slate_dm_irq_suspend(dm);
 
     dm->hw_ready = false;
+
+    for (index = 0; index < dm->num_crtcs; index++) {
+        if (dm->crtcs[index])
+            slate_dm_set_irq_stream(dm->crtcs[index], NULL);
+    }
 
     for (index = 0; index < dm->num_connectors; index++) {
         struct slate_dm_connector *connector = dm->connectors[index];
@@ -414,18 +423,23 @@ static int slate_dm_crtc_atomic_check(struct drm_crtc *crtc, struct drm_crtc_sta
 static bool slate_dm_crtc_scanout_position(struct drm_crtc *crtc, bool in_vblank_irq, int *vpos, int *hpos,
                                            ktime_t *stime, ktime_t *etime, const struct drm_display_mode *mode)
 {
-    struct slate_dm_crtc_state *state = to_slate_crtc_state(crtc->state);
+    struct slate_dm_crtc *display = to_slate_crtc(crtc);
     u32 v_blank_start, v_blank_end, h_position, v_position;
+    unsigned long flags;
+    bool valid;
 
+    spin_lock_irqsave(&display->stream_lock, flags);
     if (stime)
         *stime = ktime_get();
 
-    if (!state->stream ||
-        !dc_stream_get_scanoutpos(state->stream, &v_blank_start, &v_blank_end, &h_position, &v_position))
-        return false;
-
+    valid = display->irq_stream &&
+            dc_stream_get_scanoutpos(display->irq_stream, &v_blank_start, &v_blank_end, &h_position, &v_position);
     if (etime)
         *etime = ktime_get();
+    spin_unlock_irqrestore(&display->stream_lock, flags);
+
+    if (!valid)
+        return false;
 
     *vpos = v_position;
     *hpos = h_position;
@@ -856,7 +870,7 @@ static void slate_dm_update_vrr(struct slate_dm *dm, struct slate_dm_crtc *crtc,
     if (!state->stream || !dm->freesync || !state->stream->timing.h_total || !state->stream->timing.v_total)
         return;
 
-    spin_lock_irqsave(&dm->drm->event_lock, flags);
+    spin_lock_irqsave(&crtc->stream_lock, flags);
     params = crtc->vrr_params;
     mod_freesync_build_vrr_params(dm->freesync, state->stream, &state->freesync_config, &params);
     mod_freesync_build_vrr_infopacket(dm->freesync, state->stream, &params, PACKET_TYPE_VRR, TRANSFER_FUNC_UNKNOWN,
@@ -871,9 +885,8 @@ static void slate_dm_update_vrr(struct slate_dm *dm, struct slate_dm_crtc *crtc,
     state->stream->vtem_infopacket = vtem;
     crtc->vrr_params = params;
     crtc->freesync_config = state->freesync_config;
-    crtc->irq_stream = state->stream;
     state->stream->vrr_infopacket = packet;
-    spin_unlock_irqrestore(&dm->drm->event_lock, flags);
+    spin_unlock_irqrestore(&crtc->stream_lock, flags);
 
     dc_stream_adjust_vmin_vmax(dm->dc, state->stream, &params.adjust);
 }
@@ -1009,15 +1022,19 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
 
     /* As amdgpu_dm_atomic_commit_tail: the vblank code times each CRTC from the mode set here. */
     drm_atomic_helper_update_legacy_modeset_state(drm, state);
-    drm_atomic_helper_calc_timestamping_constants(state);
 
     slate_dm_mst_wait_for_dependencies(state);
     wait_event(dm->thaw, !dm->frozen);
 
     for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
-        if (old_base->active && (!new_base->active || drm_atomic_crtc_needs_modeset(new_base)))
+        if (old_base->active && (!new_base->active || drm_atomic_crtc_needs_modeset(new_base))) {
             drm_crtc_vblank_off(crtc);
+            slate_dm_set_irq_stream(to_slate_crtc(crtc), NULL);
+        }
     }
+
+    /* Finish sampling the outgoing mode before switching timing constants. */
+    drm_atomic_helper_calc_timestamping_constants(state);
 
     mutex_lock(&dm->dc_lock);
 
@@ -1063,8 +1080,11 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     mutex_unlock(&dm->dc_lock);
 
     for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
-        if (new_base->active && (!old_base->active || drm_atomic_crtc_needs_modeset(new_base)))
+        if (new_base->active && (!old_base->active || drm_atomic_crtc_needs_modeset(new_base))) {
+            if (committed && !dm->lost && dm->hw_ready)
+                slate_dm_set_irq_stream(to_slate_crtc(crtc), to_slate_crtc_state(new_base)->stream);
             drm_crtc_vblank_on(crtc);
+        }
     }
 
     for_each_oldnew_plane_in_state(state, plane, old_plane, new_plane, index) {
@@ -1116,6 +1136,7 @@ static int slate_dm_crtc_init(struct slate_dm *dm, int index)
 
     crtc->dm = dm;
     crtc->otg_inst = index;
+    spin_lock_init(&crtc->stream_lock);
 
     error = drm_crtc_init_with_planes(dm->drm, &crtc->base, primary, cursor, &slate_dm_crtc_funcs, NULL);
     if (error) {

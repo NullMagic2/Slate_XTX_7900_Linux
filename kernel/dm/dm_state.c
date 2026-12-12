@@ -117,6 +117,7 @@ static void slate_dm_crtc_destroy_state(struct drm_crtc *crtc, struct drm_crtc_s
 
 static void slate_dm_crtc_destroy(struct drm_crtc *crtc)
 {
+    slate_dm_set_irq_stream(to_slate_crtc(crtc), NULL);
     drm_crtc_cleanup(crtc);
     kfree(to_slate_crtc(crtc));
 }
@@ -148,15 +149,38 @@ static void slate_dm_crtc_disable_vblank(struct drm_crtc *crtc)
     slate_dm_crtc_set_vblank(crtc, false);
 }
 
-/* dm_vblank_get_counter: the OTG's frame counter, once the CRTC has a stream. */
-static u32 slate_dm_crtc_get_vblank_counter(struct drm_crtc *crtc)
+/* Atomic state is swapped before commit_tail. Keep the hardware stream alive
+ * independently through the final drm_crtc_vblank_off sample, as amdgpu_dm
+ * does with dm_irq_params.stream. Never release DC objects under a spinlock. */
+void slate_dm_set_irq_stream(struct slate_dm_crtc *crtc, struct dc_stream_state *stream)
 {
-    struct slate_dm_crtc_state *state = to_slate_crtc_state(crtc->state);
+    struct dc_stream_state *old;
+    unsigned long flags;
 
-    if (!state->stream)
-        return 0;
+    if (stream)
+        dc_stream_retain(stream);
 
-    return dc_stream_get_vblank_counter(state->stream);
+    spin_lock_irqsave(&crtc->stream_lock, flags);
+    old = crtc->irq_stream;
+    crtc->irq_stream = stream;
+    spin_unlock_irqrestore(&crtc->stream_lock, flags);
+
+    if (old)
+        dc_stream_release(old);
+}
+
+static u32 slate_dm_crtc_get_vblank_counter(struct drm_crtc *base)
+{
+    struct slate_dm_crtc *crtc = to_slate_crtc(base);
+    unsigned long flags;
+    u32 count = 0;
+
+    spin_lock_irqsave(&crtc->stream_lock, flags);
+    if (crtc->irq_stream)
+        count = dc_stream_get_vblank_counter(crtc->irq_stream);
+    spin_unlock_irqrestore(&crtc->stream_lock, flags);
+
+    return count;
 }
 
 const struct drm_crtc_funcs slate_dm_crtc_funcs = {

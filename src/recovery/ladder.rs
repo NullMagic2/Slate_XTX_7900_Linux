@@ -654,7 +654,7 @@ where
 
     let reset_res = match ring_type {
         RingType::Gfx if ring_id == RING_GFX0 => {
-            Gfx11::reset_kgq(hw, s, guilty_slot.map_or(0, |slot| sched.job_vmid(slot)))
+            Gfx11::reset_kgq(hw, s, guilty_slot.map_or(0, |slot| sched.job_vmid(slot)), |msg| ops.trace(msg))
         }
         RingType::Compute if (RING_COMPUTE0..RING_KIQ).contains(&ring_id) => {
             reset_mes_compute(hw, s, sched, objects, ops, ring_id, done)

@@ -219,10 +219,15 @@ fn write_ring_section<H: Hardware + GpuMemory + ?Sized>(
     }
 
     let _ = writeln!(out, "dwords:");
-    // A stopped consumer may be waiting for the previous frame's fence.
-    // Include the producer side of the read pointer, including across wrap.
-    let count = RING_DUMP_DWORDS.min(ring.buf_mask + 1);
-    let start = rptr.wrapping_sub(count / 2) & ring.buf_mask;
+    // GFX advances in 256-dword frames. With two jobs outstanding, a
+    // 64-word lookback can contain only padding and miss both IB headers.
+    let lookback = if ring_id == crate::submit::state::RING_GFX0 {
+        (ring.funcs.align_mask + 1) * crate::submit::sched::HW_SUBMISSION as u32
+    } else {
+        RING_DUMP_DWORDS / 2
+    };
+    let count = (lookback + RING_DUMP_DWORDS / 2).min(ring.buf_mask + 1);
+    let start = rptr.wrapping_sub(lookback) & ring.buf_mask;
     for step in 0..count {
         let index = (start + step) & ring.buf_mask;
         let word = read_vram32(hw, ring.vram_offset + index as u64 * 4).unwrap_or(0);

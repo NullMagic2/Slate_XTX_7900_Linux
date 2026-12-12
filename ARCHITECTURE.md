@@ -134,6 +134,13 @@ its VMID matches. The failed job and its queued work get error fences.
 The scheduler skips replay of work with a recorded memory fault and tracks
 every remaining job until replay succeeds or full reset cancels it.
 
+When MES acknowledges a GFX reset but the scratch write times out, Slate
+tries one queue rebuild before Mode1. It waits for MES to unmap the queue
+and checks that the hardware queue is inactive before clearing any pointers.
+The rebuilt queue must write a different scratch value before the scheduler
+can replay other clients' work. A missing acknowledgement, an active queue
+or a second failed test still requires full recovery.
+
 After a successful GFX queue reset, a context can submit fresh work if the
 stall had no associated command or memory fault and its VRAM survived.
 It can recover again after 60 successful job retirements or one minute,
