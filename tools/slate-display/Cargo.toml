@@ -1,0 +1,21 @@
+[package]
+name = "slate-display"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace]
+
+[dependencies]
+hex-toolkit = "=0.5.0"
+serde_json = "1.0"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+opt-level = 2
+
+[lints.rust]
+unsafe_code = "deny"

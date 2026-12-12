@@ -1,0 +1,2 @@
+# Format the standalone HexTk crate with the Rust 2024 defaults.
+edition = "2024"

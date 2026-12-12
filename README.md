@@ -52,6 +52,17 @@ To restore the original boot menu, run `sudo apt remove slate-xtx-7900`
 and reboot. See the [package guide](packaging/debian/README.Debian) for
 verification commands.
 
+## Slate Display for GNOME
+
+[Slate Display](tools/slate-display/) is an optional HexTk application. It
+detects monitors, previews brightness, contrast, gamma and RGB adjustments,
+and saves named color presets. Its Super+P picker can mirror or extend
+the desktop, or use a single screen. Unconfirmed changes revert after
+15 seconds.
+
+The panel builds separately from the driver. See the [panel guide](tools/slate-display/README.md)
+for dependencies and instructions to enable or restore the keyboard shortcut.
+
 ## Adjust protected VRAM
 
 With Slate bound, `sudo slate-xtx-ctl set-reserved 512` applies 512 MiB
@@ -100,6 +111,7 @@ kernel can have `CONFIG_RUST` disabled.
 | [Kernel integration](kernel/) | Rust kernel entry points, C bindings to Linux and the vendored AMD Display Core |
 | [Model tests](tests/core/) | Simulated hardware, fault injection and regression tests |
 | [Hardware tests](tests/gpu/) | Device checks and HIP probes for correctness, FP32 throughput and VRAM copy bandwidth |
+| [Rendering tests](tests/gpu/rendering/) | Compare windowed OpenGL performance, frame pacing and offscreen latency on Slate and amdgpu |
 | [Tools](tools/) | Register generators, driver inspection and a launcher for using ROCm with Slate |
 
 See the [architecture guide](ARCHITECTURE.md) for the division of work

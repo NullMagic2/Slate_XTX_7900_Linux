@@ -1,0 +1,21 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Slate Display
+GenericName=Display Color Settings
+Comment=Adjust brightness, contrast, gamma and color profiles
+Comment[pt_BR]=Ajuste o brilho, o contraste, a gama e os perfis de cor
+Exec=slate-display
+Icon=io.github.NullMagic2.SlateDisplay
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=Slate;Display;Color;RGB;Gamma;Brightness;Contrast;Monitor;
+StartupNotify=false
+StartupWMClass=slate-display
+GenericName[es]=Configuración del color de pantalla
+GenericName[el]=Ρυθμίσεις χρωμάτων οθόνης
+GenericName[pt_BR]=Configurações de cor da tela
+GenericName[pt_PT]=Definições de cor do ecrã
+Comment[pt_PT]=Ajuste o brilho, o contraste, a gama e os perfis de cor
+Comment[es]=Ajusta el brillo, el contraste, la gamma y los perfiles de color
+Comment[el]=Ρυθμίστε τη φωτεινότητα, την αντίθεση, το γάμμα και τα προφίλ χρώματος

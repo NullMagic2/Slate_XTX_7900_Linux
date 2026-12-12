@@ -1,0 +1,300 @@
+#!/usr/bin/python3
+"""User-session color adjustments for Slate Display. Run as a child of the HexTk panel."""
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import select
+import sys
+import time
+
+from gi.repository import Gio, GLib
+from projection import Layout, Projection
+
+BUS = "org.gnome.Mutter.DisplayConfig"
+PATH = "/org/gnome/Mutter/DisplayConfig"
+KEYS = ("brightness", "contrast", "gamma", "red", "green", "blue")
+DEFAULTS = dict(zip(KEYS, (100, 100, 1, 100, 100, 100)))
+LIMITS = ((20, 120), (50, 150), (0.5, 2), (0, 125), (0, 125), (0, 125))
+PREVIEW_SECONDS = 17
+
+
+def validate(values):
+    if not isinstance(values, dict) or values.keys() != DEFAULTS.keys():
+        raise ValueError("Expected six color settings.")
+    for key, (lo, hi) in zip(KEYS, LIMITS):
+        value = values[key]
+        if type(value) not in (int, float) or not lo <= value <= hi:
+            raise ValueError(f"{key.capitalize()} must be between {lo} and {hi}.")
+    if max(values[k] for k in KEYS[3:]) < 10:
+        raise ValueError("Keep at least one color channel at 10% or higher for visibility.")
+    return values
+
+
+def curves(base, settings):
+    """Compose the controls with the original calibration, never a preceding preview."""
+    validate(settings)
+    if settings == DEFAULTS:
+        return base
+    result = []
+    for key, channel in zip(KEYS[3:], base):
+        end = len(channel) - 1
+        scale = settings["brightness"] * settings[key] / 10000
+        ramp = []
+        for i in range(end + 1):
+            x = (i / end - .5) * settings["contrast"] / 100 + .5
+            x = min(1, max(0, x)) ** (1 / settings["gamma"])
+            pos = min(1, x * scale) * end
+            lo = math.floor(pos)
+            a, b = channel[lo], channel[min(end, lo + 1)]
+            ramp.append(round(a + (b - a) * (pos - lo)))
+        result.append(ramp)
+    return result
+
+
+class Mutter:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.dirty = False
+        self.bus.signal_subscribe(BUS, BUS, "MonitorsChanged", PATH, None,
+                                  Gio.DBusSignalFlags.NONE, self.monitors_changed)
+
+    def monitors_changed(self, *_):
+        self.dirty = True
+
+    def changed(self):
+        # Dispatch only pending D-Bus notifications. No repeated gamma reads.
+        context = GLib.MainContext.default()
+        while context.pending():
+            context.iteration(False)
+        dirty, self.dirty = self.dirty, False
+        return dirty
+
+    def call(self, method, args=None):
+        return self.bus.call_sync(BUS, PATH, BUS, method, args, None,
+                                  Gio.DBusCallFlags.NONE, 8000 if method == "ApplyMonitorsConfig" else 2000, None).unpack()
+
+    def outputs(self):
+        serial, rows, outputs, modes, _, _ = self.call("GetResources")
+        state, monitors, _, _ = self.call("GetCurrentState")
+        if state != serial:
+            self.dirty = True
+            raise RuntimeError("Monitor layout changed. Reopen the panel.")
+        hdr = {spec[0] for spec, _, props in monitors if props.get("color-mode", 0) == 1}
+        modes = {mode[0]: mode for mode in modes}
+        scanout = {row[0]: row[6] for row in rows}
+        connected = {spec[0]: spec for spec, _, _ in monitors}
+        for _, _, crtc, _, plug, _, _, props in outputs:
+            if plug not in connected:
+                continue
+            identity = [plug, props.get("vendor"), props.get("product"), props.get("serial")]
+            key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:20]
+            name = props.get("product") or connected[plug][2] or props.get("display-name") or plug
+            if crtc < 0 or scanout.get(crtc) not in modes:
+                yield dict(id=key, name=name, description=plug,
+                           reason="Display disabled", available=False), None
+                continue
+            _, _, width, height, hz, _ = modes[scanout[crtc]]
+            reason = ""
+            if plug in hdr:
+                reason = "Switch the monitor to SDR before adjusting colors."
+            elif sum(out[2] == crtc for out in outputs) > 1:
+                reason = "Separate mirrored displays before adjusting colors."
+            yield dict(id=key, name=name, description=f"{plug} · {width} × {height} · {hz:g} Hz",
+                       reason=reason, available=not reason), (serial, crtc)
+
+    def read(self, target):
+        rgb = list(self.call("GetCrtcGamma", GLib.Variant("(uu)", target)))
+        if len(rgb[0]) < 2 or len({len(ch) for ch in rgb}) != 1:
+            raise RuntimeError("This display has no editable gamma table.")
+        return rgb
+
+    def write(self, target, rgb):
+        self.call("SetCrtcGamma", GLib.Variant("(uuaqaqaq)", (*target, *rgb)))
+
+
+class Backend:
+    def __init__(self, display, folder):
+        self.display = display
+        self.folder = folder
+        self.pending = None
+        self.deadline = None
+
+    def list_displays(self):
+        result = []
+        for item, target in self.display.outputs():
+            if item["available"]:
+                try:
+                    self.display.read(target)
+                except (GLib.Error, RuntimeError) as exc:
+                    item.update(available=False, reason=str(exc))
+            result.append(item)
+        return result
+
+    def lookup(self, key):
+        for item, target in self.display.outputs():
+            if key == item["id"]:
+                if not item["available"]:
+                    raise RuntimeError(item["reason"])
+                return target
+        raise RuntimeError("The selected display is no longer connected.")
+
+    def calibration(self, key, live):
+        # Ignore stale state if GNOME, Night Light or another tool took over.
+        try:
+            state = json.loads((self.folder / key).read_text())
+            base = state["base"]
+            if (len(base) == 3 and all(len(c) == len(live[0]) for c in base)
+                    and all(type(v) is int and 0 <= v <= 65535 for c in base for v in c)
+                    and curves(base, validate(state["settings"])) == live):
+                return base, state["settings"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return live, DEFAULTS
+
+    def current(self, key):
+        return self.calibration(key, self.display.read(self.lookup(key)))[1]
+
+    def preview_lock(self):
+        if self.pending:
+            raise RuntimeError("Confirm or revert the other preview first.")
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = (self.folder / "preview.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            lock.close()
+            raise RuntimeError("Confirm or revert the other preview first.") from exc
+        return lock
+
+    def project(self, mode, selected):
+        lock = self.preview_lock()
+        try:
+            self.pending = Projection(self.display, mode, selected, lock)
+            self.pending.before.apply(self.display, self.pending.preview)
+            self.deadline = time.monotonic() + PREVIEW_SECONDS
+        except Exception:
+            if self.pending:
+                self.revert()
+            else:
+                lock.close()
+            raise
+
+    def finish_projection(self, keep):
+        pending = self.pending
+        try:
+            pending.finish(keep)
+        finally:
+            self.pending = self.deadline = None
+            pending.lock.close()
+
+    def apply(self, key, settings):
+        validate(settings)
+        lock = self.preview_lock()
+        try:
+            target = self.lookup(key)
+            old = self.display.read(target)
+            base, _ = self.calibration(key, old)
+            new = curves(base, settings)
+            self.pending = (key, old, new, base, settings, lock)
+            self.deadline = time.monotonic() + PREVIEW_SECONDS
+            if old != new:
+                self.display.write(target, new)
+                if self.display.read(target) != new:
+                    raise RuntimeError("GNOME did not retain the adjustment. Check Night Light or HDR.")
+        except Exception:
+            if self.pending:
+                self.revert()
+            else:
+                lock.close()
+            raise
+
+    def confirm(self):
+        if not self.pending or time.monotonic() >= self.deadline:
+            self.revert()
+            raise RuntimeError("The preview expired. Apply your settings again.")
+        if isinstance(self.pending, Projection):
+            return self.finish_projection(True)
+        key, _, new, base, settings, lock = self.pending
+        try:
+            if self.display.read(self.lookup(key)) != new:
+                raise RuntimeError("The desktop changed the colors during preview.")
+            path = self.folder / key
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(dict(base=base, settings=settings)))
+            temp.replace(path)
+        except Exception:
+            self.revert()
+            raise
+        self.pending = self.deadline = None
+        lock.close()
+
+    def revert(self):
+        if isinstance(self.pending, Projection):
+            return self.finish_projection(False)
+        if self.pending:
+            key, old, new, _, _, lock = self.pending
+            try:
+                target = self.lookup(key)
+                if old != new and self.display.read(target) == new:
+                    self.display.write(target, old)
+            finally:
+                self.pending = self.deadline = None
+                lock.close()
+
+    def request(self, req):
+        op = req["op"]
+        if op == "layout":
+            return Layout(self.display.call("GetCurrentState")).describe()
+        if op == "project":
+            return self.project(req["mode"], req.get("id"))
+        if op == "changed":
+            return self.display.changed()
+        if op == "list":
+            return self.list_displays()
+        if op == "current":
+            return self.current(req["id"])
+        if op == "apply":
+            return self.apply(req["id"], req["settings"])
+        if op == "confirm":
+            return self.confirm()
+        if op == "revert":
+            return self.revert()
+        raise ValueError("Unknown display command.")
+
+
+def serve(backend):
+    # The timeout and EOF rollback run independently of the UI's event loop.
+    buf = b""
+    try:
+        while True:
+            wait = None if backend.deadline is None else backend.deadline - time.monotonic()
+            if wait is not None and wait <= 0:
+                backend.revert()
+                continue
+            if b"\n" not in buf:
+                if not select.select([sys.stdin], [], [], wait)[0]:
+                    continue
+                chunk = os.read(0, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > 65536:
+                    break
+                continue
+            line, buf = buf.split(b"\n", 1)
+            try:
+                response = {"result": backend.request(json.loads(line))}
+            except GLib.Error as exc:
+                response = {"error": "GNOME display controls unavailable. " + exc.message}
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+                response = {"error": str(exc)}
+            print(json.dumps(response), flush=True)
+    finally:
+        backend.revert()
+
+
+if __name__ == "__main__":
+    serve(Backend(Mutter(), Path(GLib.get_user_runtime_dir()) / "slate-display"))

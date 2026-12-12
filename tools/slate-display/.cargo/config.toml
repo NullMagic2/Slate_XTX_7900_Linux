@@ -1,0 +1,6 @@
+# Build against the HexTk crates installed by libhextk-dev, without network access.
+[source.crates-io]
+replace-with = "hextk"
+
+[source.hextk]
+directory = "/usr/share/hextk/rust-vendor"
