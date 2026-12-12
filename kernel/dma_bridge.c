@@ -74,7 +74,18 @@ int slate_xtx_bridge_dma_copy_to(u64 handle, u64 offset, const u8 *source, u64 l
     if (!target)
         return -EINVAL;
 
-    memcpy(target, source, length);
+    if (length == sizeof(u64) && IS_ALIGNED(offset, sizeof(u64))) {
+        u64 value;
+
+        /* A polled CP write pointer must be published in one aligned store,
+         * after the ring contents, even if the GPU polls before the doorbell.
+         * Match amdgpu_ring_commit and gfx_v11_0_ring_set_wptr_gfx. */
+        memcpy(&value, source, sizeof(value));
+        mb();
+        WRITE_ONCE(*(u64 *)target, value);
+    } else {
+        memcpy(target, source, length);
+    }
     return 0;
 }
 

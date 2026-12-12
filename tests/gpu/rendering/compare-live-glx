@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Compare the same XTX through the current GNOME/Xwayland desktop on each boot.
+set -euo pipefail
+export LC_ALL=C vblank_mode=0
+if (( $# > 1 )) || [[ $# == 1 && $1 != --pacing ]]; then
+    echo "Usage: $0 [--pacing]" >&2
+    exit 2
+fi
+shopt -s nullglob
+cards=()
+for dev in /sys/bus/pci/devices/*; do
+    if [[ $(<"$dev/vendor") == 0x1002 && $(<"$dev/device") == 0x744c ]]; then
+        cards+=("$dev")
+    fi
+done
+if (( ${#cards[@]} != 1 )); then echo "Expected one Navi 31 PCI device." >&2; exit 1; fi
+card=${cards[0]}
+driver=$(basename "$(readlink -e "$card/driver")")
+addr=${card##*/}
+export DRI_PRIME=pci-${addr//[:.]/_}
+report_dir="$(dirname "$(realpath "$0")")/glx-results"
+mkdir -p "$report_dir"
+report=$(mktemp "$report_dir/${driver}-$(date +%Y%m%d-%H%M%S)-XXXXXX.txt")
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+exec > >(tee "$report") 2>&1
+echo "Report $report"
+echo "PCI $addr | driver $driver | kernel $(uname -r) | session ${XDG_SESSION_TYPE:-unknown} | boot $(cat /proc/sys/kernel/random/boot_id)"
+echo "Loaded module srcversion: $(cat "$card/driver/module/srcversion" 2>/dev/null || echo unknown)"
+for node in /sys/class/drm/card[0-9]*; do
+    [[ ${node##*/} =~ ^card[0-9]+$ ]] || continue
+    echo "${node##*/}: $(basename "$(readlink -f "$node/device")") $(basename "$(readlink -f "$node/device/driver")")"
+done
+journalctl -b --no-pager -o cat _COMM=gnome-shell --grep='selected primary|selected as primary' -n 1 || true
+for status in /sys/class/drm/card?-*/status; do
+    if [[ $(<"$status") == connected ]]; then echo "Connected: $status"; fi
+done
+glxinfo -B > "$tmp/info"
+grep -E 'direct rendering:|Accelerated:|OpenGL renderer string:|OpenGL core profile version string:' "$tmp/info"
+grep -q 'OpenGL renderer string:.*7900 XTX' "$tmp/info" || { echo "Expected a 7900 XTX renderer."; exit 1; }
+rc=0
+timeout 27s stdbuf -oL glxgears -geometry 300x300 -info > "$tmp/gears" 2>&1 || rc=$?
+grep -E 'GL_RENDERER|frames in|XIO' "$tmp/gears" || true
+if [[ $rc != 124 ]] || [[ $(grep -c ' FPS$' "$tmp/gears") -lt 4 ]]; then
+    echo "Incomplete run (exit $rc). Keep the gears window visible on the same workspace and rerun."
+    exit 1
+fi
+awk '/ FPS$/{if (++n>1) total += $(NF-1)} END {printf "Mean %.1f FPS over %d five-second intervals after warm-up\n", total/(n-1), n-1}' "$tmp/gears"
+if command -v strace >/dev/null; then
+    rc=0
+    timeout 3s strace -qq -f -T -e trace=ioctl -o "$tmp/ioctl" glxgears -geometry 300x300 > "$tmp/traced-gears" 2>&1 || rc=$?
+    [[ $rc == 124 ]] || { cat "$tmp/traced-gears"; exit 1; }
+    python3 - "$tmp/ioctl" <<'PY'
+import re, statistics, sys
+from pathlib import Path
+times = sorted(float(t) * 1e6 for t in re.findall(
+    r'DRM_IOCTL_AMDGPU_CS, [^\n]*= 0 <([0-9.]+)>', Path(sys.argv[1]).read_text()))
+if not times:
+    sys.exit("No successful AMDGPU command submissions recorded.")
+print(f"Traced CS: {len(times)} calls, median {statistics.median(times):.1f} us, p95 {times[int(len(times)*0.95)]:.1f} us")
+PY
+fi
+
+if [[ ${1:-} == --pacing ]]; then
+    cc -O2 -Wall -Wextra -Werror -fPIC -shared -o "$tmp/pacing.so" \
+        "$(dirname "$(realpath "$0")")/glx-pacing.c" -lGL -ldl
+    for mode in swap 1 4; do
+        case $mode in
+            swap) echo "Windowed gears, normal presentation" ;;
+            *) echo "Render only, up to $mode frames in flight" ;;
+        esac
+        rc=0
+        timeout 17s env LD_PRELOAD="$tmp/pacing.so" SLATE_GLX_PACING="$mode" \
+            glxgears -geometry 300x300 > "$tmp/pace" 2>&1 || rc=$?
+        cat "$tmp/pace"
+        [[ $rc == 124 ]] && grep -q "Pacing probe active (mode $mode), renderer .*7900 XTX" "$tmp/pace" && \
+            [[ $(grep -c ' FPS$' "$tmp/pace") -ge 3 ]] || { echo "Incomplete pacing measurement."; exit 1; }
+    done
+fi

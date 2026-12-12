@@ -4,8 +4,8 @@
 //! Created: 2026-12-09
 //! Ported from: amdgpu_ring.c, amdgpu_fence.c, amdgpu_ib.c and amdgpu_device.c wb, 7.4-rc6.
 //! Architecture: engines (ip::gfx11, sdma6, mes11) describe their rings with RingFuncs
-//! and the core here owns ring memory, write pointers and fence sequences. Kernel rings
-//! live in fixed kernel VRAM ranges, reached by the CPU through BAR 0.
+//! and the core here owns ring memory, write pointers and fence sequences. The graphics
+//! ring can use the host pool. VRAM-backed queues use BAR 0.
 
 pub mod bo_list;
 pub mod copy;
@@ -28,9 +28,9 @@ use crate::ip::Hardware;
 pub trait GpuMemory {
     /// Reserves a fixed kernel range of CPU-visible VRAM; returns its VRAM offset.
     fn reserve_vram(&mut self, size: u64, align: u64) -> Result<u64>;
-    /// Reserves a fixed range for what the CPU reads back from the GPU: system memory
-    /// where the device has a host pool (its offsets carry host::HOST_TAG and work with
-    /// every call below), kernel VRAM otherwise.
+    /// Reserve coherent system memory when available, falling back to kernel VRAM.
+    /// Host offsets carry host::HOST_TAG. The bridge must publish aligned 64-bit
+    /// writes in one store after preceding data, before the doorbell barrier.
     fn reserve_host(&mut self, size: u64, align: u64) -> Result<u64> {
         self.reserve_vram(size, align)
     }

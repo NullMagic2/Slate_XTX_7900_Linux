@@ -1,11 +1,11 @@
 //! Module: slate_xtx::submit::ring
-//! Purpose: the generic ring: buffer in kernel VRAM, write pointer, staged writes,
+//! Purpose: the generic ring: buffer, write pointer, staged writes,
 //! padding and commit; engines plug in their packets through RingFuncs.
 //! Created: 2026-12-09
 //! Ported from: amdgpu_ring.c (init, alloc, insert_nop, commit, undo, fini) and the
 //! amdgpu_ring.h inline writers, Linux 7.4-rc6.
-//! Architecture: writes go to a staging buffer inside the Ring and reach VRAM in one
-//! or two copies at commit, so the CPU never reads ring memory back through BAR 0.
+//! Architecture: commit copies staged commands in one or two spans. The graphics
+//! ring uses coherent system memory when available. Other rings stay in VRAM.
 
 use super::fence::FenceDriver;
 use super::wb::Writeback;
@@ -309,12 +309,21 @@ impl Ring {
         self.buf_mask = self.ring_size / DWORD_BYTES as u32 - 1;
         self.ptr_mask = if funcs.support_64bit_ptrs { u64::MAX } else { self.buf_mask as u64 };
 
-        self.vram_offset = mem.reserve_vram(self.ring_size as u64, RING_ALIGN)?;
+        // amdgpu_ring_init puts the graphics queue in GTT. Use the existing
+        // coherent GART mapping only when the polled pointer also lives there.
+        self.vram_offset = if funcs.ring_type == RingType::Gfx
+            && place.doorbell_index.is_some()
+            && super::host::host_offset(self.wptr_vram).is_some()
+        {
+            mem.reserve_host(self.ring_size as u64, RING_ALIGN)?
+        } else {
+            mem.reserve_vram(self.ring_size as u64, RING_ALIGN)?
+        };
         self.gpu_addr = mem.vram_gpu_address(self.vram_offset);
         self.clear(mem)
     }
 
-    /// Reset a stopped queue before hardware can poll its VRAM pointers.
+    /// Reset a stopped queue before hardware can poll its pointers.
     pub fn restart(&mut self, mem: &mut impl GpuMemory) -> Result<()> {
         write_vram64(mem, self.wptr_vram, 0)?;
         write_vram64(mem, self.rptr_vram, 0)?;
@@ -391,17 +400,26 @@ impl Ring {
         (self.funcs.insert_nop)(self, pad);
 
         self.flush_staged(hw)?;
-        // Rings, IBs and the write-pointer copies live in kernel VRAM, written through
-        // BAR 0: the HDP must hand them to memory before the engine is told to fetch.
-        // Upstream keeps rings in GTT; amdgpu_device_flush_hdp is its rule for CPU
-        // writes to VRAM the GPU then reads. set_wptr flushes again after its own write.
-        crate::ip::soc21::flush_hdp(hw)?;
+        // Post BAR writes before the engine can see the pointer. A coherent ring
+        // is ordered by the DMA bridge's barrier before publishing the write pointer.
+        // The GPU-side HDP packet before IB fetch is independent of these stores.
+        if !self.coherent_queue() {
+            crate::ip::soc21::flush_hdp(hw)?;
+        }
         (self.funcs.set_wptr)(self, hw)
+    }
+
+    /// Only skip CPU HDP posting when both the commands and the polled
+    /// write pointer use coherent memory and a doorbell publishes the work.
+    pub(crate) fn coherent_queue(&self) -> bool {
+        self.place.doorbell_index.is_some()
+            && super::host::host_offset(self.vram_offset).is_some()
+            && super::host::host_offset(self.wptr_vram).is_some()
     }
 
     fn flush_staged(&mut self, hw: &mut dyn RingHardware) -> Result<()> {
         // Stage in GPU byte order so each contiguous span goes straight to
-        // the BAR. An allocation fits in the ring and can wrap only once.
+        // the ring. An allocation fits in the ring and can wrap only once.
         let start = self.wptr_old as usize & self.buf_mask as usize;
         let words = &self.staged[..self.staged_count];
         let (tail, head) = words.split_at(words.len().min(self.buf_mask as usize + 1 - start));

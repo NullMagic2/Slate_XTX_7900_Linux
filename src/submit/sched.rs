@@ -179,6 +179,8 @@ struct Vmid {
     owner: u64,
     pd_address: u64,
     generation: u64,
+    /// Dispatch order for idle slot replacement.
+    stamp: u64,
     /// The last job's hardware fence that used the id.
     last_use: Option<(u32, u32)>,
 }
@@ -211,6 +213,7 @@ pub struct Scheduler {
     /// Per-class job timeout settings (RC01).
     pub timeouts: TimeoutConfig,
     vmids: [Vmid; LAST_VMID + 1],
+    vmid_clock: u64,
 }
 
 impl core::fmt::Debug for Scheduler {
@@ -239,7 +242,7 @@ const EMPTY_ENTITY: Entity = Entity {
 };
 
 const EMPTY_VMIDS: [Vmid; LAST_VMID + 1] =
-    [Vmid { owner: 0, pd_address: 0, generation: 0, last_use: None }; LAST_VMID + 1];
+    [Vmid { owner: 0, pd_address: 0, generation: 0, stamp: 0, last_use: None }; LAST_VMID + 1];
 
 const EMPTY_JOB: Job = Job {
     in_use: false,
@@ -291,6 +294,7 @@ impl Scheduler {
         paused_rings: 0,
         timeouts: TimeoutConfig::DEFAULT,
         vmids: EMPTY_VMIDS,
+        vmid_clock: 0,
     };
 
     /// Empties every table in place, entry by entry (no scheduler-sized temporary).
@@ -309,6 +313,7 @@ impl Scheduler {
         self.paused_rings = 0;
         self.timeouts = TimeoutConfig::DEFAULT;
         self.vmids = EMPTY_VMIDS;
+        self.vmid_clock = 0;
     }
 
     /// Kernel entities: one per ring at kernel priority, for moves and page tables.
@@ -640,7 +645,11 @@ impl Scheduler {
     /// Keep a busy VMID on one ring so that its last fence covers every user.
     /// A different ring (possibly on another VM hub) must program its own root.
     fn choose_vmid(&self, s: &SubmitState, vm: &VmBinding, ring: u32) -> Option<(u32, bool)> {
+        // Prefer a matching binding, then an unowned slot, then the oldest
+        // idle binding. Reusing the first idle slot evicts the compositor
+        // every time an application and the compositor alternate on GFX.
         let mut idle = None;
+        let mut oldest = u64::MAX;
         for (index, id) in self.vmids.iter().enumerate().skip(FIRST_VMID) {
             if let Some((previous, seq)) = id.last_use {
                 if previous == ring && id.owner == vm.vm_id && id.pd_address == vm.pd_address {
@@ -650,7 +659,11 @@ impl Scheduler {
                     continue;
                 }
             }
-            idle.get_or_insert((index as u32, true));
+            let stamp = if id.owner == 0 { 0 } else { id.stamp };
+            if idle.is_none() || stamp < oldest {
+                oldest = stamp;
+                idle = Some((index as u32, true));
+            }
         }
         idle
     }
@@ -659,7 +672,9 @@ impl Scheduler {
     fn record_vmid(&mut self, slot: usize, vmid: u32, ring: u32, seq: u32) {
         if let Some(vm) = self.jobs[slot].vm {
             self.jobs[slot].desc.vmid = vmid;
+            self.vmid_clock = self.vmid_clock.wrapping_add(1);
             self.vmids[vmid as usize] = Vmid {
+                stamp: self.vmid_clock,
                 owner: vm.vm_id,
                 pd_address: vm.pd_address,
                 generation: vm.generation,
@@ -982,6 +997,7 @@ impl Scheduler {
         }
 
         self.vmids = EMPTY_VMIDS;
+        self.vmid_clock = 0;
     }
 
     /// True when the entity can take count more jobs and the job table has room, so a
@@ -1201,6 +1217,13 @@ impl Scheduler {
         // Software job fences still follow the failure/replay paths below.
         let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
         ring.fence.realign_writeback(hw)?;
+        // A discarded job may never have programmed its page directory.
+        // Replay restores its own bindings. Other rings are still live.
+        for id in self.vmids.iter_mut().skip(FIRST_VMID) {
+            if id.last_use.is_some_and(|(ring, _)| ring == ring_id) {
+                id.owner = 0;
+            }
+        }
         let last_emitted = ring.fence.sync_seq();
 
         let guilty_entity = guilty_slot
@@ -1301,6 +1324,7 @@ impl Scheduler {
         }
 
         self.vmids = EMPTY_VMIDS;
+        self.vmid_clock = 0;
         failed
     }
 }

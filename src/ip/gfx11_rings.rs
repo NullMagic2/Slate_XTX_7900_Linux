@@ -171,7 +171,11 @@ pub fn get_wptr(ring: &Ring, hw: &mut dyn RingHardware) -> Result<u64> {
 /// Updates the polled write pointer, then rings the 64-bit doorbell.
 pub fn set_wptr(ring: &Ring, hw: &mut dyn RingHardware) -> Result<()> {
     write_vram64(hw, ring.wptr_vram, ring.wptr)?;
-    super::soc21::flush_hdp(hw)?;
+    // An aligned coherent writeback slot needs only the doorbell write barrier.
+    // Keep the existing HDP posting for VRAM and queues without a doorbell.
+    if !ring.coherent_queue() {
+        super::soc21::flush_hdp(hw)?;
+    }
 
     match ring.place.doorbell_index {
         Some(index) => hw.write_doorbell64(index, ring.wptr),

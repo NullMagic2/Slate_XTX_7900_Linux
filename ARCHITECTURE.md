@@ -219,9 +219,10 @@ every contract.
   `/sys/kernel/debug/slate_xtx_7900/firmware`.
 - Probe then brings up IH 6.0, GFX 11 (RLC, CSB, MES-KIQ with legacy queue
   mapping through MES), SDMA 6 and MES 11, runs a ring and IB test on every
-  ring, and starts the job scheduler with one kernel entity per ring. Rings,
-  MQDs, writeback, IH rings and the IB pool are fixed kernel VRAM ranges. The
-  MSI handler only queues work; the work drains IH, processes ring fences,
+  ring, and starts the job scheduler with one kernel entity per ring. The
+  graphics ring, writeback slots and IH rings use coherent system memory
+  through the GART. Other command rings, MQDs and the IB pool stay in VRAM.
+  The MSI handler queues work that drains IH, processes ring fences,
   retires jobs and starts ready ones under the device lock.
 - Command submission: contexts per file with upstream priorities and reset
   queries, a fixed-table scheduler (priorities, round robin, 32 queued jobs per

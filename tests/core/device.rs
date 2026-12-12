@@ -206,6 +206,7 @@ struct FakeBridge {
     /// Registers written outside the discovery window, and the TLB engine 17 semaphore
     /// and ack the GMC flush polls, which the double reports ready.
     registers: HashMap<u32, u32>,
+    hdp_posts: usize,
     tlb_ready: Vec<u32>,
     /// Fills through the VRAM BAR: byte offset and 64-bit word count.
     fills: Vec<(u64, u64)>,
@@ -406,6 +407,7 @@ impl FakeBridge {
             card: posted_card(),
             registers: HashMap::new(),
             vcnfw_log: false,
+            hdp_posts: 0,
             tlb_ready: tlb_ready_dwords(),
             fills: Vec::new(),
             psp: model_with_host_pool(),
@@ -546,6 +548,11 @@ impl ProbeBridge for FakeBridge {
 
     fn mmio_write32(&mut self, bar: u64, dword: u32, value: u32) -> Result<(), Error> {
         assert_eq!(bar, BAR_HANDLE);
+
+        use slate_xtx::ip::soc21::{KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL, MMIO_REG_HOLE_OFFSET};
+        if dword == (MMIO_REG_HOLE_OFFSET + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL) / 4 {
+            self.hdp_posts += 1;
+        }
 
         if self.vram.is_some() && self.psp.write(dword, value) {
             return Ok(());
@@ -2330,6 +2337,121 @@ fn info_queries_answer_from_the_bound_device() {
     let mut image = vec![0u8; 16];
     assert_eq!(info::read_vbios(&mut bridge, &bound, 0, &mut image), Ok(16));
     assert_eq!(&image[..2], &[0x55, 0xAA]);
+}
+
+#[test]
+fn alternating_graphics_clients_reuse_bindings_and_flush_on_changes() {
+    use slate_xtx::device::probe::service_jobs;
+    use slate_xtx::submit::cs::{CsIb, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX, PRIORITY_NORMAL};
+    use slate_xtx::submit::sched::VmBinding;
+    use slate_xtx::submit::state::RING_GFX0;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+    let clients: Vec<_> = (1..=8)
+        .map(|file| {
+            let caller = Caller { file, may_raise_priority: false };
+            let ctx = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+            (caller, ctx)
+        })
+        .collect();
+    let gfx = CsIb { flags: 0, va: ib, bytes: 20, engine: (HW_IP_GFX, 0, 0) };
+    let mut dispatch = |index: usize, generation: u64, root: u64| {
+        let (caller, ctx) = &clients[index];
+        let vm = VmBinding { vm_id: u64::from(caller.file) + 1, pd_address: root, generation };
+        let prepared = Prepared { vm, ..Prepared::default() };
+        let before = bound.submit.ring(RING_GFX0).unwrap().fence.sync_seq();
+        let job = submit_cs(&mut bridge, &mut bound, caller, *ctx, &[gfx], &[], vec![], &prepared).unwrap();
+        service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+        assert!(bound.sched.is_signaled(&job.leader.unwrap()));
+        // Each submission emits one completion fence and each VM flush one extra fence.
+        bound.submit.ring(RING_GFX0).unwrap().fence.sync_seq() - before - 1
+    };
+
+    let flushes: u32 = (0..120).map(|i| dispatch(i % 2, 1, 0x1000 << (i % 2))).sum();
+    assert_eq!(flushes, 2);
+    for index in 2..7 {
+        assert_eq!(dispatch(index, 1, 0x1000 << index), 1);
+    }
+    // Refresh the first client. The eighth should displace the second.
+    assert_eq!(dispatch(0, 1, 0x1000), 0);
+    assert_eq!(dispatch(7, 1, 0x80000), 1);
+    assert_eq!(dispatch(0, 1, 0x1000), 0);
+    assert_eq!(dispatch(1, 1, 0x2000), 1);
+    assert_eq!(dispatch(0, 2, 0x1000), 1);
+    assert_eq!(dispatch(0, 2, 0x1000), 0);
+    assert_eq!(dispatch(0, 2, 0x90000), 1);
+
+    // A reset may discard the packets that established the cached binding.
+    slate_xtx::device::probe::with_submission(&mut bridge, &mut bound, |hw, s, sched, _, objects| {
+        sched.recover_ring_after_queue_reset(hw, s, objects, RING_GFX0, None, 0, &mut |_| {}).unwrap();
+    })
+    .unwrap();
+    let (caller, ctx) = &clients[0];
+    let vm = VmBinding { vm_id: 2, pd_address: 0x90000, generation: 2 };
+    let prepared = Prepared { vm, ..Prepared::default() };
+    let before = bound.submit.ring(RING_GFX0).unwrap().fence.sync_seq();
+    submit_cs(&mut bridge, &mut bound, caller, *ctx, &[gfx], &[], vec![], &prepared).unwrap();
+    assert_eq!(bound.submit.ring(RING_GFX0).unwrap().fence.sync_seq(), before + 2);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    remove(&mut bridge, &mut bound);
+}
+
+#[test]
+fn coherent_graphics_queue_wraps_and_completes_without_cpu_hdp_posts() {
+    use slate_xtx::device::probe::with_submission;
+    use slate_xtx::submit::host::host_offset;
+    use slate_xtx::submit::ib::{schedule, JobDesc};
+    use slate_xtx::submit::read_vram64;
+    use slate_xtx::submit::ring::IbRef;
+    use slate_xtx::submit::state::RING_GFX0;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+    let base = bridge.psp.host.as_ref().unwrap().0;
+    bridge.hdp_posts = 0;
+    with_submission(&mut bridge, &mut bound, |hw, submit, _, _, _| {
+        let ring = submit.ring_mut(RING_GFX0).unwrap();
+        assert_eq!(ring.gpu_addr, base + host_offset(ring.vram_offset).unwrap());
+        assert_eq!(host_offset(ring.wptr_vram).unwrap() % 8, 0);
+        let start = ring.wptr;
+        let job = JobDesc::direct(IbRef { gpu_address: ib, length_dw: 5, flags: 0 });
+        for _ in 0..160 {
+            let seq = schedule(hw, ring, &job).unwrap();
+            assert_eq!(ring.fence.read_seq(hw).unwrap(), seq);
+            assert_eq!(read_vram64(hw, ring.wptr_vram).unwrap(), ring.wptr);
+        }
+        assert!(ring.wptr - start >= 2 * (u64::from(ring.buf_mask) + 1));
+    })
+    .unwrap();
+    assert_eq!(bridge.hdp_posts, 0);
+    remove(&mut bridge, &mut bound);
+}
+
+#[test]
+fn vram_graphics_queue_posts_commands_and_pointer_before_returning() {
+    use slate_xtx::ip::gfx11_rings::GFX_FUNCS;
+    use slate_xtx::submit::ring::Ring;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut bridge = FakeBridge::with_image(None);
+    let map = reference_map();
+    let mut hw = ModelHw { bridge: &mut bridge, map: &map };
+    let mut ring = Ring::empty(&GFX_FUNCS);
+    ring.vram_offset = 0x1000;
+    ring.wptr_vram = 0x4000;
+    ring.max_dw = 1024;
+    ring.buf_mask = 2047;
+    ring.ptr_mask = u64::MAX;
+    ring.alloc(64).unwrap();
+    ring.write(GFX_FUNCS.nop);
+    ring.commit(&mut hw).unwrap();
+    assert_eq!(bridge.hdp_posts, 2);
 }
 
 #[test]

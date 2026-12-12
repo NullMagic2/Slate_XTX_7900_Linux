@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Run on each boot to compare the same XTX on Slate and amdgpu.
+set -euo pipefail
+cd -- "$(dirname -- "$(realpath "$0")")"
+cards=()
+for dev in /sys/bus/pci/devices/*; do
+    if [[ $(<"$dev/vendor") == 0x1002 && $(<"$dev/device") == 0x744c ]]; then cards+=("$dev"); fi
+done
+(( ${#cards[@]} == 1 )) || { echo 'Expected one Navi 31.' >&2; exit 1; }
+pci=${cards[0]##*/}
+driver=$(basename "$(readlink -e "${cards[0]}/driver")")
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cc -std=c11 -O2 -Wall -Wextra -Werror render-clients.c -o "$tmp/clients" -lEGL -lGLESv2
+mkdir -p glx-results
+report=$(mktemp "glx-results/clients-$driver-$(date +%Y%m%d-%H%M%S)-XXXXXX.txt")
+{
+    echo "PCI $pci | driver $driver | kernel $(uname -r) | srcversion $(cat "${cards[0]}/driver/module/srcversion" 2>/dev/null || echo unknown)"
+    echo "Offscreen 512x512, one full-screen triangle per draw, CPU round trip including IPC and glFinish"
+    timeout 45s env LC_ALL=C EGL_PLATFORM=surfaceless DRI_PRIME="pci-${pci//[:.]/_}" "$tmp/clients"
+} 2>&1 | tee "$report"
+echo "Saved $report"

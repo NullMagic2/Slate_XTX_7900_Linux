@@ -1,6 +1,6 @@
 //! Module: slate_xtx::submit::host
-//! Purpose: the kernel's system-memory pool: what the CPU reads back from the GPU
-//! (writeback slots, the IH rings) lives in RAM the GART maps, not in VRAM.
+//! Purpose: coherent system memory mapped by the GART for writeback slots,
+//! the graphics command ring and the IH rings.
 //! Created: 2026-12-11
 //! Ported from: amdgpu_device_wb_init and amdgpu_ih_ring_init, which place both in
 //! GTT (amdgpu_bo_create_kernel with AMDGPU_GEM_DOMAIN_GTT), Linux 7.4-rc6.
@@ -14,7 +14,7 @@ use crate::owners::objects::{DmaBuffer, ObjectBridge};
 
 /// Marks a kernel memory offset as one into the host pool. VRAM offsets stay far below.
 pub const HOST_TAG: u64 = 1 << 62;
-/// The writeback page (32 KiB), two 256 KiB IH rings and the 16 KiB soft ring fit twice.
+/// Space for 32 KiB of writeback, two 256 KiB IH rings, the soft ring and the GFX queue.
 pub const HOST_POOL_BYTES: u64 = 1 << 20;
 const FILL_CHUNK_WORDS: usize = 64;
 
