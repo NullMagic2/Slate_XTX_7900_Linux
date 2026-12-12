@@ -48,13 +48,16 @@ void slate_dm_irq_suspend(struct slate_dm *dm)
     }
 }
 
-/* amdgpu_dm_irq_resume_early and late in one: every remembered source comes back. */
-void slate_dm_irq_resume(struct slate_dm *dm)
+/* Short pulses are needed for MST before restoring the modes. Long HPD
+ * interrupts must wait until the saved connector state has been replayed. */
+void slate_dm_irq_resume(struct slate_dm *dm, bool late)
 {
     int source;
 
     for (source = DC_IRQ_SOURCE_INVALID + 1; source < DAL_IRQ_SOURCES_NUMBER; source++) {
-        if (dm->irq_enabled[source])
+        bool hpd = source >= DC_IRQ_SOURCE_HPD1 && source <= DC_IRQ_SOURCE_HPD6;
+
+        if (hpd == late && READ_ONCE(dm->irq_enabled[source]))
             dc_interrupt_set(dm->dc, source, true);
     }
 }
@@ -82,10 +85,15 @@ void slate_dm_hpd_init(struct slate_dm *dm)
 
 static struct slate_dm_crtc *slate_dm_crtc_at(struct slate_dm *dm, int index)
 {
-    if (index < 0 || index >= dm->num_crtcs)
-        return NULL;
+    int i;
 
-    return dm->crtcs[index];
+    for (i = 0; i < dm->num_crtcs; i++) {
+        struct slate_dm_crtc *crtc = dm->crtcs[i];
+
+        if (crtc && READ_ONCE(crtc->otg_inst) == index)
+            return crtc;
+    }
+    return NULL;
 }
 
 /* dm_crtc_high_irq: count the vblank and, while VRR is active, let the freesync
@@ -107,8 +115,9 @@ static void slate_dm_vblank(struct slate_dm *dm, struct slate_dm_crtc *crtc)
     spin_unlock_irqrestore(&crtc->stream_lock, flags);
 }
 
-/* dm_pflip_high_irq: DC latched the new address; the page flip event goes out. */
-static void slate_dm_flip_done(struct slate_dm *dm, struct slate_dm_crtc *crtc)
+/* Retire the event and its vblank reference exactly once. The flip IRQ,
+ * a rejected plane update and reset after scanout stops share this path. */
+void slate_dm_flip_done(struct slate_dm *dm, struct slate_dm_crtc *crtc)
 {
     unsigned long flags;
 
@@ -207,7 +216,9 @@ static int slate_dm_restore_hdmi(struct slate_dm_connector *connector,
         return 0;
 
     stream = to_slate_crtc_state(crtc->state)->stream;
-    if (!stream || stream->sink == connector->sink)
+    /* DC can reuse the sink on identical EDID while invalidating the
+     * physical link. In that case the receiver still needs reprogramming. */
+    if (!stream || (stream->sink == connector->sink && READ_ONCE(connector->link->link_state_valid)))
         return 0;
 
     state = drm_atomic_state_alloc(base->dev);
@@ -227,16 +238,53 @@ static int slate_dm_restore_hdmi(struct slate_dm_connector *connector,
         goto out;
     }
 
-    /* Keep the FreeSync timing shortcut from reusing the stale stream.
-     * slate_dm_atomic_check adds all affected planes on a modeset. Don't
-     * wait for fence completion on the worker that also runs GPU recovery. */
+    /* The normal DRM commit waits for earlier flips and buffer fences.
+     * A nonblocking commit can reject this one-shot restore with -EBUSY
+     * whenever a compositor flip is in flight. */
     crtc_state->connectors_changed = true;
-    error = drm_atomic_nonblocking_commit(state);
-    if (!error)
-        dev_info_ratelimited(base->dev->dev, "%s: queued HDMI stream restore\n", base->name);
+    dev_info_ratelimited(base->dev->dev, "%s: restoring HDMI stream, pending flip=%d\n",
+                         base->name, crtc->state->commit && !completion_done(&crtc->state->commit->flip_done));
+    error = drm_atomic_commit(state);
+    if (!error) {
+        struct slate_dm_crtc *display = to_slate_crtc(crtc);
+        unsigned long flags;
+
+        /* commit_tail cannot return a DC programming failure to DRM. Check
+         * the stream published to the IRQ handler before reporting success. */
+        spin_lock_irqsave(&display->stream_lock, flags);
+        if (!display->irq_stream || display->irq_stream != to_slate_crtc_state(crtc->state)->stream ||
+            display->irq_stream->sink != connector->sink)
+            error = -EIO;
+        spin_unlock_irqrestore(&display->stream_lock, flags);
+        if (!error)
+            dev_info_ratelimited(base->dev->dev, "%s: HDMI stream programmed\n", base->name);
+    }
 out:
     drm_atomic_state_put(state);
     return error;
+}
+
+/* The ordered DC thread runs reset and thaw. A blocking commit on that
+ * same thread could wait for its own recovery. Read the current attachment
+ * under the modeset locks here, never queue a borrowed state or sink. */
+void slate_dm_restore_work(struct work_struct *work)
+{
+    struct slate_dm_connector *connector = container_of(work, struct slate_dm_connector, restore_work);
+    struct slate_dm *dm = connector->dm;
+    struct drm_device *drm = connector->base.dev;
+    struct drm_modeset_acquire_ctx ctx;
+    int error;
+
+    DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, error);
+    if (READ_ONCE(dm->hw_ready) && !READ_ONCE(dm->lost) && !READ_ONCE(dm->frozen) &&
+        !delayed_work_pending(&connector->hdmi_work))
+        error = slate_dm_restore_hdmi(connector, &ctx);
+    DRM_MODESET_LOCK_ALL_END(drm, ctx, error);
+
+    if (error) {
+        dev_warn_ratelimited(drm->dev, "%s: HDMI restore failed (%d)\n", connector->base.name, error);
+        drm_kms_helper_hotplug_event(drm);
+    }
 }
 
 /* A powered-up HDMI receiver can toggle HPD several times before it is
@@ -337,21 +385,14 @@ void slate_dm_hotplug_work(struct work_struct *work)
 
             slate_dm_connector_update(connector);
             if (hdmi) {
-                struct drm_modeset_acquire_ctx ctx;
-                struct drm_device *drm = base->dev;
-                int error;
+                unsigned long flags;
 
-                dev_info_ratelimited(drm->dev, "%s: HDMI hotplug %s\n", base->name,
+                dev_info_ratelimited(base->dev->dev, "%s: HDMI hotplug %s\n", base->name,
                                      connector->sink ? "connected" : "disconnected");
-                if (connector->sink) {
-                    DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, error);
-                    error = slate_dm_restore_hdmi(connector, &ctx);
-                    DRM_MODESET_LOCK_ALL_END(drm, ctx, error);
-                    if (error) {
-                        dev_warn_ratelimited(drm->dev, "%s: HDMI restore failed (%d)\n", base->name, error);
-                        same = false;
-                    }
-                }
+                spin_lock_irqsave(&dm->irq_lock, flags);
+                if (connector->sink && dm->restore_enabled)
+                    queue_work(system_unbound_wq, &connector->restore_work);
+                spin_unlock_irqrestore(&dm->irq_lock, flags);
             }
             changed |= !same;
         }

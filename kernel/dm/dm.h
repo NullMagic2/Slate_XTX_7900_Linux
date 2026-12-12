@@ -67,7 +67,7 @@ struct drm_audio_component;
 struct slate_dm_crtc {
     struct drm_crtc base;
     struct slate_dm *dm;
-    /* The OTG and pipe this CRTC drives; DCN 3.2 maps CRTC i to OTG i and HUBP i. */
+    /* Timing generator assigned by DC, or -1 while the CRTC is off. */
     int otg_inst;
     /* Protected by drm->event_lock: the event of a flip DC accepted, sent on its IRQ. */
     struct drm_pending_vblank_event *event;
@@ -110,6 +110,8 @@ struct slate_dm_connector {
     struct dc_sink *sink;
     /* Only physical HDMI connectors use this work, on dm->wq. */
     struct delayed_work hdmi_work;
+    /* A blocking modeset must leave dm->wq available for GPU recovery. */
+    struct work_struct restore_work;
     struct i2c_adapter i2c;
     struct drm_dp_aux aux;
     bool i2c_registered;
@@ -203,6 +205,7 @@ struct slate_dm {
 
     /* Interrupt sources DC has enabled, so a freeze can restore them (dm_irq.c). */
     spinlock_t irq_lock;
+    bool restore_enabled; /* Under irq_lock, from registration to unplug. */
     bool irq_enabled[DAL_IRQ_SOURCES_NUMBER];
 
     /* The HDA audio component bound to this card (dm_audio.c), under audio_lock. */
@@ -271,11 +274,13 @@ void slate_dm_dmub_outbox(struct slate_dm *dm);
 /* dm_irq.c: interrupt sources and hotplug. */
 void slate_dm_irq(struct slate_dm *dm, u32 src_id, u32 context);
 bool slate_dm_irq_set(struct slate_dm *dm, enum dc_irq_source source, bool enable);
+void slate_dm_flip_done(struct slate_dm *dm, struct slate_dm_crtc *crtc);
 void slate_dm_irq_suspend(struct slate_dm *dm);
-void slate_dm_irq_resume(struct slate_dm *dm);
+void slate_dm_irq_resume(struct slate_dm *dm, bool late);
 void slate_dm_hpd_init(struct slate_dm *dm);
 void slate_dm_hotplug_work(struct work_struct *work);
 void slate_dm_hdmi_work(struct work_struct *work);
+void slate_dm_restore_work(struct work_struct *work);
 void slate_dm_set_irq_stream(struct slate_dm_crtc *crtc, struct dc_stream_state *stream);
 
 /* dm_connector.c: links, sinks and streams. */

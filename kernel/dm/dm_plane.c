@@ -586,7 +586,7 @@ void slate_dm_cursor_update(struct slate_dm *dm, struct drm_plane *plane, struct
 
     visible = slate_dm_cursor_position(state, &position);
 
-    mutex_lock(&dm->dc_lock);
+    lockdep_assert_held(&dm->dc_lock);
 
     if (visible) {
         u64 address = to_slate_plane_state(state)->address;
@@ -604,6 +604,4 @@ void slate_dm_cursor_update(struct slate_dm *dm, struct drm_plane *plane, struct
 
     if (!dc_stream_program_cursor_position(crtc_state->stream, &position))
         drm_err(dm->drm, "DC refused the cursor position\n");
-
-    mutex_unlock(&dm->dc_lock);
 }

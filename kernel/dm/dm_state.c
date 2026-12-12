@@ -128,13 +128,14 @@ static int slate_dm_crtc_set_vblank(struct drm_crtc *base, bool enable)
 {
     struct slate_dm_crtc *crtc = to_slate_crtc(base);
     struct slate_dm *dm = crtc->dm;
+    int otg = READ_ONCE(crtc->otg_inst);
 
-    if (!dm->dc || dm->lost)
+    if (!dm->dc || dm->lost || otg < 0 || otg >= SLATE_DM_MAX_CRTCS)
         return enable ? -ENODEV : 0;
 
-    slate_dm_irq_set(dm, DC_IRQ_SOURCE_VBLANK1 + crtc->otg_inst, enable);
-    slate_dm_irq_set(dm, DC_IRQ_SOURCE_PFLIP1 + crtc->otg_inst, enable);
-    slate_dm_irq_set(dm, DC_IRQ_SOURCE_VUPDATE1 + crtc->otg_inst, enable);
+    slate_dm_irq_set(dm, DC_IRQ_SOURCE_VBLANK1 + otg, enable);
+    slate_dm_irq_set(dm, DC_IRQ_SOURCE_PFLIP1 + otg, enable);
+    slate_dm_irq_set(dm, DC_IRQ_SOURCE_VUPDATE1 + otg, enable);
 
     return 0;
 }

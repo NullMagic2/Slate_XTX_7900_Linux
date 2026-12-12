@@ -901,9 +901,9 @@ pub fn reset_queue_mmio<H: Hardware + GpuMemory>(
         RingType::Gfx | RingType::Compute => {
             super::gfx11::Gfx11::set_safe_mode(hw)?;
             let reset = reset_cp_queue_mmio(hw, ring_type, place, vmid);
-            grbm_select(hw, 0, 0, 0, 0)?;
-            super::gfx11::Gfx11::unset_safe_mode(hw)?;
-            reset
+            let deselect = grbm_select(hw, 0, 0, 0, 0);
+            let exit = super::gfx11::Gfx11::unset_safe_mode(hw);
+            reset.and(deselect).and(exit)
         }
         RingType::Sdma => {
             let register = if place.instance == 0 { gc::SDMA0_QUEUE_RESET_REQ } else { gc::SDMA1_QUEUE_RESET_REQ };
@@ -922,26 +922,53 @@ fn reset_cp_queue_mmio<H: Hardware + ?Sized>(
     place: RingPlace,
     vmid: u32,
 ) -> Result<()> {
-    grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
-
     if ring_type == RingType::Compute {
+        grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
         hw.write(gc::CP_HQD_DEQUEUE_REQUEST, DEQUEUE_REQUEST_RESET)?;
         hw.write(gc::SPI_COMPUTE_QUEUE_RESET, SPI_QUEUE_RESET)?;
         let active = hw.reg_offset(gc::CP_HQD_ACTIVE, 0)?;
         return wait_clear(hw, active, HQD_ACTIVE);
     }
 
-    // All shader engines take the write, then the VMID and queue bits name the queue.
-    hw.write(gc::GRBM_GFX_INDEX, gc::grbm_gfx_index::SE_BROADCAST_WRITES.set(0, 1))?;
-    let mut value = gc::cp_vmid_reset::RESET_REQUEST.set(0, 1 << vmid);
-    value = if place.pipe == 0 {
-        gc::cp_vmid_reset::PIPE0_QUEUES.set(value, 1 << place.queue)
-    } else {
-        gc::cp_vmid_reset::PIPE1_QUEUES.set(value, 1 << place.queue)
-    };
-    hw.write(gc::CP_VMID_RESET, value)?;
+    if !(1..16).contains(&vmid) || place.pipe > 1 || place.queue >= 8 {
+        return Err(Error::InvalidArgument);
+    }
+    if gc::rlc_safe_mode::CMD.get(hw.read(gc::RLC_SAFE_MODE)?) != 0 {
+        return Err(Error::TimedOut);
+    }
+    let queue = if place.pipe == 0 { gc::cp_vmid_reset::PIPE0_QUEUES } else { gc::cp_vmid_reset::PIPE1_QUEUES };
+    let request = gc::cp_vmid_reset::RESET_REQUEST.set(0, 1 << vmid);
+    gfx_index_mutex(hw, true)?;
+    let reset = (|| {
+        grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+        let saved = hw.read(gc::GRBM_GFX_INDEX)?;
+        hw.write(gc::GRBM_GFX_INDEX, gc::grbm_gfx_index::SE_BROADCAST_WRITES.mask)?;
+        let write = hw.write(gc::CP_VMID_RESET, queue.set(request, 1 << place.queue));
+        write.and(hw.write(gc::GRBM_GFX_INDEX, saved))
+    })();
+    let deselect = grbm_select(hw, 0, 0, 0, 0);
+    let unlock = gfx_index_mutex(hw, false);
+    reset.and(deselect).and(unlock)?;
+
+    grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
     let active = hw.reg_offset(gc::CP_GFX_HQD_ACTIVE, 0)?;
     wait_clear(hw, active, HQD_ACTIVE)
+}
+
+/// Serialize indexed graphics writes with firmware (ME 2, pipe 0).
+/// On release firmware may have already taken ownership.
+fn gfx_index_mutex<H: Hardware + ?Sized>(hw: &mut H, acquire: bool) -> Result<()> {
+    use gc::cp_gfx_index_mutex as mutex;
+    let client = mutex::CLIENTID.set(0, 4);
+    let owned = client | mutex::REQUEST.mask;
+    for _ in 0..USEC_TIMEOUT {
+        hw.write(gc::CP_GFX_INDEX_MUTEX, if acquire { owned } else { client })?;
+        if (hw.read(gc::CP_GFX_INDEX_MUTEX)? == owned) == acquire {
+            return Ok(());
+        }
+        hw.delay_us(1);
+    }
+    Err(Error::TimedOut)
 }
 
 /// MES 0x63 and later take SUSPEND and RESUME of all gangs (amdgpu_mes_suspend_resume_all_supported).

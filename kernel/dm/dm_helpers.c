@@ -19,6 +19,7 @@
 #include <drm/drm_print.h>
 
 #include "dm.h"
+#include "dc_hdmi_types.h"
 #include "dm_services.h"
 #include "dm_helpers.h"
 
@@ -226,6 +227,23 @@ bool dm_helpers_submit_i2c(struct dc_context *ctx, const struct dc_link *link, s
 
     result = i2c_transfer(&connector->i2c, msgs, cmd->number_of_payloads) == cmd->number_of_payloads;
 
+    /* Trace DC's existing configuration and receiver status transfers.
+     * The CRTC can be active even when the receiver has lost its settings. */
+    if (cmd->number_of_payloads && msgs[0].addr == HDMI_SCDC_ADDRESS &&
+        !msgs[0].flags && msgs[0].len &&
+        (msgs[0].buf[0] == HDMI_SCDC_TMDS_CONFIG || msgs[0].buf[0] == HDMI_SCDC_SCRAMBLER_STATUS ||
+         msgs[0].buf[0] == HDMI_SCDC_STATUS_FLAGS)) {
+        if (!result)
+            dev_warn_ratelimited(connector->base.dev->dev, "%s: SCDC register %#x transfer failed\n",
+                                 connector->base.name, msgs[0].buf[0]);
+        else if (msgs[0].len == 2)
+            dev_info_ratelimited(connector->base.dev->dev, "%s: SCDC TMDS write %#x\n",
+                                 connector->base.name, msgs[0].buf[1]);
+        else if (cmd->number_of_payloads == 2 && msgs[1].flags == I2C_M_RD && msgs[1].len == 1)
+            dev_info_ratelimited(connector->base.dev->dev, "%s: SCDC read [%#x] = %#x\n",
+                                 connector->base.name, msgs[0].buf[0], msgs[1].buf[0]);
+    }
+
     kfree(msgs);
     return result;
 }
@@ -280,6 +298,9 @@ enum dc_edid_status dm_helpers_parse_edid_caps(struct dc_link *link, const struc
     edid_caps->analog = !(raw->input & DRM_EDID_INPUT_DIGITAL);
     drm_edid_get_monitor_name(raw, edid_caps->display_name, AUDIO_INFO_DISPLAY_NAME_SIZE_IN_CHARS);
     edid_caps->edid_hdmi = connector->base.display_info.is_hdmi;
+    /* amdgpu_dm's populate_hdmi_info_from_connector. Without this bit
+     * DC skips the sink-side scrambling and clock ratio on each enable. */
+    edid_caps->scdc_present = edid_caps->edid_hdmi && connector->base.display_info.hdmi.scdc.supported;
 
     if (edid_caps->edid_hdmi)
         edid_caps->qs_bit = connector->base.display_info.rgb_quant_range_selectable;

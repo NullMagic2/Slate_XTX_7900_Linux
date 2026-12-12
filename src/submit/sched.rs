@@ -1219,6 +1219,19 @@ impl Scheduler {
         self.entities[entity].error = Some(Error::TimedOut);
     }
 
+    /// Only fault_ring marks a live job guilty before recovery. Recheck the
+    /// head after polling fences so a late IRQ cannot reset its successor.
+    pub(crate) fn gfx_cp_fault(&self, s: &SubmitState, slot: usize) -> bool {
+        self.oldest_inflight(s, RING_GFX0).is_some_and(|head| {
+            let job = &self.jobs[head.slot];
+            head.slot == slot
+                && !head.is_kernel
+                && job.guilty
+                && job.fault.is_none()
+                && (FIRST_VMID..=LAST_VMID).contains(&(job.desc.vmid as usize))
+        })
+    }
+
     /// Check before reset retires the jobs and consumes their fault records.
     pub(crate) fn clean_gfx_timeout(&self, slot: usize, entity: usize, seq: u32) -> bool {
         self.jobs.get(slot).is_some_and(|job| {

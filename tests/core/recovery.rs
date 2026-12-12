@@ -89,6 +89,7 @@ fn open_gates() -> GateInputs {
 /// Hardware/VRAM double with configurable MES, SMU, PSP and memsize behaviour.
 struct MockHw {
     fail_read: Option<u32>,
+    fail_fill_at: Option<u64>,
     map: IpMap,
     regs: HashMap<u32, u32>,
     vram: Vec<u8>,
@@ -98,6 +99,8 @@ struct MockHw {
     wb_vram_start: u64,
     wb_vram_end: u64,
     mes_auto_ack: bool,
+    stall_mes_reset_at: Option<u64>,
+    gfx_deactivates: bool,
     scratch_replies: std::collections::VecDeque<u32>,
     mes_ack_delay_us: u32,
     mes_pending_ack: Option<u32>,
@@ -119,6 +122,7 @@ impl MockHw {
         let map = reference_map();
         let mut hw = MockHw {
             fail_read: None,
+            fail_fill_at: None,
             map,
             regs: HashMap::new(),
             vram: vec![0u8; 4 * 1024 * 1024],
@@ -128,6 +132,8 @@ impl MockHw {
             wb_vram_start: 0,
             wb_vram_end: 0,
             mes_auto_ack: true,
+            stall_mes_reset_at: None,
+            gfx_deactivates: true,
             scratch_replies: Default::default(),
             mes_ack_delay_us: 0,
             mes_pending_ack: None,
@@ -264,7 +270,18 @@ impl Hardware for MockHw {
     }
 
     fn write_dword(&mut self, dword: u32, value: u32) -> Result<()> {
+        use slate_xtx::regs::gc_11_0_0 as gc;
         self.regs.insert(dword, value);
+        if dword == resolve(&self.map, gc::RLC_SAFE_MODE, 0).unwrap() {
+            self.regs.insert(dword, value & !gc::rlc_safe_mode::CMD.mask);
+        }
+        if dword == resolve(&self.map, gc::CP_VMID_RESET, 0).unwrap() {
+            assert_eq!(self.read(gc::CP_GFX_INDEX_MUTEX)?, 9);
+            assert_eq!(self.read(gc::GRBM_GFX_INDEX)?, gc::grbm_gfx_index::SE_BROADCAST_WRITES.mask);
+            if self.gfx_deactivates {
+                self.regs.insert(resolve(&self.map, gc::CP_GFX_HQD_ACTIVE, 0).unwrap(), 0);
+            }
+        }
 
         let smu_msg = resolve(&self.map, MP1_SMN_C2PMSG_66, 0).unwrap();
         let smu_param = resolve(&self.map, MP1_SMN_C2PMSG_82, 0).unwrap();
@@ -355,6 +372,9 @@ impl GpuMemory for MockHw {
     }
 
     fn fill_vram64(&mut self, offset: u64, value: u64, count: u64) -> Result<()> {
+        if self.fail_fill_at == Some(offset) {
+            return Err(Error::Io);
+        }
         self.vram_fill64(offset, value, count)
     }
 
@@ -367,11 +387,18 @@ impl GpuMemory for MockHw {
         Ok(())
     }
 
-    fn write_doorbell64(&mut self, index: u32, _value: u64) -> Result<()> {
+    fn write_doorbell64(&mut self, index: u32, wptr: u64) -> Result<()> {
         if index != MES_DOORBELL_INDEX {
             self.run_ring_tests();
         }
         if index == MES_DOORBELL_INDEX && self.mes_auto_ack && self.mes_fence_vram != 0 {
+            if let Some(base) = self.stall_mes_reset_at {
+                // Each request is followed by one 64-dword status query.
+                let header = read_vram32(self, base + (wptr - 128) * 4)?;
+                if (header >> 4) & 0xff == 8 {
+                    return Ok(()); // MES_SCH_API_RESET never completes.
+                }
+            }
             if self.mes_ack_delay_us == 0 {
                 self.complete_mes_ack();
             } else {
@@ -491,6 +518,7 @@ struct MockOps {
     events: Vec<&'static str>,
     wedged: Vec<(bool, u64)>,
     coredump_bytes: Vec<u8>,
+    finish_during_dump: Option<(u64, u32)>,
     fail_reinit: Option<Error>,
     video_gated: bool,
     video_gate_calls: Vec<bool>,
@@ -513,6 +541,7 @@ impl MockOps {
             events: Vec::new(),
             wedged: Vec::new(),
             coredump_bytes: Vec::new(),
+            finish_during_dump: None,
             fail_reinit: None,
             video_gated: false,
             video_gate_calls: Vec::new(),
@@ -588,6 +617,9 @@ impl RecoveryOps for MockOps {
         _grant: &CoredumpGrant,
     ) -> bool {
         self.events.push("coredump");
+        if let Some((offset, seq)) = self.finish_during_dump.take() {
+            write_vram32(hw, offset, seq).unwrap();
+        }
         let mut buf = vec![0u8; COREDUMP_MAX_BYTES];
         match capture_snapshot(hw, s, state, header, "gfx11=ok sdma6=ok mes11=ok", &mut buf) {
             Some(bytes) => {
@@ -837,14 +869,27 @@ fn fault_injection_commands_parse_and_build_hang_ibs() {
 
 #[test]
 fn rc01_already_signaled_job_is_not_a_reset() {
+    check_late_completion(false);
+}
+
+#[test]
+fn completion_during_dump_prevents_even_a_full_reset_with_old_firmware() {
+    check_late_completion(true);
+}
+
+fn check_late_completion(during_dump: bool) {
     let _guard = serial();
     let mut rig = TestRig::new();
     let (_file, _ctx, entity) = rig.alloc_user_context(101, HW_IP_GFX);
     let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, 1_000);
 
-    // Hardware completes the fence right as the watchdog timer fires.
     let wb_off = rig.fence_vram_offset(RING_GFX0);
-    write_vram32(&mut rig.hw, wb_off, hw_seq).unwrap();
+    if during_dump {
+        rig.ops.gates.files.me = 1000; // No per-queue reset available.
+        rig.ops.finish_during_dump = Some((wb_off, hw_seq));
+    } else {
+        write_vram32(&mut rig.hw, wb_off, hw_seq).unwrap();
+    }
 
     let source = ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity, is_kernel: false };
     let outcome = recover(
@@ -863,7 +908,10 @@ fn rc01_already_signaled_job_is_not_a_reset() {
     assert_eq!(outcome, ResetOutcome::JobAlreadySignaled);
     assert_eq!(rig.recovery.total_queue_resets, 0);
     assert_eq!(rig.recovery.total_full_resets, 0);
-    assert_eq!(rig.recovery.coredump.captured, 0);
+    assert_eq!(rig.recovery.coredump.captured, u64::from(during_dump));
+    assert!(!rig.recovery.in_progress);
+    assert_eq!(rig.contexts.counters.gpu_reset, 0);
+    assert_eq!(rig.sched.retire(&rig.submit, &mut rig.objects, &mut |job| assert_eq!(job.error, None)), 1);
     assert!(rig.ops.wedged.is_empty());
 }
 
@@ -1158,18 +1206,47 @@ fn rc02_coredump_capture_cap_and_duplicate_suppression() {
 
 #[test]
 fn gfx_fault_rebuilds_an_unresponsive_queue_and_replays_the_desktop() {
+    check_gfx_replay(false);
+}
+
+#[test]
+fn matched_cp_fault_preserves_the_desktop_when_mes_reset_would_stall() {
+    check_gfx_replay(true);
+}
+
+fn check_gfx_replay(user_vm: bool) {
+    use slate_xtx::regs::gc_11_0_0 as gc;
+    use slate_xtx::submit::sched::VmBinding;
     let _guard = serial();
     let mut rig = TestRig::new();
     let (app, app_ctx, guilty) = rig.alloc_user_context(301, HW_IP_GFX);
     let (desktop, desktop_ctx, shell) = rig.alloc_user_context(302, HW_IP_GFX);
-    let (slot, hw_seq) = rig.submit_user_job(guilty, RING_GFX0, 100);
-    rig.sched.fault_ring(&rig.submit, RING_GFX0, 0);
-    rig.submit_user_job(shell, RING_GFX0, 101);
+    let (slot, hw_seq) = if user_vm {
+        let desc = JobDesc::direct(IbRef { gpu_address: VRAM_BASE + 0x4000, length_dw: 4, flags: 0 });
+        let vm = VmBinding { vm_id: 301, pd_address: VRAM_BASE + 0x8000, generation: 1 };
+        rig.sched.push(&mut rig.objects, guilty, &desc, Some(vm), &mut [], 0).unwrap();
+        rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 100).unwrap();
+        let job = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+        rig.hw.stall_mes_reset_at = Some(rig.submit.mes_ring.vram_offset);
+        rig.hw.write(gc::CP_GFX_HQD_ACTIVE, 1).unwrap();
+        rig.hw.write(gc::GRBM_GFX_INDEX, 0xe000_0000).unwrap();
+        rig.hw.scratch_replies = [0xBEEF_CAFE].into();
+        (job.slot, job.hw_seq)
+    } else {
+        // VMID zero must stay on the firmware path even for a CP interrupt.
+        rig.hw.scratch_replies = [0, 0xBEEF_CAFE].into();
+        rig.submit_user_job(guilty, RING_GFX0, 100)
+    };
+    let vmid = rig.sched.job_vmid(slot);
+    assert_eq!(vmid, u32::from(user_vm));
+    rig.sched.fault_ring(&rig.submit, RING_GFX0, vmid);
+    let desktop_job = JobDesc::direct(IbRef { gpu_address: VRAM_BASE + 0x5000, length_dw: 4, flags: 0 });
+    let desktop_vm = VmBinding { vm_id: 302, pd_address: VRAM_BASE + 0xc000, generation: 1 };
+    rig.sched.push(&mut rig.objects, shell, &desktop_job, Some(desktop_vm), &mut [], 0).unwrap();
+    rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 101).unwrap();
     let mqd = rig.hw.reserve_vram(4096, 4096).unwrap();
     rig.submit.gfx[0].mqd_vram = mqd;
     rig.submit.gfx[0].mqd_gpu_addr = VRAM_BASE + mqd;
-    // MES acknowledges the reset but the scratch command never executes.
-    rig.hw.scratch_replies = [0, 0xBEEF_CAFE].into();
     let mut finished = Vec::new();
     let outcome = recover(
         &mut rig.recovery,
@@ -1186,6 +1263,13 @@ fn gfx_fault_rebuilds_an_unresponsive_queue_and_replays_the_desktop() {
     assert_eq!(finished, [Some(Error::TimedOut)]);
     assert_eq!(rig.recovery.total_full_resets, 0);
     assert!(rig.hw.scratch_replies.is_empty());
+    assert_eq!(rig.hw.read(gc::CP_VMID_RESET).unwrap(), if user_vm { 0x0001_0002 } else { 0 });
+    if user_vm {
+        assert_eq!(rig.hw.read(gc::GRBM_GFX_INDEX).unwrap(), 0xe000_0000);
+        assert_eq!(rig.hw.read(gc::CP_GFX_INDEX_MUTEX).unwrap() & 1, 0);
+    }
+    let flags = rig.contexts.query2(&rig.sched, desktop, desktop_ctx).unwrap();
+    assert_eq!(flags & (QUERY2_FLAGS_GUILTY | QUERY2_FLAGS_VRAMLOST), 0);
     assert_eq!(rig.contexts.check_submit(app, app_ctx), Err(Error::Canceled));
     assert_eq!(rig.contexts.check_submit(desktop, desktop_ctx), Ok(()));
     assert_eq!(rig.contexts.counters.vram_lost, 0);
@@ -1196,6 +1280,42 @@ fn gfx_fault_rebuilds_an_unresponsive_queue_and_replays_the_desktop() {
     assert!(rig.submit.gfx[0].fence.signaled(&mut rig.hw, replay.hw_seq).unwrap());
     assert_eq!(rig.sched.retire(&rig.submit, &mut rig.objects, &mut |job| finished.push(job.error)), 1);
     assert_eq!(finished, [Some(Error::TimedOut), None]);
+
+    // The same desktop context and VM can submit and retire a new frame.
+    rig.contexts.check_submit(desktop, desktop_ctx).unwrap();
+    rig.sched.push(&mut rig.objects, shell, &desktop_job, Some(desktop_vm), &mut [], 0).unwrap();
+    rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 3000).unwrap();
+    let next = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+    assert_eq!(next.entity, shell);
+    assert_ne!(next.hw_seq, replay.hw_seq);
+    write_vram32(&mut rig.hw, wb, next.hw_seq).unwrap();
+    assert!(rig.submit.gfx[0].fence.signaled(&mut rig.hw, next.hw_seq).unwrap());
+    assert_eq!(rig.sched.retire(&rig.submit, &mut rig.objects, &mut |job| finished.push(job.error)), 1);
+    assert_eq!(finished, [Some(Error::TimedOut), None, None]);
+}
+
+#[test]
+fn direct_reset_requires_both_hardware_release_and_mes_removal() {
+    use slate_xtx::ip::gfx11::Gfx11;
+    use slate_xtx::regs::gc_11_0_0 as gc;
+    let _guard = serial();
+    for deactivates in [false, true] {
+        let mut rig = TestRig::new();
+        let (_, _, entity) = rig.alloc_user_context(304, HW_IP_GFX);
+        rig.submit_user_job(entity, RING_GFX0, 100);
+        let wptr = rig.submit.gfx[0].wptr;
+        rig.hw.gfx_deactivates = deactivates;
+        rig.hw.mes_auto_ack = false;
+        rig.hw.write(gc::CP_GFX_HQD_ACTIVE, 1).unwrap();
+        rig.hw.write(gc::GRBM_GFX_INDEX, 0xe000_0000).unwrap();
+        assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 2, true, |_| {}), Err(Error::TimedOut));
+        assert_eq!(rig.hw.read(gc::CP_VMID_RESET).unwrap(), 0x0001_0004);
+        assert_eq!(rig.hw.read(gc::GRBM_GFX_INDEX).unwrap(), 0xe000_0000);
+        assert_eq!(rig.hw.read(gc::CP_GFX_INDEX_MUTEX).unwrap() & 1, 0);
+        assert_eq!(rig.submit.mes_ring.wptr != 0, deactivates);
+        assert_eq!(rig.submit.gfx[0].wptr, wptr);
+        assert!(!rig.submit.is_ready(RING_GFX0));
+    }
 }
 
 #[test]
@@ -1207,8 +1327,8 @@ fn gfx_reset_requires_a_firmware_ack_before_touching_the_ring() {
     rig.submit_user_job(entity, RING_GFX0, 100);
     let wptr = rig.submit.gfx[0].wptr;
     assert_ne!(wptr, 0);
-    rig.hw.mes_auto_ack = false;
-    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, |_| {}), Err(Error::TimedOut));
+    rig.hw.stall_mes_reset_at = Some(rig.submit.mes_ring.vram_offset);
+    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, false, |_| {}), Err(Error::TimedOut));
     assert_eq!(rig.submit.gfx[0].wptr, wptr);
     assert!(!rig.submit.is_ready(RING_GFX0));
 }
@@ -1225,13 +1345,13 @@ fn gfx_rebuild_never_clears_an_active_queue_or_accepts_an_old_scratch_write() {
     write_vram32(&mut rig.hw, mqd, 0x12345678).unwrap();
     rig.hw.write(CP_GFX_HQD_ACTIVE, 1).unwrap();
     rig.hw.scratch_replies = [0].into();
-    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, |_| {}), Err(Error::Busy));
+    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, false, |_| {}), Err(Error::Busy));
     assert_eq!(read_vram32(&mut rig.hw, mqd), Ok(0x12345678));
     assert!(!rig.submit.is_ready(RING_GFX0));
 
     rig.hw.write(CP_GFX_HQD_ACTIVE, 0).unwrap();
     rig.hw.scratch_replies = [0, 0xDEAD_BEEF].into();
-    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, |_| {}), Err(Error::TimedOut));
+    assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 6, false, |_| {}), Err(Error::TimedOut));
     assert!(rig.hw.scratch_replies.is_empty());
     assert!(!rig.submit.is_ready(RING_GFX0));
 }
@@ -1769,6 +1889,28 @@ fn rc11_vram_reset_magic_full_and_partial_loss() {
     assert_eq!(rig.contexts.check_submit(old_file, old_ctx), Err(Error::Canceled));
 }
 
+#[test]
+fn failed_sentinel_rewrite_does_not_disable_a_reinitialized_card() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    rig.hw.fail_fill_at = rig.recovery.vram_magic.vram_offset();
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::Manual,
+        &mut |_| {},
+    );
+    assert_eq!(outcome, Ok(ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true }));
+    assert!(rig.recovery.last_trace.magic_changed);
+    assert!(!rig.recovery.device_lost);
+    assert!(rig.ops.events.contains(&"verify_and_restore"));
+}
+
 // ---- RC12, RC13, RC15: Guilty vs innocent contexts, wedged events, CPU mapping order
 
 #[test]
@@ -1796,6 +1938,7 @@ fn rc12_rc13_rc15_guilty_vs_innocent_wedged_and_cpu_revocation_order() {
 
     assert_eq!(outcome, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
 
+    assert!(!rig.recovery.last_trace.magic_changed);
     // RC12: guilty is marked guilty and blocked. Mode1 lost VRAM (as upstream assumes),
     // so the innocent context is told so and recreates itself, never marked guilty;
     // a queue reset (rc03) is where the innocent context keeps its state.

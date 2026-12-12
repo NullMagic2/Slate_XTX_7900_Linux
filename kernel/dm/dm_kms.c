@@ -176,6 +176,19 @@ void slate_dm_hw_fini(struct slate_dm *dm)
     mutex_unlock(&dm->dc_lock);
 }
 
+/* After the streams stop there is no longer an interrupt to complete
+ * an armed flip. The IRQ handler uses the same event lock, so an IRQ that
+ * won the race has already consumed the reference. Caller holds dc_lock. */
+static void slate_dm_finish_stopped_flips(struct slate_dm *dm)
+{
+    int index;
+
+    for (index = 0; dm->drm && index < dm->num_crtcs; index++) {
+        if (dm->crtcs[index])
+            slate_dm_flip_done(dm, dm->crtcs[index]);
+    }
+}
+
 /* amdgpu_dm_commit_zero_streams: every stream off, the planes with them. */
 static void slate_dm_commit_zero_streams(struct slate_dm *dm)
 {
@@ -185,7 +198,9 @@ static void slate_dm_commit_zero_streams(struct slate_dm *dm)
     params.stream_count = 0;
     params.power_source = DC_POWER_SOURCE_AC;
 
-    if (dc_commit_streams(dm->dc, &params) != DC_OK)
+    if (dc_commit_streams(dm->dc, &params) == DC_OK)
+        slate_dm_finish_stopped_flips(dm);
+    else
         drm_warn(dm->drm, "committing zero streams failed\n");
 }
 
@@ -197,7 +212,7 @@ int slate_dm_freeze(struct slate_dm *dm, u64 *copy)
 
     *copy = 0;
     mutex_lock(&dm->dc_lock);
-    dm->frozen = true;
+    WRITE_ONCE(dm->frozen, true);
 
     if (!dm->dc || !dm->hw_ready) {
         mutex_unlock(&dm->dc_lock);
@@ -228,6 +243,10 @@ int slate_dm_replay(struct slate_dm *dm, u64 copy)
 
     if (!dm->dc || dm->lost)
         goto thaw;
+
+    /* The ASIC reset has now stopped even a stream that DC could not
+     * disable. No new flips can be armed until thaw. */
+    slate_dm_finish_stopped_flips(dm);
 
     /* Zero-stream commit cleared encoder assignments on the live state only. */
     if (state)
@@ -286,11 +305,13 @@ int slate_dm_replay(struct slate_dm *dm, u64 copy)
         }
     }
 
-    if (!error)
-        slate_dm_irq_resume(dm);
+    if (!error) {
+        slate_dm_irq_resume(dm, false);
+        slate_dm_irq_resume(dm, true);
+    }
 thaw:
     drm_info(dm->drm, "Mode1 display: replay status=%d\n", error);
-    dm->frozen = false;
+    WRITE_ONCE(dm->frozen, false);
     mutex_unlock(&dm->dc_lock);
     wake_up_all(&dm->thaw);
 
@@ -306,7 +327,7 @@ void slate_dm_hold_static(struct slate_dm *dm)
 {
     mutex_lock(&dm->dc_lock);
     dm->lost = true;
-    dm->frozen = false;
+    WRITE_ONCE(dm->frozen, false);
     mutex_unlock(&dm->dc_lock);
     wake_up_all(&dm->thaw);
 }
@@ -316,6 +337,7 @@ void slate_dm_hold_static(struct slate_dm *dm)
 int slate_dm_suspend(struct slate_dm *dm, u64 *saved)
 {
     struct drm_atomic_state *state = NULL;
+    int index;
 
     *saved = 0;
 
@@ -331,6 +353,10 @@ int slate_dm_suspend(struct slate_dm *dm, u64 *saved)
     /* The disable commit can queue a memory clock update. Drain it before
      * powering down. Hotplug and suspend share the ordered display queue. */
     cancel_delayed_work_sync(&dm->power_work);
+    for (index = 0; index < dm->num_connectors; index++) {
+        if (dm->connectors[index])
+            cancel_delayed_work(&dm->connectors[index]->hdmi_work);
+    }
     mutex_lock(&dm->dc_lock);
 
     if (dm->dc && dm->hw_ready) {
@@ -344,6 +370,39 @@ int slate_dm_suspend(struct slate_dm *dm, u64 *saved)
 
     *saved = (u64)(uintptr_t)state;
     return 0;
+}
+
+/* dm_destroy_cached_state: keep DRM framebuffer and mode references, but
+ * recreate the DC objects against the newly detected sinks and hardware. */
+static void slate_dm_prepare_resume(struct drm_atomic_state *state)
+{
+    struct drm_crtc_state *base;
+    struct drm_plane_state *plane_base;
+    struct drm_crtc *crtc;
+    struct drm_plane *plane;
+    int index;
+
+    for_each_new_crtc_in_state(state, crtc, base, index) {
+        struct slate_dm_crtc_state *saved = to_slate_crtc_state(base);
+
+        base->active_changed = true;
+        base->color_mgmt_changed = true;
+        memset(&saved->freesync_config, 0, sizeof(saved->freesync_config));
+        saved->vrr_supported = false;
+        if (saved->stream) {
+            dc_stream_release(saved->stream);
+            saved->stream = NULL;
+        }
+    }
+
+    for_each_new_plane_in_state(state, plane, plane_base, index) {
+        struct slate_dm_plane_state *saved = to_slate_plane_state(plane_base);
+
+        if (saved->dc_state) {
+            dc_plane_state_release(saved->dc_state);
+            saved->dc_state = NULL;
+        }
+    }
 }
 
 /* dm_resume for S3: DMUB and DC up again, every link re-detected (a monitor may have
@@ -364,36 +423,53 @@ int slate_dm_resume(struct slate_dm *dm, u64 saved)
         dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D0);
         dc_resume(dm->dc);
         WRITE_ONCE(dm->hw_ready, true);
-        slate_dm_irq_resume(dm);
-
-        for (index = 0; index < dm->dc->link_count && index < SLATE_DM_MAX_LINKS; index++) {
-            struct dc_link *link = dc_get_link_at_index(dm->dc, index);
-
-            if (link && link->priv)
-                dc_link_detect(link, DETECT_REASON_RESUMEFROMS3S4);
-        }
+        slate_dm_irq_resume(dm, false);
     }
-
     mutex_unlock(&dm->dc_lock);
 
-    if (error || !dm->drm)
+    if (error)
         return error;
 
-    slate_dm_connector_detect_all(dm);
-    mutex_lock(&dm->dc_lock);
-    slate_dm_report_timings(dm);
-    mutex_unlock(&dm->dc_lock);
-    slate_dm_cec_suspend(dm, false);
-    /* Hub topologies come back before the saved state needs their payloads. */
-    slate_dm_mst_resume(dm);
+    if (dm->drm) {
+        slate_dm_cec_suspend(dm, false);
+        slate_dm_mst_resume(dm);
+    }
+
+    for (index = 0; dm->drm && index < dm->num_connectors; index++) {
+        struct slate_dm_connector *connector = dm->connectors[index];
+        bool detected;
+
+        if (!connector || !connector->link)
+            continue;
+        mutex_lock(&dm->dc_lock);
+        dc_exit_ips_for_hw_access(dm->dc);
+        detected = dc_link_detect(connector->link, DETECT_REASON_RESUMEFROMS3S4);
+        mutex_unlock(&dm->dc_lock);
+        if (!detected && connector->base.connector_type == DRM_MODE_CONNECTOR_HDMIA) {
+            /* As on hotplug, don't publish a partially read EDID. */
+            drm_warn(dm->drm, "%s: HDMI not ready at resume, reprobing\n", connector->base.name);
+            set_bit(connector->link->link_index, &dm->hpd_pending);
+            queue_work(dm->wq, &dm->hotplug_work);
+            continue;
+        }
+        slate_dm_connector_update(connector);
+    }
 
     /* drm_atomic_helper_resume puts the state; Rust's owner keeps its own reference. */
-    if (state) {
+    if (dm->drm && state) {
+        slate_dm_prepare_resume(state);
         drm_atomic_state_get(state);
         error = drm_atomic_helper_resume(dm->drm, state);
     }
 
-    drm_kms_helper_hotplug_event(dm->drm);
+    mutex_lock(&dm->dc_lock);
+    slate_dm_irq_resume(dm, true);
+    if (dm->drm)
+        slate_dm_report_timings(dm);
+    mutex_unlock(&dm->dc_lock);
+
+    if (dm->drm)
+        drm_kms_helper_hotplug_event(dm->drm);
     return error;
 }
 
@@ -821,28 +897,6 @@ static bool slate_dm_arm_flip(struct slate_dm *dm, struct drm_crtc *base, struct
     return true;
 }
 
-/* DC flipped nothing, so no flip interrupt will come for the armed event: send it. */
-static void slate_dm_disarm_flip(struct slate_dm *dm, struct drm_crtc *base)
-{
-    struct slate_dm_crtc *crtc = to_slate_crtc(base);
-    unsigned long flags;
-
-    spin_lock_irqsave(&dm->drm->event_lock, flags);
-
-    if (crtc->flip_pending) {
-        crtc->flip_pending = false;
-
-        if (crtc->event) {
-            drm_crtc_send_vblank_event(base, crtc->event);
-            crtc->event = NULL;
-        }
-
-        drm_crtc_vblank_put(base);
-    }
-
-    spin_unlock_irqrestore(&dm->drm->event_lock, flags);
-}
-
 /* An event no flip interrupt was armed for (a modeset, a disabled CRTC, a commit
  * without surfaces) is sent at once, as at the end of amdgpu_dm_atomic_commit_tail. */
 static void slate_dm_send_event(struct slate_dm *dm, struct drm_crtc *base, struct drm_crtc_state *state)
@@ -949,34 +1003,32 @@ static bool slate_dm_fill_surface(struct slate_dm *dm, struct drm_plane_state *b
  * in z order, through dc_update_planes_and_stream, with the commit's event armed for
  * the flip interrupt first. After the state swap plane->state is the new state of
  * every plane, in the commit or not. */
-static void slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, struct slate_dm_crtc_state *crtc_state,
+static bool slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, struct slate_dm_crtc_state *crtc_state,
                                    bool full)
 {
     struct slate_dm_surface *surfaces;
     struct drm_plane *plane;
-    bool armed;
+    bool armed, applied = false;
     int count = 0;
 
     if (!crtc_state->stream)
-        return;
+        return false;
 
     surfaces = kcalloc(MAX_SURFACES, sizeof(*surfaces), GFP_KERNEL);
     if (!surfaces)
-        return;
+        return false;
 
     drm_for_each_plane_mask(plane, crtc->dev, crtc_state->base.plane_mask) {
-        if (plane->type == DRM_PLANE_TYPE_CURSOR || count == MAX_SURFACES)
+        if (plane->type == DRM_PLANE_TYPE_CURSOR || !plane->state->visible)
             continue;
 
-        if (slate_dm_fill_surface(dm, plane->state, &surfaces[count], full))
-            count++;
+        if (count == MAX_SURFACES || !slate_dm_fill_surface(dm, plane->state, &surfaces[count], full))
+            goto out;
+        count++;
     }
 
-    if (!count) {
-        dc_update_planes_and_stream(dm->dc, NULL, 0, crtc_state->stream, NULL);
-        kfree(surfaces);
-        return;
-    }
+    if (!count || !crtc->primary->state->visible)
+        goto out;
 
     armed = slate_dm_arm_flip(dm, crtc, &crtc_state->base);
 
@@ -988,21 +1040,51 @@ static void slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, s
         for (index = 0; index < count; index++)
             updates[index] = surfaces[index].update;
 
-
         stream_update.stream = crtc_state->stream;
         stream_update.out_transfer_func = &crtc_state->stream->out_transfer_func;
         stream_update.gamut_remap = &crtc_state->stream->gamut_remap_matrix;
-        if (!dc_update_planes_and_stream(dm->dc, updates, count, crtc_state->stream,
-                                         full && crtc_state->base.color_mgmt_changed ? &stream_update : NULL) &&
-            armed)
-            slate_dm_disarm_flip(dm, crtc);
+        applied = dc_update_planes_and_stream(dm->dc, updates, count, crtc_state->stream,
+                                              full && crtc_state->base.color_mgmt_changed ? &stream_update : NULL);
+        if (!applied && armed)
+            slate_dm_flip_done(dm, to_slate_crtc(crtc));
     }
 
+out:
     kfree(surfaces);
+    return applied;
+}
+
+/* A DRM CRTC index is not a hardware timing generator number. DC can
+ * choose another OTG when the active set of monitors changes. */
+static bool slate_dm_bind_otg(struct slate_dm_crtc *display, struct dc_stream_state *stream,
+                              struct dc_state *context)
+{
+    const struct dc_stream_status *status = dc_stream_get_status(stream);
+
+    if (!status && context)
+        status = dc_state_get_stream_status(context, stream);
+    if (!status || status->primary_otg_inst < 0 || status->primary_otg_inst >= SLATE_DM_MAX_CRTCS)
+        return false;
+
+    WRITE_ONCE(display->otg_inst, status->primary_otg_inst);
+    return true;
 }
 
 static void slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
                                   struct drm_crtc_state *new_base);
+
+/* A reset can begin between the wait and mutex acquisition. Test frozen
+ * under the same lock that serializes freeze, stream programming and replay. */
+static void slate_dm_lock_commit(struct slate_dm *dm)
+{
+    for (;;) {
+        mutex_lock(&dm->dc_lock);
+        if (!dm->frozen)
+            return;
+        mutex_unlock(&dm->dc_lock);
+        wait_event(dm->thaw, !READ_ONCE(dm->frozen));
+    }
+}
 
 /* amdgpu_dm_atomic_commit_tail, reduced: wait out a reset, commit the validated
  * streams, program planes with their flip events armed, cursors, send the remaining
@@ -1016,27 +1098,26 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     struct drm_plane_state *old_plane, *new_plane;
     struct drm_plane *plane;
     struct drm_crtc *crtc;
+    unsigned long failed = 0;
     int index;
-
     bool committed = true;
 
     /* As amdgpu_dm_atomic_commit_tail: the vblank code times each CRTC from the mode set here. */
     drm_atomic_helper_update_legacy_modeset_state(drm, state);
 
     slate_dm_mst_wait_for_dependencies(state);
-    wait_event(dm->thaw, !dm->frozen);
+    slate_dm_lock_commit(dm);
 
     for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
         if (old_base->active && (!new_base->active || drm_atomic_crtc_needs_modeset(new_base))) {
             drm_crtc_vblank_off(crtc);
+            WRITE_ONCE(to_slate_crtc(crtc)->otg_inst, -1);
             slate_dm_set_irq_stream(to_slate_crtc(crtc), NULL);
         }
     }
 
     /* Finish sampling the outgoing mode before switching timing constants. */
     drm_atomic_helper_calc_timestamping_constants(state);
-
-    mutex_lock(&dm->dc_lock);
 
     if (!dm->lost && dm->hw_ready) {
         if (dm_state->context) {
@@ -1058,16 +1139,34 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
 
         for_each_new_crtc_in_state(state, crtc, new_base, index) {
             struct slate_dm_crtc_state *crtc_state = to_slate_crtc_state(new_base);
+            struct dc_stream_state *stream = crtc_state->stream;
+            struct slate_dm_crtc *display = to_slate_crtc(crtc);
+            bool modeset = drm_atomic_crtc_needs_modeset(new_base);
 
-            if (!new_base->active || !crtc_state->stream)
+            if (!committed || !new_base->active || !stream)
                 continue;
+
+            if (modeset && !slate_dm_bind_otg(display, stream, dm_state->context)) {
+                drm_err(drm, "CRTC %u: no timing generator after modeset\n", crtc->base.id);
+                failed |= BIT(index);
+                continue;
+            }
 
             /* A colour-only change rides a stream update (amdgpu_dm_commit_planes). */
             if (new_base->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(new_base))
                 slate_dm_color_update_crtc(crtc_state);
 
-            slate_dm_commit_planes(dm, crtc, crtc_state, dm_state->context != NULL || new_base->color_mgmt_changed);
-            slate_dm_update_vrr(dm, to_slate_crtc(crtc), crtc_state);
+            if (!slate_dm_commit_planes(dm, crtc, crtc_state, dm_state->context || new_base->color_mgmt_changed)) {
+                dev_err_ratelimited(drm->dev, "CRTC %u: framebuffer update failed\n", crtc->base.id);
+                failed |= BIT(index);
+                continue;
+            }
+            if (modeset && dc_is_hdmi_signal(stream->signal))
+                drm_info(drm, "HDMI CRTC %u OTG %d: pixel=%u kHz PHY=%d kHz bpc=%u encoding=%u SCDC=%d, planes applied\n",
+                         crtc->base.id, display->otg_inst, stream->timing.pix_clk_100hz / 10, stream->phy_pix_clk,
+                         slate_dm_bpc(stream->timing.display_color_depth), stream->timing.pixel_encoding,
+                         stream->sink->edid_caps.scdc_present);
+            slate_dm_update_vrr(dm, display, crtc_state);
         }
 
         if (committed) {
@@ -1077,20 +1176,19 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
         }
     }
 
-    mutex_unlock(&dm->dc_lock);
-
     for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
         if (new_base->active && (!old_base->active || drm_atomic_crtc_needs_modeset(new_base))) {
-            if (committed && !dm->lost && dm->hw_ready)
+            if (committed && !(failed & BIT(index)) && !dm->lost && dm->hw_ready)
                 slate_dm_set_irq_stream(to_slate_crtc(crtc), to_slate_crtc_state(new_base)->stream);
             drm_crtc_vblank_on(crtc);
         }
     }
 
     for_each_oldnew_plane_in_state(state, plane, old_plane, new_plane, index) {
-        if (plane->type == DRM_PLANE_TYPE_CURSOR && !dm->lost)
+        if (plane->type == DRM_PLANE_TYPE_CURSOR && !dm->lost && dm->hw_ready && committed)
             slate_dm_cursor_update(dm, plane, old_plane);
     }
+    mutex_unlock(&dm->dc_lock);
 
     for_each_new_crtc_in_state(state, crtc, new_base, index)
         slate_dm_send_event(dm, crtc, new_base);
@@ -1135,7 +1233,7 @@ static int slate_dm_crtc_init(struct slate_dm *dm, int index)
         return -ENOMEM;
 
     crtc->dm = dm;
-    crtc->otg_inst = index;
+    crtc->otg_inst = -1;
     spin_lock_init(&crtc->stream_lock);
 
     error = drm_crtc_init_with_planes(dm->drm, &crtc->base, primary, cursor, &slate_dm_crtc_funcs, NULL);

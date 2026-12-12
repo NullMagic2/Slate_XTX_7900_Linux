@@ -931,10 +931,9 @@ fn irq_bottom_half(cookie: u64) -> bool {
         video::begin_use(&mut bridge, device);
         faults = device.irq_stats.take_vm_faults();
         cp_faults = device.irq_stats.take_cp_faults();
-        if !device.recovery.coredump.gfx_headers_attempted && cp_faults.iter().flatten().any(|fault| {
-            fault.kind == slate_xtx::submit::irq::FaultKind::BadOpcode
-                && fault.ring == Some(slate_xtx::submit::state::RING_GFX0)
-        }) {
+        if !device.recovery.coredump.gfx_headers_attempted
+            && cp_faults.iter().flatten().any(|fault| fault.ring == Some(slate_xtx::submit::state::RING_GFX0))
+        {
             recovery::capture_gfx_headers(index, &mut bridge, device);
         }
         has_user_queues = cp_faults.iter().flatten().any(|fault| fault.ring.is_none()) && device.userq.any_mapped();

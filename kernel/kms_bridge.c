@@ -340,9 +340,14 @@ static void slate_dm_fbdev_work(struct work_struct *work)
 void slate_xtx_kms_registered(struct drm_device *drm, u64 cookie)
 {
     struct slate_dm *dm = slate_dm_lookup(cookie);
+    unsigned long flags;
 
     if (!dm || dm->drm != drm)
         return;
+
+    spin_lock_irqsave(&dm->irq_lock, flags);
+    dm->restore_enabled = true;
+    spin_unlock_irqrestore(&dm->irq_lock, flags);
 
     queue_work(dm->wq, &dm->mst_start_work);
     queue_work(dm->wq, &dm->fbdev_work);
@@ -352,9 +357,21 @@ void slate_xtx_kms_registered(struct drm_device *drm, u64 cookie)
 void slate_xtx_kms_unregistering(struct drm_device *drm)
 {
     struct slate_dm *dm = slate_dm_lookup((u64)(uintptr_t)drm->dev_private);
+    unsigned long flags;
+    int i;
 
     if (!dm || dm->drm != drm)
         return;
+
+    /* Close the enqueue gate before draining the independent HDMI workers.
+     * Recovery can still run on dm->wq while a modeset finishes. */
+    spin_lock_irqsave(&dm->irq_lock, flags);
+    dm->restore_enabled = false;
+    spin_unlock_irqrestore(&dm->irq_lock, flags);
+    for (i = 0; i < dm->num_connectors; i++) {
+        if (dm->connectors[i])
+            cancel_work_sync(&dm->connectors[i]->restore_work);
+    }
 
     cancel_work_sync(&dm->fbdev_work);
     cancel_work_sync(&dm->mst_start_work);

@@ -81,6 +81,14 @@ pub enum ResetSource {
 }
 
 impl ResetSource {
+    fn job_finished(&self, hw: &mut impl GpuMemory, s: &mut SubmitState) -> bool {
+        let Self::JobTimeout { ring, hw_seq, .. } = *self else { return false };
+        if let Some(r) = s.ring_mut(ring).filter(|r| r.fence.is_initialized()) {
+            let _ = r.fence.signaled(hw, hw_seq);
+        }
+        seq_passed(s.observed_seq(ring), hw_seq)
+    }
+
     pub const fn label(&self) -> &'static str {
         match self {
             ResetSource::JobTimeout { .. } => "job_timeout",
@@ -427,14 +435,8 @@ where
         return Err(Error::Busy);
     }
 
-    // RC01 edge case: timer fired while the job just signalled on hardware.
-    if let ResetSource::JobTimeout { ring, hw_seq, .. } = source {
-        if let Some(r) = s.ring_mut(ring).filter(|r| r.fence.is_initialized()) {
-            let _ = r.fence.signaled(hw, hw_seq);
-        }
-        if seq_passed(s.observed_seq(ring), hw_seq) {
-            return Ok(ResetOutcome::JobAlreadySignaled);
-        }
+    if source.job_finished(hw, s) {
+        return Ok(ResetOutcome::JobAlreadySignaled);
     }
 
     // RC17: recovery must obtain its scratch budget exclusively from the RS01 pool.
@@ -470,6 +472,9 @@ where
 
     // Attempt per-queue reset for job timeouts, CP faults with a known ring, or video.
     let queue_attempt = match source {
+        // Hardware kept running during the dump. This is the last check
+        // before any reset request can invalidate the fence writeback.
+        ResetSource::JobTimeout { .. } if source.job_finished(hw, s) => Some(Ok(ResetOutcome::JobAlreadySignaled)),
         ResetSource::JobTimeout { ring, slot, entity, is_kernel, .. } => try_queue_reset(
             recovery,
             hw,
@@ -513,7 +518,7 @@ where
     };
 
     if let Some(Ok(outcome)) = queue_attempt {
-        if let Some(entity) = resume_gfx {
+        if let (ResetOutcome::QueueReset { .. }, Some(entity)) = (outcome, resume_gfx) {
             contexts.resume_gfx_context(sched, entity, ops.now_ms());
         }
         recovery.in_progress = false;
@@ -638,11 +643,6 @@ where
         return None;
     }
 
-    // A kernel SDMA job (a move or a page-table update) is reset like any other: the
-    // innocent page-table writes are re-emitted, and they are idempotent (RC05), so memory
-    // moves continue without a Mode1 reset.
-    let _ = is_kernel;
-
     // RC07: probe MES with a short deadline first; an unresponsive MES skips straight to Mode1.
     if !recovery.check_mes_health(hw, s) {
         ops.trace(format_args!("queue reset unavailable: MES health check failed"));
@@ -654,7 +654,9 @@ where
 
     let reset_res = match ring_type {
         RingType::Gfx if ring_id == RING_GFX0 => {
-            Gfx11::reset_kgq(hw, s, guilty_slot.map_or(0, |slot| sched.job_vmid(slot)), |msg| ops.trace(msg))
+            let vmid = guilty_slot.map_or(0, |slot| sched.job_vmid(slot));
+            let cp_fault = !is_kernel && guilty_slot.is_some_and(|slot| sched.gfx_cp_fault(s, slot));
+            Gfx11::reset_kgq(hw, s, vmid, cp_fault, |msg| ops.trace(msg))
         }
         RingType::Compute if (RING_COMPUTE0..RING_KIQ).contains(&ring_id) => {
             reset_mes_compute(hw, s, sched, objects, ops, ring_id, done)
@@ -1021,15 +1023,12 @@ where
     // 7. Verify (RC11, RC12): check VRAM reset magic, abort in-flight jobs, verify rings.
     enter_state(recovery, ResetState::Verify);
     check_deadline(ops, ResetState::Verify)?;
-    // amdgpu_device_check_vram_lost: a changed magic means lost, and a Mode1 reset always
-    // counts as lost (the magic can survive while other memory did not). The magic is
-    // checked and rewritten either way, so its result is in the trace for the report.
-    let magic_changed = match recovery.vram_magic.vram_offset() {
-        Some(_) => recovery.vram_magic.check_and_rewrite(hw).map_err(|error| (ResetState::Verify, error))?,
-        None => true,
-    };
-    recovery.last_trace.magic_changed = magic_changed;
-    let vram_lost = magic_changed || MODE1_LOSES_VRAM;
+    // Mode1 invalidates VRAM by policy. The sentinel is diagnostic only:
+    // neither a match nor a failed sample establishes the state of other buffers.
+    let sample = recovery.vram_magic.check_and_rewrite(hw);
+    recovery.last_trace.magic_changed = sample.unwrap_or(true);
+    ops.trace(format_args!("Mode1 assumes VRAM loss, sentinel changed={:?}", sample));
+    let vram_lost = MODE1_LOSES_VRAM;
     let guilty_entity = source.guilty_entity().filter(|&e| e >= FIRST_CONTEXT_ENTITY);
     sched.abort_inflight_for_full_reset(objects, guilty_entity, vram_lost, done);
     ops.verify_and_restore(hw, s, vram_lost).map_err(|error| (ResetState::Verify, error))?;

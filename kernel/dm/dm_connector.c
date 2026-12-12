@@ -27,6 +27,7 @@
 #include "dm.h"
 #include "dc_dsc.h"
 #include "inc/core_types.h"
+#include "inc/hw/link_encoder.h"
 #include "modules/inc/mod_info_packet.h"
 
 /* The TMDS clock above which DVI needs both links (update_stream_signal), in kHz. */
@@ -37,8 +38,18 @@ enum dc_color_depth slate_dm_color_depth(const struct drm_connector *connector, 
 {
     u8 bpc = connector->display_info.bpc ? connector->display_info.bpc : 8;
 
-    if (y420)
-        bpc = 8;
+    if (y420) {
+        u8 modes = connector->display_info.hdmi.y420_dc_modes;
+
+        if (modes & DRM_EDID_YCBCR420_DC_48)
+            bpc = 16;
+        else if (modes & DRM_EDID_YCBCR420_DC_36)
+            bpc = 12;
+        else if (modes & DRM_EDID_YCBCR420_DC_30)
+            bpc = 10;
+        else
+            bpc = 8;
+    }
 
     if (requested_bpc > 0) {
         bpc = min_t(u8, bpc, requested_bpc);
@@ -61,33 +72,55 @@ enum dc_color_depth slate_dm_color_depth(const struct drm_connector *connector, 
     }
 }
 
-/* amdgpu_dm_get_output_color_space for the encodings Slate produces: RGB uses limited
- * range on HDMI CEA modes (CTA-861 5.1), YCbCr 4:2:0 uses BT.709 or BT.601. */
-static enum dc_color_space slate_dm_color_space(const struct dc_crtc_timing *timing,
-                                                const struct drm_connector *connector, enum signal_type signal)
+/* As in adjust_colour_depth_from_display_info, fit the TMDS character
+ * clock, including deep colour and subsampling. Slate uses TMDS, not FRL. */
+static bool slate_dm_fit_hdmi(struct dc_crtc_timing *timing, const struct drm_display_info *info)
 {
-    if (timing->pixel_encoding == PIXEL_ENCODING_YCBCR420) {
-        return timing->pix_clk_100hz > 270300 ? COLOR_SPACE_YCBCR709 : COLOR_SPACE_YCBCR601;
-    }
+    u32 limit = info->hdmi.scdc.supported ? 600000 : 340000;
+    u32 clock = timing->pix_clk_100hz / 10;
+    int depth;
 
-    if (dc_is_hdmi_signal(signal) && connector->display_info.is_hdmi && timing->vic > 1)
-        return COLOR_SPACE_SRGB_LIMITED;
+    if (info->max_tmds_clock > 0)
+        limit = min_t(u32, limit, info->max_tmds_clock);
+    if (timing->pixel_encoding == PIXEL_ENCODING_YCBCR420)
+        clock /= 2;
+
+    for (depth = timing->display_color_depth; depth >= COLOR_DEPTH_888; depth--) {
+        if (depth != COLOR_DEPTH_141414 && clock * slate_dm_bpc(depth) <= limit * 8) {
+            timing->display_color_depth = depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+static enum dc_color_space slate_dm_color_space(const struct dc_crtc_timing *timing)
+{
+    if (timing->pixel_encoding != PIXEL_ENCODING_RGB)
+        return timing->pix_clk_100hz > 270300 ? COLOR_SPACE_YCBCR709 : COLOR_SPACE_YCBCR601;
 
     return COLOR_SPACE_SRGB;
 }
 
 /* fill_stream_properties_from_drm_display_mode for a new stream (no old stream). */
-static void slate_dm_fill_timing(struct dc_stream_state *stream, const struct drm_display_mode *mode,
-                                 const struct drm_connector *connector, int requested_bpc)
+static bool slate_dm_fill_timing(struct dc_stream_state *stream, const struct drm_display_mode *mode,
+                                 struct drm_connector *connector, int requested_bpc)
 {
     struct dc_crtc_timing *timing = &stream->timing;
-    bool y420 = drm_mode_is_420_only(&connector->display_info, mode);
+    const struct drm_display_info *info = &connector->display_info;
+    bool hdmi = stream->signal == SIGNAL_TYPE_HDMI_TYPE_A;
+    bool y420 = drm_mode_is_420_only(info, mode);
+
+    if (hdmi && y420 && !connector->ycbcr_420_allowed)
+        return false;
 
     timing->h_border_left = 0;
     timing->h_border_right = 0;
     timing->v_border_top = 0;
     timing->v_border_bottom = 0;
     timing->pixel_encoding = y420 ? PIXEL_ENCODING_YCBCR420 : PIXEL_ENCODING_RGB;
+    if (hdmi && !y420 && (info->color_formats & DRM_COLOR_FORMAT_YCBCR444))
+        timing->pixel_encoding = PIXEL_ENCODING_YCBCR444;
     timing->timing_3d_format = TIMING_3D_FORMAT_NONE;
     timing->display_color_depth = slate_dm_color_depth(connector, y420, requested_bpc);
     timing->scan_type = SCANNING_TYPE_NODATA;
@@ -106,9 +139,29 @@ static void slate_dm_fill_timing(struct dc_stream_state *stream, const struct dr
     timing->pix_clk_100hz = mode->crtc_clock * 10;
     timing->aspect_ratio = (enum dc_aspect_ratio)mode->picture_aspect_ratio;
 
+    if (hdmi) {
+        struct hdmi_avi_infoframe avi = { 0 };
+        struct hdmi_vendor_infoframe vendor = { 0 };
+
+        if (!drm_hdmi_avi_infoframe_from_display_mode(&avi, connector, mode))
+            timing->vic = avi.video_code;
+        if (!drm_hdmi_vendor_infoframe_from_display_mode(&vendor, connector, mode))
+            timing->hdmi_vic = vendor.vic;
+
+        if (!slate_dm_fit_hdmi(timing, info)) {
+            if (y420 || !connector->ycbcr_420_allowed || !drm_mode_is_420_also(info, mode))
+                return false;
+            timing->pixel_encoding = PIXEL_ENCODING_YCBCR420;
+            timing->display_color_depth = slate_dm_color_depth(connector, true, requested_bpc);
+            if (!slate_dm_fit_hdmi(timing, info))
+                return false;
+        }
+    }
+
     stream->out_transfer_func.type = TF_TYPE_PREDEFINED;
     stream->out_transfer_func.tf = TRANSFER_FUNCTION_SRGB;
-    stream->output_color_space = slate_dm_color_space(timing, connector, stream->signal);
+    stream->output_color_space = slate_dm_color_space(timing);
+    return true;
 }
 
 /* update_dsc_caps and apply_dsc_policy_for_stream for a DP sink without a converter:
@@ -177,7 +230,7 @@ static void slate_dm_fill_audio(struct audio_info *audio, const struct drm_conne
 }
 
 /* create_stream_for_sink without scaling: the stream runs the mode as given (or the
- * FreeSync video base), in RGB unless 4:2:0-only, with DSC when the link needs it. */
+ * FreeSync video base), with HDMI format negotiation and DSC when the link needs it. */
 struct dc_stream_state *slate_dm_create_stream(struct slate_dm_connector *connector,
                                                const struct drm_display_mode *drm_mode,
                                                const struct drm_connector_state *state)
@@ -203,7 +256,10 @@ struct dc_stream_state *slate_dm_create_stream(struct slate_dm_connector *connec
 
     stream->dm_stream_context = connector;
     stream->timing.flags.LTE_340MCSC_SCRAMBLE = connector->base.display_info.hdmi.scdc.scrambling.low_rates;
-    slate_dm_fill_timing(stream, &mode, &connector->base, requested_bpc);
+    if (!slate_dm_fill_timing(stream, &mode, &connector->base, requested_bpc)) {
+        dc_stream_release(stream);
+        return NULL;
+    }
 
     stream->src.x = 0;
     stream->src.y = 0;
@@ -630,8 +686,10 @@ void slate_dm_connector_reset(struct drm_connector *connector)
 
     connector->state = NULL;
 
-    if (state)
+    if (state) {
+        state->base.max_requested_bpc = 8;
         __drm_atomic_helper_connector_reset(connector, &state->base);
+    }
 }
 
 struct drm_connector_state *slate_dm_connector_duplicate_state(struct drm_connector *connector)
@@ -710,6 +768,7 @@ int slate_dm_connector_init(struct slate_dm *dm, struct dc_link *link, int index
     connector->link = link;
     connector->audio_inst = -1;
     INIT_DELAYED_WORK(&connector->hdmi_work, slate_dm_hdmi_work);
+    INIT_WORK(&connector->restore_work, slate_dm_restore_work);
 
     error = drm_encoder_init(drm, &connector->encoder, &slate_dm_encoder_funcs, DRM_MODE_ENCODER_TMDS, NULL);
     if (error) {
@@ -728,6 +787,8 @@ int slate_dm_connector_init(struct slate_dm *dm, struct dc_link *link, int index
 
     drm_connector_helper_add(&connector->base, &slate_dm_connector_helper_funcs);
     connector->base.polled = DRM_CONNECTOR_POLL_HPD;
+    if (type == DRM_MODE_CONNECTOR_HDMIA && link->link_enc)
+        connector->base.ycbcr_420_allowed = link->link_enc->features.hdmi_ycbcr420_supported;
     connector->base.interlace_allowed = false;
     connector->base.doublescan_allowed = false;
     drm_connector_attach_encoder(&connector->base, &connector->encoder);

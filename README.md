@@ -22,16 +22,16 @@ resume.
 ## Experimental desktop packages for 0.4
 
 Each package includes the Slate XTX 7900 driver and Slate Display for GNOME.
-Desktop boot and HDMI wake are experimental. A monitor can stay black after
-screen blanking even while the desktop responds. Revision 13 includes a
-candidate fix that still needs a physical wake test. Save your work and keep
-the standard Linux boot entry available for recovery.
+The driver tries to recover a stalled graphics queue while other applications
+keep using their existing contexts. If the GPU needs a full reset, the desktop
+session can still end. Save your work before testing and keep the standard
+Linux boot entry available for recovery.
 
 Choose a distribution for installation instructions and checksums.
 
-- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-13)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-13)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-13)
+- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-17)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-17)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-17)
 
 The packages use DKMS to build the module locally. Automatic boot setup
 requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and

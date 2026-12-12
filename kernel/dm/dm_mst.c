@@ -335,7 +335,7 @@ static struct drm_encoder *slate_dm_mst_best_encoder(struct drm_connector *base,
     if (!dm || !connector_state || !connector_state->crtc)
         return NULL;
 
-    return &dm->mst_encoders[to_slate_crtc(connector_state->crtc)->otg_inst];
+    return &dm->mst_encoders[drm_crtc_index(connector_state->crtc)];
 }
 
 /* dm_dp_mst_detect: the port's state from the topology; a port whose display went

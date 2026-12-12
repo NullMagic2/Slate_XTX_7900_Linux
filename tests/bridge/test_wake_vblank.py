@@ -7,8 +7,8 @@ dm = Path(__file__).resolve().parents[2] / "kernel/dm"
 kms = (dm / "dm_kms.c").read_text()
 state = (dm / "dm_state.c").read_text()
 tail = kms[kms.index("static void slate_dm_commit_tail("):]
-off = tail[tail.index("    for_each_oldnew_crtc_in_state"):tail.index("    mutex_lock(&dm->dc_lock);")]
-on = tail[tail.index("    for_each_oldnew_crtc_in_state", tail.index("    mutex_unlock(&dm->dc_lock);")):
+off = tail[tail.index("    for_each_oldnew_crtc_in_state"):tail.index("    if (!dm->lost && dm->hw_ready)")]
+on = tail[tail.index("    for_each_oldnew_crtc_in_state", tail.index("            slate_dm_report_timings(dm);")):
           tail.index("    for_each_oldnew_plane_in_state")]
 program = r"""
 #include <assert.h>
@@ -22,12 +22,14 @@ struct slate_dm_crtc_state {
     struct dc_stream_state *stream;
 };
 struct drm_crtc {
-    int stream_lock;
+    int stream_lock, otg_inst;
     struct dc_stream_state *irq_stream;
     struct slate_dm_crtc_state *state;
 };
 struct drm_display_mode { int crtc_vtotal; };
 struct slate_dm { bool hw_ready, lost; };
+#define BIT(i) (1UL << (i))
+#define WRITE_ONCE(a,b) ((a)=(b))
 #define slate_dm_crtc drm_crtc
 #define to_slate_crtc(c) (c)
 #define to_slate_crtc_state(s) (s)
@@ -61,6 +63,7 @@ static void check(struct drm_crtc *crtc, u32 count) {
 static void swap(struct drm_crtc *crtc, struct slate_dm_crtc_state *new_base) {
     struct slate_dm_crtc_state *old_base=crtc->state;
     struct slate_dm device={true,false}, *dm=&device;
+    unsigned long failed=0;
     bool committed=true;
     crtc->state=new_base;
     phase=0;
