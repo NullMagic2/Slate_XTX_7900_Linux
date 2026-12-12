@@ -141,6 +141,17 @@ pub struct MemoryStats {
     pub gtt_used_pages: u64,
 }
 
+/// (used, capacity) of each fixed table and the room in each domain; see table_use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableUse {
+    pub bos: (u32, u32),
+    pub extents: (u32, u32),
+    pub mappings: (u32, u32),
+    pub directories: (u32, u32),
+    pub vram_free_pages: u64,
+    pub gtt_pages: (u64, u64),
+}
+
 /// The memory manager of one device.
 pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) vram: VramManager<S::Words, S::Extents>,
@@ -270,6 +281,19 @@ impl<S: MemoryStorage> MemoryManager<S> {
             owner_restore_pending: false,
             bo_hint: 0,
         })
+    }
+
+    /// How full each fixed table and each memory domain is, for the log line of a
+    /// submission that ran out of memory.
+    pub fn table_use(&self) -> TableUse {
+        TableUse {
+            bos: (self.bos.iter().filter(|record| record.state != BoState::Free).count() as u32, self.bos.len() as u32),
+            extents: (self.vram.extents_used(), self.vram.extents_capacity()),
+            mappings: (self.mappings.used(), self.mappings.used() + self.mappings.free_count()),
+            directories: (self.directories.used(), self.directories.capacity()),
+            vram_free_pages: self.vram.free_pages(),
+            gtt_pages: (self.gtt.used_pages(), self.gtt.limit_pages()),
+        }
     }
 
     pub fn stats(&self) -> MemoryStats {
@@ -588,6 +612,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// mappings of that buffer go. A file holding a second handle to the same buffer
     /// loses them too; Mesa keeps one handle per buffer.
     pub fn gem_closed<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, file: FileId, id: BoId) {
+        self.handle_closed(file, id);
+
         let mut cursor = match self.record(id) {
             Ok(record) => record.mappings,
             Err(_) => return,

@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Exercise the real control command against temporary PCI and udev directories."""
+import errno
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+source = Path(__file__).resolve().parents[2] / "tools/slate-xtx-ctl/slate_xtx_ctl.py"
+spec = importlib.util.spec_from_file_location("slate_ctl", source)
+ctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ctl)
+
+
+def run(*args, refused=False):
+    with patch.object(sys, "argv", ["slate-xtx-ctl", *args]):
+        try:
+            ctl.main()
+        except SystemExit as error:
+            assert refused and error.code, error
+        else:
+            assert not refused, args
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    ctl.DRIVER_DIR = root / "driver"
+    ctl.RULES_DIR = root / "rules"
+    ctl.MODULE_RESERVE = root / "parameter"
+    ctl.MODULE_RESERVE.write_text("2048\n")
+    slot = "0000:03:00.0"
+    live = ctl.DRIVER_DIR / slot / "reserve/reserved_vram_mb"
+    live.parent.mkdir(parents=True)
+    live.write_text("2048\n")
+    rule = ctl.rule_path(slot)
+    run("set-reserved", "512")
+    assert live.read_text() == "512\n"
+    saved = rule.read_text()
+    assert saved == ('ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="slate_xtx_7900", '
+                     'KERNEL=="0000:03:00.0", ATTR{reserve/reserved_vram_mb}="512"\n')
+    subprocess.run(["udevadm", "verify", rule], check=True)
+    run("set-reserved", "1024", "--temporary")
+    assert live.read_text() == "1024\n" and rule.read_text() == saved
+    for value in ("511", "0", "-1", "1024M", "512\n", "999999999999999999999"):
+        run("set-reserved", value, refused=True)
+    run("set-reserved", "default", "--temporary", refused=True)
+    with patch.object(Path, "write_text", side_effect=OSError(errno.ENOSPC, "kernel refused")):
+        run("set-reserved", "24000", refused=True)
+    with patch.object(Path, "replace", side_effect=OSError(errno.EROFS, "read-only")):
+        run("set-reserved", "1536", refused=True)
+    assert list(ctl.RULES_DIR.iterdir()) == [rule]
+    assert live.read_text() == "1024\n" and rule.read_text() == saved
+    other = "0000:04:00.0"
+    second = ctl.DRIVER_DIR / other / "reserve/reserved_vram_mb"
+    second.parent.mkdir(parents=True)
+    second.write_text("2048\n")
+    run("set-reserved", "1024", refused=True)
+    run("--card", other, "set-reserved", "768")
+    assert second.read_text() == "768\n" and rule.read_text() == saved
+    run("--card", slot, "set-reserved", "1536")
+    assert rule.read_text().endswith('="1536"\n')
+    ctl.MODULE_RESERVE.write_text("1792\n")
+    run("--card", slot, "set-reserved", "default")
+    assert live.read_text() == "1792\n" and not rule.exists()
+    assert ctl.rule_path(other).exists() and second.read_text() == "768\n"
+    print("PASS persistence, temporary override, validation, rollback, card isolation and reset")

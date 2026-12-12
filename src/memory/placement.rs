@@ -16,6 +16,7 @@ use crate::memory::bridge::{GemObject, GemPublisher, MemoryBridge, PendingGem, S
 use crate::memory::buddy::Direction;
 use crate::memory::extents::Chain;
 use crate::memory::fences::{FenceOps, Usage};
+use crate::memory::gtt::Transfer;
 use crate::memory::manager::{MemoryManager, MemoryStorage, MOVE_IDLE_WAIT_MS};
 use crate::memory::onchip::{OnChip, GDS_GRANULE};
 use crate::memory::vram::{VramRequest, VRAM_PAGE_BYTES, VRAM_PAGE_SHIFT};
@@ -348,8 +349,15 @@ impl<S: MemoryStorage> MemoryManager<S> {
             };
 
             // The record is not live yet while a buffer is being created.
-            let pages = self.bos[id.slot as usize].pages_count();
-            let over_budget = domain == Domain::Gtt && self.gtt.used_pages() + pages > self.gtt.limit_pages();
+            let record = &self.bos[id.slot as usize];
+            let over_budget = if domain == Domain::Gtt && record.flags & create::PREEMPTIBLE == 0 {
+                // Evict only if freeing other buffers can actually satisfy this request.
+                let desktop = self.desktop_allocation(id);
+                let pages = record.pages_count();
+                pages <= self.gtt.limit_for(desktop) && pages > self.gtt.available_for(desktop)
+            } else {
+                false
+            };
             let full = error == Error::OutOfMemory && (domain == Domain::Vram || over_budget);
             let request = self.vram_request(&self.bos[id.slot as usize], bridge.copy_engine_ready());
             let need_visible = domain == Domain::Vram
@@ -404,7 +412,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                     self.charge_gtt(id, pages)?;
                 }
 
-                match self.system_pages(bridge, pages, cached) {
+                match self.system_pages(bridge, id, pages, cached) {
                     Ok(backing) => {
                         let record = &mut self.bos[id.slot as usize];
                         record.pages = Some(backing);
@@ -432,7 +440,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Ok(());
         }
 
-        self.gtt.charge(pages)
+        self.gtt.charge_for(pages, self.desktop_allocation(id))
     }
 
     fn uncharge_gtt(&mut self, id: BoId, pages: u64) {
@@ -600,9 +608,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         if let Err(error) = copied {
             // Undo: drop whatever the target got and put the old backing back.
-            let mut new_vram = core::mem::take(&mut self.bos[id.slot as usize].vram);
-            self.vram_detached(id, &new_vram);
-            self.vram.free(&mut new_vram);
+            let mut new_vram = core::mem::replace(&mut self.bos[id.slot as usize].vram, old_vram);
+            if !new_vram.is_empty() {
+                self.vram_detached(id, &new_vram);
+                self.vram.free(&mut new_vram);
+            }
             self.bos[id.slot as usize].dmem = old_dmem;
 
             if self.bos[id.slot as usize].pages.take().is_some() && target == Domain::Gtt {
@@ -611,7 +621,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
             }
 
             let record = &mut self.bos[id.slot as usize];
-            record.vram = old_vram;
             record.pages = old_pages;
             record.domain = old_domain;
 
@@ -619,8 +628,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         let mut old_vram = old_vram;
-        self.vram_detached(id, &old_vram);
-        self.vram.free(&mut old_vram);
+        if !old_vram.is_empty() {
+            self.vram_detached(id, &old_vram);
+            self.vram.free(&mut old_vram);
+        }
         drop(old_dmem);
         self.moved_bytes += self.bos[id.slot as usize].size;
 
@@ -684,38 +695,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
             _ => return Err(Error::InvalidArgument),
         };
 
-        let mut window = self.gtt.bind(bridge, pages, cached)?;
-        let gart = self.gtt.gpu_address(&window);
-        let base = self.vram_start;
-        let mut last = None;
-        let mut offset = 0;
-        let background = self.background_move;
+        let mut transfer =
+            Transfer::new(pages, self.vram_start, to_vram, cached, self.background_move, MOVE_IDLE_WAIT_MS);
+        let (vram_manager, gtt) = (&self.vram, &mut self.gtt);
+        let issued = vram_manager
+            .for_each_buffer_run(&vram, pages.count(), |first, run| transfer.run(gtt, bridge, fences, first, run));
 
-        let issued = self.vram.for_each_buffer_run(&vram, window.pages, |first, run| {
-            let vram_address = base + (first << VRAM_PAGE_SHIFT);
-            let system_address = gart + offset;
-            let bytes = run << VRAM_PAGE_SHIFT;
-
-            let fence = if to_vram {
-                engine_copy(bridge, background, system_address, vram_address, bytes)?
-            } else {
-                engine_copy(bridge, background, vram_address, system_address, bytes)?
-            };
-
-            last = Some(fence);
-            offset += bytes;
-            Ok(())
-        });
-
-        // The window may only close once the engine is done with it.
-        let waited = match last {
-            Some(fence) => fences.wait(&fence, MOVE_IDLE_WAIT_MS),
-            None => Ok(()),
-        };
-
-        let unbound = self.gtt.unbind(bridge, &mut window);
-
-        issued.and(waited).and(unbound)
+        transfer.finish(&mut self.gtt, bridge, fences, issued)
     }
 
     /// Copies one VRAM placement into another on the engine, run against run, then waits.

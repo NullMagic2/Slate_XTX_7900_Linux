@@ -646,4 +646,5 @@ module_exit(slate_xtx_exit);
 
 MODULE_DESCRIPTION("Slate XTX 7900: Rust driver for the AMD Radeon RX 7900 XT and XTX");
 MODULE_LICENSE("Dual MIT/GPL");
+MODULE_VERSION(SLATE_XTX_VERSION);
 MODULE_INFO(slate_xtx_core, SLATE_XTX_CORE_HASH);

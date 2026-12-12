@@ -28,6 +28,10 @@ pub trait GmcContext: Hardware + LifecycleHooks {
     fn firmware_top(&self) -> Option<u64>;
     /// Bus address of the zeroed system page that faulting accesses are sent to.
     fn dummy_page(&mut self) -> Result<u64>;
+    /// Bus address of the kernel's host pool, allocated on first use; 0 without one.
+    fn host_pool(&mut self) -> Result<u64> {
+        Ok(0)
+    }
 
     /// Keeps the layout and the remaining kernel VRAM for blocks that come up after GMC,
     /// such as PSP, so every fixed range comes from the same allocator.
@@ -91,6 +95,8 @@ pub const PTE_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
 /// The default page for unmapped system-aperture accesses is one GPU page of VRAM.
 pub const MEM_SCRATCH_SIZE: u64 = GPU_PAGE_SIZE;
+/// GART pages of the kernel's host pool (submit::host).
+pub const HOST_POOL_PAGES: u64 = crate::submit::host::HOST_POOL_BYTES / GPU_PAGE_SIZE;
 
 /// No-retry faults are on for GMC 11 by default (amdgpu_noretry = -1).
 const NORETRY_DEFAULT: bool = true;
@@ -180,6 +186,16 @@ impl McLayout {
     pub fn gart_pages(&self) -> u64 {
         self.gart_size / GPU_PAGE_SIZE
     }
+
+    /// The GART pages below the kernel's host pool, which the GTT manager hands out.
+    pub fn user_gart_pages(&self) -> u64 {
+        self.gart_pages().saturating_sub(HOST_POOL_PAGES)
+    }
+
+    /// GPU address of the host pool: the top HOST_POOL_PAGES of the GART.
+    pub fn host_pool_start(&self) -> u64 {
+        self.gart_start + self.user_gart_pages() * GPU_PAGE_SIZE
+    }
 }
 
 /// Flags of a kernel GART PTE: uncached and executable (gmc_v11_0_gart_init).
@@ -195,6 +211,8 @@ pub struct Gmc11 {
     pub gart_table: u64,
     pub mem_scratch: u64,
     pub dummy_page: u64,
+    /// Bus address of the kernel's host pool; 0 on a device without one.
+    pub host_pool: u64,
 }
 
 impl Gmc11 {
@@ -223,6 +241,22 @@ impl Gmc11 {
     fn clear_gart<C: GmcContext>(&self, hw: &mut C) -> Result<()> {
         hw.vram_fill64(self.gart_table, self.dummy_page & PTE_ADDR_MASK, self.layout.gart_pages())
     }
+
+    /// Maps the host pool at the top of the GART, as amdgpu_ttm_alloc_gart does for a
+    /// kernel GTT buffer. The pool never moves, so this runs once per hardware init.
+    fn bind_host_pool<C: GmcContext>(&self, hw: &mut C) -> Result<()> {
+        if self.host_pool == 0 {
+            return Ok(());
+        }
+
+        let first = self.gart_table + self.layout.user_gart_pages() * GART_ENTRY_BYTES;
+        for page in 0..HOST_POOL_PAGES {
+            let entry = crate::memory::pte::gart_entry(self.host_pool + page * GPU_PAGE_SIZE, true);
+            hw.vram_fill64(first + page * GART_ENTRY_BYTES, entry, 1)?;
+        }
+
+        Ok(())
+    }
 }
 
 impl<C: GmcContext> IpBlock<C> for Gmc11 {
@@ -245,6 +279,7 @@ impl<C: GmcContext> IpBlock<C> for Gmc11 {
         self.gart_table = vram.reserve(self.layout.gart_pages() * GART_ENTRY_BYTES, GPU_PAGE_SIZE)?;
         self.mem_scratch = vram.reserve(MEM_SCRATCH_SIZE, GPU_PAGE_SIZE)?;
         self.dummy_page = hw.dummy_page()?;
+        self.host_pool = hw.host_pool()?;
         hw.keep_vram_layout(self.layout, vram);
 
         Ok(())
@@ -253,6 +288,7 @@ impl<C: GmcContext> IpBlock<C> for Gmc11 {
     fn hw_init(&mut self, hw: &mut C) -> Result<()> {
         hw.keep_hub_config(self.hub_config());
         self.clear_gart(hw)?;
+        self.bind_host_pool(hw)?;
         vmhub::gart_enable(hw, &MMHUB_REGS, &self.hub_config())?;
 
         // Flush HDP after the hub is up, then report faults and continue (vm_fault_stop 0).

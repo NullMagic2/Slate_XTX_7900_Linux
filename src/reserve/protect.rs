@@ -38,6 +38,8 @@ pub(crate) fn engine_copy<B: MemoryBridge>(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VictimFilter {
     protected: ProtectedSet,
+    /// Buffers the desktop holds are protected (they fit the desktop floor).
+    shared: bool,
     requester: Option<ClientId>,
     now_ns: u64,
 }
@@ -64,6 +66,23 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         if let Some(client) = ClientId::from_raw(raw) {
             self.ledger.client_close(client);
+            if self.ledger.get(client).is_none() {
+                // A dma-buf may outlive the last file. Clear both references before
+                // the ledger can reuse this slot for an unrelated process.
+                for slot in 0..self.bos.len() {
+                    let record = &mut self.bos[slot];
+                    if record.client == raw {
+                        record.client = 0;
+                        record.restore_in_owner = false;
+                    }
+                    if record.holder == raw {
+                        record.holder = 0;
+                    }
+                    if record.holder != 0 || record.shared_charged {
+                        self.sync_shared(slot);
+                    }
+                }
+            }
         }
 
         if let Some(record) = self.files.get_mut(file.index()) {
@@ -85,6 +104,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
     pub fn set_master(&mut self, file: FileId, on: bool) -> Result<()> {
         let client = self.client_of(file)?;
         self.ledger.set_master(client, on);
+        self.resync_shared();
 
         Ok(())
     }
@@ -92,7 +112,100 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// Registers the file's client as a desktop client (reserve ioctl).
     pub fn register_desktop(&mut self, file: FileId) -> Result<()> {
         let client = self.client_of(file)?;
-        self.ledger.register_desktop(client)
+        self.ledger.register_desktop(client)?;
+        self.resync_shared();
+
+        Ok(())
+    }
+
+    /// Registers the client of process key as a desktop client: the process drives the
+    /// display, whoever opened the display file for it (a session manager such as logind
+    /// opens the device and hands the file over). False when the process has no client.
+    pub fn register_desktop_process(&mut self, key: u64) -> bool {
+        let client = match self.client_of_process(key) {
+            Some(client) => client,
+            None => return false,
+        };
+
+        if !self.ledger.is_desktop(Some(client)) || self.ledger.get(client).is_some_and(|c| !c.desktop_registered) {
+            let _ = self.ledger.register_desktop(client);
+            self.resync_shared();
+        }
+
+        true
+    }
+
+    // ---- buffers the desktop holds
+
+    /// A file got a handle to a buffer (drm_gem_object_funcs.open). A handle in a client
+    /// other than the creator makes that client the buffer's holder; a desktop client
+    /// displaces an ordinary one. Every window a display server shows reaches it this
+    /// way, under any toolkit, so those buffers share the desktop floor's protection.
+    pub fn gem_opened(&mut self, file: FileId, id: BoId) {
+        let client = match self.file(file) {
+            Ok(record) => record.client,
+            Err(_) => return,
+        };
+        let desktop = self.ledger.is_desktop(ClientId::from_raw(client));
+        let slot = id.slot as usize;
+
+        match self.record(id) {
+            Ok(record) if client != 0 && client != record.client => {
+                let held = self.ledger.is_desktop(ClientId::from_raw(record.holder));
+
+                if record.holder == 0 || (desktop && !held) {
+                    self.bos[slot].holder = client;
+                    self.sync_shared(slot);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The handle of a file's client is gone (called by gem_closed).
+    pub(crate) fn handle_closed(&mut self, file: FileId, id: BoId) {
+        let client = self.file(file).map(|record| record.client).unwrap_or(0);
+        let slot = id.slot as usize;
+
+        if client != 0 && self.record(id).is_ok_and(|record| record.holder == client) {
+            self.bos[slot].holder = 0;
+            self.sync_shared(slot);
+        }
+    }
+
+    /// True for a buffer a desktop client holds and an ordinary client created.
+    fn desktop_held(&self, slot: usize) -> bool {
+        let record = &self.bos[slot];
+
+        record.holder != 0
+            && self.ledger.is_desktop(ClientId::from_raw(record.holder))
+            && !self.ledger.is_desktop(ClientId::from_raw(record.client))
+    }
+
+    /// Brings one record's share of the ledger's shared desktop pages up to date.
+    fn sync_shared(&mut self, slot: usize) {
+        let pages = self.bos[slot].vram.pages();
+        let want = pages != 0 && self.bos[slot].state != BoState::Free && self.desktop_held(slot);
+
+        if want != self.bos[slot].shared_charged {
+            if want {
+                self.ledger.charge_shared(pages);
+            } else {
+                self.ledger.uncharge_shared(pages);
+            }
+
+            self.bos[slot].shared_charged = want;
+        }
+    }
+
+    /// A client became or stopped being a desktop client: every record is brought up
+    /// to date. Rare (compositor start, VT switch, a file closing).
+    fn resync_shared(&mut self) {
+        for slot in 0..self.bos.len() {
+            if self.bos[slot].holder != 0 || self.bos[slot].shared_charged {
+                self.sync_shared(slot);
+            }
+        }
     }
 
     /// Sets the file's client's application reservation (reserve ioctl); NoSpace when
@@ -117,6 +230,25 @@ impl<S: MemoryStorage> MemoryManager<S> {
             .unwrap_or(0);
 
         (self.ledger.totals(), own)
+    }
+
+    /// Pages of a client's live buffers that prefer VRAM but sit in system memory, and
+    /// the part of those the restore work will bring back.
+    pub fn outside_vram_pages(&self, client: ClientId) -> (u64, u64) {
+        let raw = client.to_raw();
+
+        self.bos
+            .iter()
+            .filter(|record| {
+                record.state == BoState::Live
+                    && record.client == raw
+                    && record.preferred & DOMAIN_VRAM != 0
+                    && record.domain != Domain::Vram
+            })
+            .fold((0, 0), |(outside, waiting), record| {
+                let pages = record.pages_count();
+                (outside + pages, waiting + if record.evicted { pages } else { 0 })
+            })
     }
 
     pub fn ledger(&self) -> &crate::reserve::ledger::Ledger<S::Clients> {
@@ -188,7 +320,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         if !(record.scanout && self.scanout_move) {
             let free = self.ordinary_free_pages().saturating_sub(VM_RESERVED_VRAM >> VRAM_PAGE_SHIFT);
 
-            if !self.ledger.may_place(client, pages, free) {
+            if !self.ledger.may_place(client, self.desktop_held(id.slot as usize), pages, free) {
                 return Err(Error::OutOfMemory);
             }
         }
@@ -207,6 +339,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         self.ledger.charge(ClientId::from_raw(self.bos[slot].client), pages);
         self.bos[slot].dmem = charge;
+        self.sync_shared(slot);
     }
 
     /// Uncounts a VRAM chain of id that is about to be freed.
@@ -217,21 +350,48 @@ impl<S: MemoryStorage> MemoryManager<S> {
             self.scanout_pages -= pages;
         }
 
-        self.ledger.uncharge(ClientId::from_raw(self.bos[id.slot as usize].client), pages);
+        let slot = id.slot as usize;
+
+        // A VRAM-to-VRAM move retains one shared charge, including on rollback.
+        if self.bos[slot].shared_charged && self.bos[slot].vram.is_empty() {
+            self.ledger.uncharge_shared(pages);
+            self.bos[slot].shared_charged = false;
+        }
+
+        self.ledger.uncharge(ClientId::from_raw(self.bos[slot].client), pages);
     }
 
     // ---- eviction
+
+    pub fn set_desktop_gtt_reserve(&mut self, pages: u64) {
+        self.gtt.reserve_desktop(pages);
+    }
+
+    pub(crate) fn desktop_allocation(&self, id: BoId) -> bool {
+        !self.evicting && self.desktop_buffer(id)
+    }
+
+    fn desktop_buffer(&self, id: BoId) -> bool {
+        let slot = id.slot as usize;
+        self.ledger.is_desktop(ClientId::from_raw(self.bos[slot].client)) || self.desktop_held(slot)
+    }
 
     /// System pages for a buffer; an eviction the general allocator cannot serve takes
     /// cached bounce pages from the emergency pool instead (RS01).
     pub(crate) fn system_pages<B: MemoryBridge>(
         &mut self,
         bridge: &mut B,
+        id: BoId,
         pages: u64,
         cached: bool,
     ) -> Result<crate::memory::bridge::SystemPages> {
         use crate::memory::bridge::SystemPages;
 
+        if self.desktop_allocation(id) {
+            crate::owners::require_admission()?;
+            let handle = bridge.desktop_pages_alloc(pages, cached)?;
+            return Ok(SystemPages::adopt(bridge, handle, pages));
+        }
         match SystemPages::alloc(bridge, pages, cached) {
             Err(Error::OutOfMemory) if self.evicting && cached => {
                 SystemPages::alloc_reserve(bridge, pages, crate::reserve::pool::ReserveUse::Bounce)
@@ -243,7 +403,12 @@ impl<S: MemoryStorage> MemoryManager<S> {
     pub(crate) fn victim_filter<B: MemoryBridge>(&self, bridge: &mut B, keep: BoId) -> VictimFilter {
         let requester = self.bos.get(keep.slot as usize).and_then(|record| ClientId::from_raw(record.client));
 
-        VictimFilter { protected: self.ledger.protected_set(), requester, now_ns: bridge.now_ns() }
+        VictimFilter {
+            protected: self.ledger.protected_set(),
+            shared: self.ledger.shared_protected(),
+            requester,
+            now_ns: bridge.now_ns(),
+        }
     }
 
     /// May eviction take the buffer in slot for the requester? Not a protected
@@ -257,15 +422,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return false;
         }
 
-        if client.is_some() && client == filter.requester {
-            return true;
-        }
-
-        if filter.protected.contains(client) {
-            return false;
-        }
-
-        if record.dmem.as_ref().is_some_and(|charge| charge.protected(bridge)) {
+        // A client can replace its own protected allocations, but even its own
+        // mappings must stay put while a hardware user queue can access them.
+        let own = client.is_some() && client == filter.requester;
+        if !own && (filter.protected.contains(client) || (filter.shared && record.shared_charged)
+            || record.dmem.as_ref().is_some_and(|charge| charge.protected(bridge))) {
             return false;
         }
 
@@ -311,6 +472,12 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     // ---- CS move budget
 
+    /// Protected space is not spare capacity for speculative promotions or background restores.
+    pub(crate) fn promotion_space(&self) -> u64 {
+        let free = self.ordinary_free_pages().saturating_sub(VM_RESERVED_VRAM >> VRAM_PAGE_SHIFT);
+        self.ledger.unprotected_pages(free) << VRAM_PAGE_SHIFT
+    }
+
     /// Opens a validation: the bytes this submission may move (RS07).
     pub(crate) fn begin_validate<B: MemoryBridge>(&mut self, bridge: &mut B) -> u64 {
         let now = bridge.now_ns();
@@ -331,8 +498,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// True when validation should leave a buffer in its allowed domain instead of
     /// moving it to the preferred one: the budget is spent or the buffer is held.
     pub(crate) fn hold_in_allowed<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) -> bool {
-        let moved_ns = self.bos[id.slot as usize].moved_ns;
-        let held = self.moved_bytes >= self.validate_limit || self.throttle.recently_moved(moved_ns, bridge.now_ns());
+        let record = &self.bos[id.slot as usize];
+        // Do not let a speculative promotion evict another app's working set
+        // just because the compositor's reserved space looks free.
+        let held = record.is_pinned()
+            || self.moved_bytes >= self.validate_limit
+            || self.throttle.recently_moved(record.moved_ns, bridge.now_ns())
+            || (record.domain == Domain::Gtt && self.throttle.under_pressure()
+                && self.ledger.desktop_floor() != 0 && !self.desktop_buffer(id)
+                && !self.ledger.is_protected(ClientId::from_raw(record.client))
+                && record.size > self.promotion_space());
 
         if held {
             self.throttle.stats.throttled += 1;

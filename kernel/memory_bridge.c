@@ -101,6 +101,7 @@ struct slate_xtx_pages {
     /* Pages left over from a 2 MiB allocation, handed out before new ones. */
     struct page *spare;
     u32 spare_count;
+    bool huge_failed;
 };
 
 /* Fresh pages come 2 MiB at a time while an array needs that many (ttm_pool's high
@@ -154,11 +155,15 @@ static struct page *slate_xtx_fresh_page(struct slate_xtx_pages *pages)
     int node = dev_to_node(pages->dev);
     struct page *page;
 
-    if (!pages->spare_count && pages->count - pages->filled >= SLATE_XTX_HUGE_PAGES) {
-        page = alloc_pages_node(node, gfp | __GFP_NORETRY, SLATE_XTX_HUGE_ORDER);
+    if (!pages->huge_failed && !pages->spare_count && pages->count - pages->filled >= SLATE_XTX_HUGE_PAGES) {
+        /* Avoid synchronous compaction while the device memory lock is held.
+         * After a miss, fall back once for this array, not once per 4 KiB page. */
+        page = alloc_pages_node(node, (gfp & ~__GFP_DIRECT_RECLAIM) | __GFP_NORETRY, SLATE_XTX_HUGE_ORDER);
         if (page && slate_xtx_huge_caching(page, pages->cached)) {
             pages->spare = page;
             pages->spare_count = SLATE_XTX_HUGE_PAGES;
+        } else {
+            pages->huge_failed = true;
         }
     }
 
@@ -433,10 +438,24 @@ void slate_xtx_bridge_pages_free(u64 handle)
 
 void slate_xtx_bridge_pages_release_raw(const u64 *list, u64 n, u32 cached)
 {
+    struct page *batch[64];
     u64 i;
 
-    for (i = 0; i < n; i++)
-        slate_xtx_free_page((struct page *)(uintptr_t)list[i], cached);
+    /* The pool has already unmapped these pages. Restore PAT in batches, as on
+     * allocation, instead of a separate cache/TLB change for every 4 KiB. */
+    while (n) {
+        u64 count = min_t(u64, n, ARRAY_SIZE(batch));
+        bool wb = cached;
+
+        for (i = 0; i < count; i++)
+            batch[i] = (struct page *)(uintptr_t)list[i];
+        if (!cached)
+            wb = !set_pages_array_wb(batch, count);
+        for (i = 0; i < count; i++)
+            slate_xtx_free_page(batch[i], wb);
+        list += count;
+        n -= count;
+    }
 }
 
 /* ---- the pool shrinker: counts and frees run in Rust under the pool lock */
@@ -569,6 +588,19 @@ static void slate_xtx_ugem_free(struct drm_gem_object *object)
     }
 
     slate_xtx_rust_gem_free(cookie, id);
+}
+
+/* A file got a handle (creation, PRIME import, flink open). Rust notes a holder other
+ * than the creator: a display server holding an application's window. Handles are
+ * created outside the memory lock. */
+static int slate_xtx_ugem_open(struct drm_gem_object *object, struct drm_file *file)
+{
+    struct slate_xtx_ugem *bo = slate_xtx_to_ugem(object);
+    u64 file_id = (u64)(uintptr_t)file->driver_priv;
+
+    if (file_id && bo->rust_id && !(atomic_read(&bo->state) & SLATE_XTX_UGEM_DETACHED))
+        slate_xtx_rust_gem_open(bo->cookie, (u32)(file_id - 1), bo->rust_id);
+    return 0;
 }
 
 /* A handle of one file was closed; Rust drops that file's mappings of the buffer. */
@@ -970,6 +1002,7 @@ static struct dma_buf *slate_xtx_ugem_export(struct drm_gem_object *object, int 
 
 static const struct drm_gem_object_funcs slate_xtx_ugem_funcs = {
     .free = slate_xtx_ugem_free,
+    .open = slate_xtx_ugem_open,
     .close = slate_xtx_ugem_close,
     .pin = slate_xtx_ugem_pin,
     .unpin = slate_xtx_ugem_unpin,

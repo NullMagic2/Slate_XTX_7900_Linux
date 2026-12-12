@@ -15,9 +15,21 @@ from gi.repository import Gdk, Gtk  # noqa: E402
 
 seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 8.0
 stamps = []
+completed = False
+
+
+def focus_changed(window, _property):
+    # Wayland can stop frame callbacks for an obscured window while GTK
+    # timers continue. Those intervals cannot measure display performance.
+    if stamps and not window.is_active():
+        print("shm_redraw invalid: window lost focus", file=sys.stderr, flush=True)
+        Gtk.main_quit()
 
 
 def tick(widget, _clock):
+    global completed
+    if not window.is_active():
+        return True
     stamps.append(time.monotonic())
     # A new background colour repaints the whole window without needing pycairo.
     shade = (len(stamps) % 60) / 120
@@ -27,7 +39,9 @@ def tick(widget, _clock):
         size = widget.get_allocation()
         print(f'shm_redraw {size.width}x{size.height}x{widget.get_scale_factor()} '
               f'fps {len(gaps) / (stamps[-1] - stamps[0]):.1f} median_ms {gaps[len(gaps) // 2] * 1e3:.1f} '
-              f'p95_ms {gaps[int(len(gaps) * 0.95)] * 1e3:.1f}', flush=True)
+              f'p95_ms {gaps[int(len(gaps) * 0.95)] * 1e3:.1f} '
+              f'max_ms {gaps[-1] * 1e3:.1f}', flush=True)
+        completed = True
         Gtk.main_quit()
     return True
 
@@ -37,6 +51,8 @@ area = Gtk.EventBox()
 window.add(area)
 area.add_tick_callback(tick)
 window.connect('destroy', Gtk.main_quit)
+window.connect('notify::is-active', focus_changed)
 window.maximize()
 window.show_all()
 Gtk.main()
+sys.exit(0 if completed else 1)

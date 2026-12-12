@@ -137,6 +137,14 @@ impl<W: DerefMut<Target = [u64]>, E: DerefMut<Target = [Extent]>> VramManager<W,
         self.buddy.free_pages()
     }
 
+    pub fn extents_used(&self) -> u32 {
+        self.extents.used()
+    }
+
+    pub fn extents_capacity(&self) -> u32 {
+        self.extents.capacity()
+    }
+
     pub fn used_pages(&self) -> u64 {
         self.used_pages
     }

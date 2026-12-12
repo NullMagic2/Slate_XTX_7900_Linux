@@ -29,6 +29,11 @@ pub trait MemoryBridge {
     /// Allocates count zeroed system pages mapped for the device; cached selects
     /// write-back (snooped) instead of write-combined pages.
     fn pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64>;
+
+    /// Only the compositor may draw below the reusable page pool's normal low watermark.
+    fn desktop_pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64> {
+        self.pages_alloc(count, cached)
+    }
     /// Copies the bus addresses of pages [first, first + out.len()) into out.
     fn pages_bus_addresses(&mut self, handle: u64, first: u64, out: &mut [u64]) -> Result<()>;
     fn pages_write(&mut self, handle: u64, offset: u64, source: &[u8]) -> Result<()>;
@@ -248,10 +253,7 @@ impl SystemPages {
         require_admission()?;
 
         let handle = bridge.pages_alloc(count, cached)?;
-        let release = bridge.release_fn();
-        let object = BridgeObject::adopt(OwnerKind::SystemPages, handle, release).in_scope(bridge.scope());
-
-        Ok(SystemPages { object, count })
+        Ok(Self::adopt(bridge, handle, count))
     }
 
     /// Cached pages from the emergency pool's use budget, for an eviction under memory

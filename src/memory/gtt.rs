@@ -13,8 +13,11 @@ use core::ops::DerefMut;
 use crate::error::{Error, Result};
 use crate::ip::gmc11::{GART_ENTRY_BYTES, GPU_PAGE_SIZE, PTE_ADDR_MASK};
 use crate::memory::bridge::{write_entries, MemoryBridge, SystemPages};
+use crate::memory::fences::FenceOps;
 use crate::memory::buddy::{Buddy, Direction};
 use crate::memory::pte::gart_entry;
+use crate::reserve::protect::engine_copy;
+use crate::submit::fence::FenceRef;
 
 /// Entries resolved and written per batch, bounded so the stack stays small.
 const BIND_BATCH: usize = 64;
@@ -41,12 +44,21 @@ pub struct GartLayout {
     pub dummy_page: u64,
 }
 
+/// GART pages of the transfer window (16 MiB): copies between VRAM and system pages map
+/// the system side through it piece by piece, as amdgpu_ttm_map_buffer does with its
+/// AMDGPU_GTT_MAX_TRANSFER_SIZE windows, so a move never depends on free GART space or
+/// on the buffer fitting the GART.
+pub const TRANSFER_WINDOW_PAGES: u64 = 4096;
+
 /// The GTT manager of one device.
 pub struct GttManager<W: DerefMut<Target = [u64]>> {
     space: Buddy<W>,
     layout: GartLayout,
+    /// The transfer window: the GART pages above the ones space hands out.
+    transfer: GartRange,
     limit_pages: u64,
     used_pages: u64,
+    desktop_pages: u64,
 }
 
 impl<W: DerefMut<Target = [u64]>> GttManager<W> {
@@ -57,12 +69,51 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
     /// Creates the manager; limit_bytes is the GTT budget (half of RAM by default).
     #[inline(never)]
     pub fn new(words: W, layout: GartLayout, limit_bytes: u64) -> Result<Self> {
+        // The window is the top of the GART, outside the space bindings come from. A
+        // small GART (the unit-test models) gives up a quarter at most.
+        let pages = TRANSFER_WINDOW_PAGES.min(layout.gart_pages / 4);
+        let first = layout.gart_pages - pages;
+
         Ok(GttManager {
-            space: Buddy::new(words, layout.gart_pages)?,
+            space: Buddy::new(words, first)?,
             layout,
+            transfer: GartRange { first, pages },
             limit_pages: limit_bytes / GPU_PAGE_SIZE,
             used_pages: 0,
+            desktop_pages: 0,
         })
+    }
+
+    /// Pages the transfer window maps at once.
+    pub fn transfer_pages(&self) -> u64 {
+        self.transfer.pages
+    }
+
+    /// Points the transfer window at count pages of pages from page first; returns the
+    /// window's MC address. The caller waits for its copies before mapping the next piece.
+    pub fn map_transfer<B: MemoryBridge>(
+        &mut self,
+        bridge: &mut B,
+        pages: &SystemPages,
+        first: u64,
+        count: u64,
+        cached: bool,
+    ) -> Result<u64> {
+        if count > self.transfer.pages || first.checked_add(count).is_none_or(|end| end > pages.count()) {
+            return Err(Error::InvalidArgument);
+        }
+
+        self.write_pages(bridge, self.transfer.first, pages, first, count, cached)?;
+        self.flush(bridge)?;
+
+        Ok(self.layout.gart_start + self.transfer.first * GPU_PAGE_SIZE)
+    }
+
+    /// Points the transfer window back at the dummy page once the last copy is done.
+    pub fn unmap_transfer<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<()> {
+        let window = self.transfer;
+
+        self.clear(bridge, &window)
     }
 
     pub fn limit_pages(&self) -> u64 {
@@ -79,13 +130,27 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
 
     /// Charges pages to the budget (amdgpu_gtt_mgr_new's usage check).
     pub fn charge(&mut self, pages: u64) -> Result<()> {
-        let used = self.used_pages.checked_add(pages).ok_or(Error::OutOfMemory)?;
+        self.charge_for(pages, false)
+    }
 
-        if used > self.limit_pages {
+    pub(crate) fn reserve_desktop(&mut self, pages: u64) {
+        self.desktop_pages = pages.min(self.limit_pages);
+    }
+
+    pub(crate) fn limit_for(&self, desktop: bool) -> u64 {
+        if desktop { self.limit_pages } else { self.limit_pages - self.desktop_pages }
+    }
+
+    pub(crate) fn available_for(&self, desktop: bool) -> u64 {
+        self.limit_for(desktop).saturating_sub(self.used_pages)
+    }
+
+    pub(crate) fn charge_for(&mut self, pages: u64, desktop: bool) -> Result<()> {
+        if pages > self.available_for(desktop) {
             return Err(Error::OutOfMemory);
         }
 
-        self.used_pages = used;
+        self.used_pages += pages;
 
         Ok(())
     }
@@ -102,7 +167,7 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
     /// Binds pages into a fresh GART range (amdgpu_ttm_alloc_gart then amdgpu_gart_bind).
     pub fn bind<B: MemoryBridge>(&mut self, bridge: &mut B, pages: &SystemPages, cached: bool) -> Result<GartRange> {
         let count = pages.count();
-        let first = self.space.alloc_contiguous(count, 0, 0, self.layout.gart_pages, Direction::BottomUp);
+        let first = self.space.alloc_contiguous(count, 0, 0, self.transfer.first, Direction::BottomUp);
         let range = GartRange { first: first.ok_or(Error::OutOfMemory)?, pages: count };
 
         if let Err(error) = self.write_range(bridge, &range, pages, cached) {
@@ -126,6 +191,36 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
         self.write_range(bridge, range, pages, cached)
     }
 
+    /// Writes the GART entries of count pages of pages, from page first, at GART page
+    /// gart_first.
+    fn write_pages<B: MemoryBridge>(
+        &mut self,
+        bridge: &mut B,
+        gart_first: u64,
+        pages: &SystemPages,
+        first: u64,
+        count: u64,
+        cached: bool,
+    ) -> Result<()> {
+        let mut addresses = [0u64; BIND_BATCH];
+        let mut done = 0;
+
+        while done < count {
+            let batch = (count - done).min(BIND_BATCH as u64) as usize;
+            pages.bus_addresses(bridge, first + done, &mut addresses[..batch])?;
+
+            for address in addresses[..batch].iter_mut() {
+                *address = gart_entry(*address, cached);
+            }
+
+            let offset = self.layout.table_offset + (gart_first + done) * GART_ENTRY_BYTES;
+            write_entries(bridge, offset, &addresses[..batch])?;
+            done += batch as u64;
+        }
+
+        Ok(())
+    }
+
     fn write_range<B: MemoryBridge>(
         &mut self,
         bridge: &mut B,
@@ -133,21 +228,7 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
         pages: &SystemPages,
         cached: bool,
     ) -> Result<()> {
-        let mut addresses = [0u64; BIND_BATCH];
-        let mut done = 0;
-
-        while done < range.pages {
-            let batch = (range.pages - done).min(BIND_BATCH as u64) as usize;
-            pages.bus_addresses(bridge, done, &mut addresses[..batch])?;
-
-            for address in addresses[..batch].iter_mut() {
-                *address = gart_entry(*address, cached);
-            }
-
-            let offset = self.layout.table_offset + (range.first + done) * GART_ENTRY_BYTES;
-            write_entries(bridge, offset, &addresses[..batch])?;
-            done += batch as u64;
-        }
+        self.write_pages(bridge, range.first, pages, 0, range.pages, cached)?;
 
         self.flush(bridge)
     }
@@ -179,5 +260,109 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
         *range = GartRange::default();
 
         result
+    }
+}
+
+/// One engine copy between VRAM and system pages, fed VRAM runs in buffer order. The
+/// system side shows through the transfer window a piece at a time; the copies of a piece
+/// are waited for before the window moves on, and finish waits for the last ones and
+/// closes the window.
+pub struct Transfer<'a> {
+    pages: &'a SystemPages,
+    vram_start: u64,
+    to_vram: bool,
+    cached: bool,
+    background: bool,
+    timeout_ms: u64,
+    /// System pages whose copies are issued, and the piece the window shows now.
+    done: u64,
+    window_first: u64,
+    window_end: u64,
+    window_address: u64,
+    last: Option<FenceRef>,
+}
+
+impl<'a> Transfer<'a> {
+    pub fn new(
+        pages: &'a SystemPages,
+        vram_start: u64,
+        to_vram: bool,
+        cached: bool,
+        background: bool,
+        timeout_ms: u64,
+    ) -> Transfer<'a> {
+        Transfer {
+            pages,
+            vram_start,
+            to_vram,
+            cached,
+            background,
+            timeout_ms,
+            done: 0,
+            window_first: 0,
+            window_end: 0,
+            window_address: 0,
+            last: None,
+        }
+    }
+
+    /// Copies the next run VRAM pages, starting at VRAM page first, against the next
+    /// system pages. Inlined: it sits on the deepest ioctl stack path.
+    #[inline(always)]
+    pub fn run<W: DerefMut<Target = [u64]>, B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        gtt: &mut GttManager<W>,
+        bridge: &mut B,
+        fences: &mut F,
+        mut first: u64,
+        mut run: u64,
+    ) -> Result<()> {
+        while run > 0 {
+            if self.done == self.window_end {
+                // The engine must be done with the window before it shows other pages.
+                if let Some(fence) = self.last.take() {
+                    fences.wait(&fence, self.timeout_ms)?;
+                }
+
+                let count = self.pages.count().saturating_sub(self.done).min(gtt.transfer_pages());
+                if count == 0 {
+                    return Err(Error::InvalidArgument);
+                }
+
+                self.window_address = gtt.map_transfer(bridge, self.pages, self.done, count, self.cached)?;
+                self.window_first = self.done;
+                self.window_end = self.done + count;
+            }
+
+            let count = run.min(self.window_end - self.done);
+            let system = self.window_address + (self.done - self.window_first) * GPU_PAGE_SIZE;
+            let vram = self.vram_start + first * GPU_PAGE_SIZE;
+            let (source, destination) = if self.to_vram { (system, vram) } else { (vram, system) };
+
+            self.last = Some(engine_copy(bridge, self.background, source, destination, count * GPU_PAGE_SIZE)?);
+            first += count;
+            run -= count;
+            self.done += count;
+        }
+
+        Ok(())
+    }
+
+    /// Waits for the copies still running and closes the window; issued is the result
+    /// of the runs, returned unless a later step fails first.
+    pub fn finish<W: DerefMut<Target = [u64]>, B: MemoryBridge, F: FenceOps>(
+        self,
+        gtt: &mut GttManager<W>,
+        bridge: &mut B,
+        fences: &mut F,
+        issued: Result<()>,
+    ) -> Result<()> {
+        let waited = match self.last {
+            Some(fence) => fences.wait(&fence, self.timeout_ms),
+            None => Ok(()),
+        };
+        let unmapped = gtt.unmap_transfer(bridge);
+
+        issued.and(waited).and(unmapped)
     }
 }

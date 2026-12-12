@@ -119,6 +119,11 @@ impl<S: DerefMut<Target = [Directory]>> Directories<S> {
         self.used
     }
 
+    /// Directory slots the arena holds; index 0 stays unused.
+    pub fn capacity(&self) -> u32 {
+        self.entries.len() as u32 - 1
+    }
+
     /// Takes a free directory slot; index 0 stays unused so NO_TABLE means none.
     pub fn alloc(&mut self, level: u32, vram_page: u32) -> Result<u32> {
         let count = self.entries.len();

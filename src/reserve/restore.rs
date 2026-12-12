@@ -171,7 +171,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let now = bridge.now_ns();
         let vram_bytes = self.vram.total_pages() << VRAM_PAGE_SHIFT;
 
-        if !self.throttle.calm(now, self.ordinary_free_pages() << VRAM_PAGE_SHIFT, vram_bytes) {
+        if !self.throttle.calm(now, self.promotion_space(), vram_bytes) {
             outcome.pending = true;
             return outcome;
         }
@@ -188,7 +188,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 Ok(record) => (record.size, ClientId::from_raw(record.client)),
                 Err(_) => continue,
             };
-            let free = self.ordinary_free_pages() << VRAM_PAGE_SHIFT;
+            let free = self.promotion_space();
             let protected = self.ledger.is_protected(client);
 
             if !protected && free < size.saturating_add(low_watermark(vram_bytes)) {

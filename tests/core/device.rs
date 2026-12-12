@@ -68,6 +68,20 @@ const PLATFORM_HANDLE: u64 = 7;
 const ATRM_HANDLE: u64 = 8;
 const FIRMWARE_HANDLE: u64 = 9;
 const DMA_PAGE_HANDLE: u64 = 10;
+const HOST_POOL_HANDLE: u64 = 11;
+const HOST_POOL_BUS: u64 = 0x2_0000_0000;
+const HOST_POOL_BYTES: u64 = slate_xtx::submit::host::HOST_POOL_BYTES;
+
+/// The PSP model's memory with the host pool where the GART maps it. The model's VRAM
+/// starts at MC address 0 and the GART sits at the top of the MC space, whatever the
+/// aperture is.
+fn model_with_host_pool() -> PspModel {
+    let layout = slate_xtx::ip::gmc11::McLayout::new(vram::REFERENCE_MEMSIZE_MIB, 0, 0, 0);
+    let mut model = PspModel::new(&reference_map(), 0);
+    model.host = Some((layout.host_pool_start(), Default::default()));
+    model.host.as_ref().unwrap().1.borrow_mut().resize(HOST_POOL_BYTES as usize, 0);
+    model
+}
 
 /// Bus address the double gives the doorbell BAR.
 const DOORBELL_BUS: u64 = 0xfc00_0000;
@@ -240,6 +254,8 @@ fn posted_card() -> Rc<RefCell<HashMap<u32, u32>>> {
 struct FakeObjects {
     firmware: Vec<u8>,
     psp_files: FakeFirmware,
+    /// The host pool's bytes, which the model GPU reaches through the GART.
+    host: std::rc::Rc<RefCell<Vec<u8>>>,
 }
 
 impl ObjectBridge for FakeObjects {
@@ -267,16 +283,24 @@ impl ObjectBridge for FakeObjects {
         Ok(())
     }
 
-    fn alloc_dma_buffer(&mut self, _size: u64) -> Result<(u64, u64), Error> {
-        Err(Error::NoDevice)
+    /// The one coherent buffer a bound device takes is its host pool.
+    fn alloc_dma_buffer(&mut self, size: u64) -> Result<(u64, u64), Error> {
+        assert_eq!(size, HOST_POOL_BYTES);
+        Ok((HOST_POOL_HANDLE, HOST_POOL_BUS))
     }
 
-    fn write_dma_buffer(&mut self, _handle: u64, _offset: u64, _source: &[u8]) -> Result<(), Error> {
-        Err(Error::NoDevice)
+    fn write_dma_buffer(&mut self, handle: u64, offset: u64, source: &[u8]) -> Result<(), Error> {
+        assert_eq!(handle, HOST_POOL_HANDLE);
+        let start = offset as usize;
+        self.host.borrow_mut()[start..start + source.len()].copy_from_slice(source);
+        Ok(())
     }
 
-    fn read_dma_buffer(&mut self, _handle: u64, _offset: u64, _destination: &mut [u8]) -> Result<(), Error> {
-        Err(Error::NoDevice)
+    fn read_dma_buffer(&mut self, handle: u64, offset: u64, destination: &mut [u8]) -> Result<(), Error> {
+        assert_eq!(handle, HOST_POOL_HANDLE);
+        let start = offset as usize;
+        destination.copy_from_slice(&self.host.borrow()[start..start + destination.len()]);
+        Ok(())
     }
 
     fn alloc_dma_page(&mut self) -> Result<(u64, u64), Error> {
@@ -384,7 +408,7 @@ impl FakeBridge {
             vcnfw_log: false,
             tlb_ready: tlb_ready_dwords(),
             fills: Vec::new(),
-            psp: PspModel::new(&reference_map(), 0),
+            psp: model_with_host_pool(),
             gpu: gpu_model::GpuModel::new(&reference_map(), 0),
             smu: smu_model::SmuModel::new(&reference_map()),
             firmware: FakeFirmware::new(firmware_files::navi31_files()),
@@ -579,7 +603,11 @@ impl ProbeBridge for FakeBridge {
     type Objects = FakeObjects;
 
     fn objects(&self) -> FakeObjects {
-        FakeObjects { firmware: self.discovery_file.clone().unwrap_or_default(), psp_files: self.firmware.clone() }
+        FakeObjects {
+            firmware: self.discovery_file.clone().unwrap_or_default(),
+            psp_files: self.firmware.clone(),
+            host: self.psp.host.as_ref().map(|(_, bytes)| bytes.clone()).unwrap_or_default(),
+        }
     }
 
     fn buffer_mut(&mut self, handle: u64) -> &mut [u8] {
@@ -712,10 +740,11 @@ fn failure_at_each_stage_undoes_only_earlier_stages() {
             stage => ProbeFailure::Bridge(*stage, Error::OutOfMemory),
         };
         assert_eq!(result.unwrap_err(), expected);
-        // Once VRAM is mapped the GMC block has taken its dummy page, which goes too.
-        let dummy_page = usize::from(*failing == ProbeStage::DrmRegistered);
+        // Once VRAM is mapped the GMC block has taken its dummy page and the host pool,
+        // which go too.
+        let gmc_memory = 2 * usize::from(*failing == ProbeStage::DrmRegistered);
         let releases = take_events().into_iter().filter(|event| event.starts_with("release")).count();
-        assert_eq!(releases, position + dummy_page, "failure at {failing:?}");
+        assert_eq!(releases, position + gmc_memory, "failure at {failing:?}");
         assert_no_live_owners();
     }
 }
@@ -740,6 +769,7 @@ fn bound_device_keeps_its_ip_map_and_releases_in_reverse_once() {
         vec![
             format!("release drm_device {DRM_HANDLE}"),
             format!("release dma_page {DMA_PAGE_HANDLE}"),
+            format!("release dma_buffer {HOST_POOL_HANDLE}"),
             format!("release bar_mapping {VRAM_HANDLE}"),
             format!("release bar_mapping {DOORBELL_HANDLE}"),
             format!("release kernel_buffer {FIRST_BUFFER_HANDLE}"),

@@ -77,6 +77,7 @@ kernel_dir="$PWD/kernel"
 if [[ "$kernel_dir" == *" "* ]]; then
     stage="${XDG_RUNTIME_DIR:-/tmp}/slate-xtx-7900-stage-$(id -u)"
     mkdir -p "$stage/kernel"
+    cp -p Cargo.toml "$stage/"
     rm -rf -- "$stage/src"
     cp -a src "$stage/src"
     find kernel -maxdepth 1 -type f -exec cp -p {} "$stage/kernel/" \;

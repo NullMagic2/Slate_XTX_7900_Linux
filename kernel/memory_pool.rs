@@ -77,11 +77,13 @@ fn index_of(cookie: u64) -> Option<usize> {
 }
 
 /// Creates the pool of a device and registers its shrinker.
-pub fn attach(index: usize, cookie: u64) -> Result<()> {
+pub fn attach(index: usize, cookie: u64, pdev: u64, per_type: u64) -> Result<()> {
     let slot = POOLS.get(index).ok_or(Error::InvalidArgument)?;
     // SAFETY: a plain read of the system RAM size.
     let cap = pool_cap_pages(unsafe { slate_xtx_bridge_total_ram_bytes() });
-    let pool = PagePool::new(KernelSlice::new(PagePool::<KernelSlice<u64>>::storage_entries(cap))?, cap)?;
+    let mut pool = PagePool::new(KernelSlice::new(PagePool::<KernelSlice<u64>>::storage_entries(cap))?, cap)?;
+
+    pool.set_desktop_floor(per_type);
 
     // SAFETY: the pool lock serialises against a shrinker of a previous attach.
     unsafe {
@@ -91,6 +93,16 @@ pub fn attach(index: usize, cookie: u64) -> Result<()> {
     }
 
     let mut handle = 0;
+    // A normal allocation followed by release warms each stack with the correct PAT
+    // attributes. Partial fills remain useful even when probe runs under RAM pressure.
+    for cached in [true, false] {
+        if per_type != 0 {
+            match alloc_pages(index, pdev, cookie, per_type, cached, false) {
+                Ok(array) => release_pages(array),
+                Err(error) => crate::log(crate::LOG_WARNING, format_args!("desktop pool prefill: {:?}", error)),
+            }
+        }
+    }
     // SAFETY: registers callbacks that call back with cookie; unregistered in detach.
     status(unsafe { slate_xtx_bridge_pool_shrinker_register(cookie, &mut handle) })?;
     let object = BridgeObject::adopt_checked(OwnerKind::Shrinker, handle, release)?;
@@ -112,6 +124,7 @@ pub fn detach(index: usize) {
     // SAFETY: attach and detach are serialised for this device.
     unsafe { *slot.shrinker.get() = None };
 
+    with_pool(index, |pool| pool.set_desktop_floor(0));
     while scan(index, u64::MAX) > 0 {}
 
     // SAFETY: the pool lock is held while the pool is dropped.
@@ -132,7 +145,7 @@ fn release(kind: OwnerKind, handle: u64) {
 }
 
 /// Creates a page array of count pages, reusing pooled pages of the same caching first.
-pub fn alloc_pages(index: usize, pdev: u64, cookie: u64, count: u64, cached: bool) -> Result<u64> {
+pub fn alloc_pages(index: usize, pdev: u64, cookie: u64, count: u64, cached: bool, desktop: bool) -> Result<u64> {
     let mut handle = 0;
     // SAFETY: pdev is the bound device; the output is a local.
     status(unsafe { slate_xtx_bridge_pages_create(pdev, cookie, count, cached as u32, &mut handle) })?;
@@ -143,7 +156,7 @@ pub fn alloc_pages(index: usize, pdev: u64, cookie: u64, count: u64, cached: boo
     while filled < count {
         let step = (count - filled).min(STEP_PAGES as u64) as usize;
         reuse[..step].fill(0);
-        let _ = with_pool(index, |pool| pool.take(caching_of(cached), &mut reuse[..step]));
+        let _ = with_pool(index, |pool| pool.take_for(caching_of(cached), &mut reuse[..step], desktop));
 
         // SAFETY: handle is the array created above; reuse holds pooled pages or zeros,
         // and the bridge owns every page it is handed, on success and on failure.
@@ -187,9 +200,13 @@ pub fn release_pages(handle: u64) {
     unsafe { slate_xtx_bridge_pages_free(handle) };
 }
 
+pub fn stats(index: usize) -> slate_xtx::memory::pool::PoolStats {
+    with_pool(index, |pool| pool.stats()).unwrap_or_default()
+}
+
 /// Pages the shrinker may take.
 pub fn count(cookie: u64) -> u64 {
-    index_of(cookie).and_then(|index| with_pool(index, |pool| pool.count())).unwrap_or(0)
+    index_of(cookie).and_then(|index| with_pool(index, |pool| pool.reclaimable())).unwrap_or(0)
 }
 
 /// Gives up to wanted pooled pages back to the kernel (SHRINK_BATCH when the kernel asks

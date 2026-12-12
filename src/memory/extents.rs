@@ -72,6 +72,11 @@ impl<S: DerefMut<Target = [Extent]>> ExtentArena<S> {
         self.used
     }
 
+    /// Entries the arena holds; index 0 is the NIL sentinel.
+    pub fn capacity(&self) -> u32 {
+        self.entries.len() as u32 - 1
+    }
+
     /// Appends a run to chain, merging it with the tail run when they touch.
     pub fn push(&mut self, chain: &mut Chain, first_page: u64, pages: u64) -> Result<()> {
         let first = u32::try_from(first_page).map_err(|_| Error::InvalidArgument)?;

@@ -177,6 +177,11 @@ impl DmaBuffer {
         self.size
     }
 
+    /// The bridge handle, for views that read and write without borrowing the owner.
+    pub fn handle(&self) -> u64 {
+        self.object.handle()
+    }
+
     /// Copies source into the buffer at offset.
     pub fn write<B: ObjectBridge>(&self, bridge: &mut B, offset: u64, source: &[u8]) -> Result<()> {
         check_range(self.size, offset, source.len())?;

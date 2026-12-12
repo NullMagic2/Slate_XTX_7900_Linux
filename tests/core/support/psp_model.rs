@@ -31,6 +31,9 @@ pub struct Command {
 pub struct PspModel {
     pub vram_start: u64,
     pub vram: HashMap<u64, Box<[u8; PAGE as usize]>>,
+    /// System memory the GART maps: its first MC offset and its bytes, shared with the
+    /// driver's DMA buffer so the model GPU and the CPU see the same contents.
+    pub host: Option<(u64, std::rc::Rc<std::cell::RefCell<Vec<u8>>>)>,
     pub registers: HashMap<u32, u32>,
     pub reg35: u32,
     pub reg36: u32,
@@ -58,6 +61,7 @@ impl PspModel {
         PspModel {
             vram_start,
             vram: HashMap::new(),
+            host: None,
             registers: HashMap::new(),
             reg35: dword(mp0::MP0_SMN_C2PMSG_35),
             reg36: dword(mp0::MP0_SMN_C2PMSG_36),
@@ -139,7 +143,21 @@ impl PspModel {
         true
     }
 
+    fn host_index(&self, offset: u64) -> Option<usize> {
+        let (start, bytes) = self.host.as_ref()?;
+        // The driver's own offsets into the pool carry its tag; the GPU's are MC addresses.
+        let index = match slate_xtx::submit::host::host_offset(offset) {
+            Some(index) => index,
+            None => offset.checked_sub(*start)?,
+        };
+
+        (index < bytes.borrow().len() as u64).then_some(index as usize)
+    }
+
     pub fn byte(&self, offset: u64) -> u8 {
+        if let (Some(index), Some((_, bytes))) = (self.host_index(offset), self.host.as_ref()) {
+            return bytes.borrow()[index];
+        }
         self.vram.get(&(offset / PAGE)).map(|page| page[(offset % PAGE) as usize]).unwrap_or(0)
     }
 
@@ -150,6 +168,10 @@ impl PspModel {
     pub fn set(&mut self, offset: u64, bytes: &[u8]) {
         for (index, byte) in bytes.iter().enumerate() {
             let at = offset + index as u64;
+            if let (Some(host), Some((_, bytes))) = (self.host_index(at), self.host.as_ref()) {
+                bytes.borrow_mut()[host] = *byte;
+                continue;
+            }
             let page = self.vram.entry(at / PAGE).or_insert_with(|| Box::new([0; PAGE as usize]));
             page[(at % PAGE) as usize] = *byte;
         }

@@ -103,6 +103,8 @@ pub struct ModelBridge {
     pub now_ns: u64,
     pub syncobjs: HashMap<u32, Option<u64>>,
     pub fail_pages: bool,
+    pub desktop_pages: u64,
+    pub running_queue: Option<slate_xtx::uapi::file::FileId>,
     pub fail_gem: bool,
     pub fail_publish: bool,
     /// A copy engine that resolves MC addresses through VRAM and the GART table.
@@ -300,6 +302,21 @@ impl MemoryBridge for ModelBridge {
 
     fn dmem_protected(&mut self, charge: u64) -> bool {
         self.dmem_protected.contains(&charge)
+    }
+
+    fn user_queues_evict(&mut self, file: slate_xtx::uapi::file::FileId) -> bool {
+        self.running_queue == Some(file)
+    }
+
+    fn desktop_pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64> {
+        if self.desktop_pages < count {
+            return self.pages_alloc(count, cached);
+        }
+        self.desktop_pages -= count;
+        let fail = std::mem::replace(&mut self.fail_pages, false);
+        let handle = self.pages_alloc(count, cached);
+        self.fail_pages = fail;
+        handle
     }
 
     fn pages_alloc_reserve(&mut self, count: u64, use_: ReserveUse) -> Result<u64> {

@@ -956,6 +956,12 @@ pub fn evict_for_move(index: usize, file: FileId) -> Result<()> {
     .unwrap_or(false);
 
     if failed {
+        let failure = with_device(index, |_, device| device.userq.last_evict_failure).flatten();
+        crate::log(
+            crate::LOG_WARNING,
+            format_args!("user queues of file {} would not leave the hardware for an eviction: {:?}", file.0, failure),
+        );
+
         // A KFD queue MES would not take off goes to reset_queues_mes; for DRM queues
         // amdgpu_userq_evict_all recovers the GPU.
         match with_device(index, |_, device| device.userq.kfd_hung_doorbell(file.0)).flatten() {

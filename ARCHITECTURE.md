@@ -86,11 +86,19 @@ has its own parameters and never depends on amdgpu's.
 
 ### The reserve
 
-Three ledgers keep the desktop responsive:
+Slate protects desktop and recovery allocations separately under memory pressure.
 
+- The reusable system page pool sets aside up to 32 MiB each of cached and
+  write-combined pages for compositor allocations, including buffers held by
+  desktop clients. Matching GTT budget stays available when other clients reach
+  their limit. The kernel can reclaim surplus pages. Returned pages replenish
+  each reserve, and device removal releases both. The desktop line in
+  `reserve/reserve_pool` reports the total target, available pages by cache
+  type and cumulative use in KiB. These pages come from the existing pool cap.
 - A system RAM emergency pool, 96 MiB by default, allocated at probe and used
   only by recovery, eviction bounce pages, page-table updates, IB tests and
-  coredumps. It refills after use. No application reserves system RAM through
+  coredumps. A grant covers the entire array. Consumed pages count
+  against their quota until refill. No application reserves system RAM through
   the driver, so nothing double counts it. Job fences come from a mempool of
   4,096 reserved fence objects, so a fence never waits on reclaim. Buffers
   pressure pushed out of VRAM move back on a low-priority SDMA scheduler entity;
@@ -150,7 +158,7 @@ layout. Update both when merging or moving code.
 
 ## Current state
 
-Current version: **0.3**. Milestones M01 to M15 are implemented; the port tracker holds the implementation percentage of
+The current version is **0.4**. Milestones M01 to M15 are implemented; the port tracker holds the implementation percentage of
 every contract.
 
 - `build.sh` builds the freestanding Rust archive with flags taken from the
@@ -231,7 +239,8 @@ every contract.
   refuses rather than swaps, plus a hibernation backup of pinned VRAM. Hardware
   resume (PM06) calls memory::resume_memory once the blocks are back. All memory
   state sits behind one lock per device.
-- The reserve (M06) keeps a 96 MiB RAM emergency pool, the kernel floor with a
+- The reserve (M06) protects compositor pages and GTT budget separately
+  from a 96 MiB RAM emergency pool. It also keeps the kernel floor with a
   scanout window, and the ledger with the reserved VRAM minimum
   (reserved_vram_mb) and app reservations, with anti-thrash limits and a
   restore mover; see the reserve section above.

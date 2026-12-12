@@ -93,6 +93,8 @@ pub struct BudgetStats {
     pub failures: u64,
     /// Pages kept by their user and replaced by the refill.
     pub consumed: u64,
+    /// Consumed pages still waiting for replacement count against this use's quota.
+    pub missing: u64,
 }
 
 /// Whole-pool counters for sysfs.
@@ -194,6 +196,12 @@ impl<S: DerefMut<Target = [u64]>> EmergencyPool<S> {
             self.count += 1;
         }
 
+        let mut replaced = kept as u64;
+        for budget in &mut self.budgets {
+            let pages = replaced.min(budget.missing);
+            budget.missing -= pages;
+            replaced -= pages;
+        }
         self.refilled += kept as u64;
 
         kept
@@ -209,16 +217,8 @@ impl<S: DerefMut<Target = [u64]>> EmergencyPool<S> {
     /// taking anything, when the use's quota or the pool cannot cover the request.
     pub fn take(&mut self, use_: ReserveUse, out: &mut [u64]) -> Result<ReserveGrant> {
         let count = out.len() as u64;
+        self.check_request(use_, count)?;
         let budget = &mut self.budgets[use_.index()];
-
-        if count == 0 {
-            return Err(Error::InvalidArgument);
-        }
-
-        if budget.held + count > budget.quota || count > self.count as u64 {
-            budget.failures += 1;
-            return Err(Error::OutOfMemory);
-        }
 
         for slot in out.iter_mut() {
             self.count -= 1;
@@ -229,6 +229,22 @@ impl<S: DerefMut<Target = [u64]>> EmergencyPool<S> {
         budget.peak = budget.peak.max(budget.held);
 
         Ok(ReserveGrant { use_, count })
+    }
+
+    /// Reject oversized arrays before allocating their metadata or mapping partial batches.
+    pub fn check_request(&mut self, use_: ReserveUse, count: u64) -> Result<()> {
+        let budget = &mut self.budgets[use_.index()];
+
+        if count == 0 {
+            return Err(Error::InvalidArgument);
+        }
+
+        if count > budget.quota - budget.held - budget.missing || count > self.count as u64 {
+            budget.failures += 1;
+            return Err(Error::OutOfMemory);
+        }
+
+        Ok(())
     }
 
     /// Ends a grant. returned holds the pages coming back (at most the grant's count);
@@ -245,7 +261,9 @@ impl<S: DerefMut<Target = [u64]>> EmergencyPool<S> {
 
         let budget = &mut self.budgets[grant.use_.index()];
         budget.held -= grant.count;
-        budget.consumed += grant.count - returned.len() as u64;
+        let consumed = grant.count - returned.len() as u64;
+        budget.consumed += consumed;
+        budget.missing += consumed;
 
         Ok(())
     }

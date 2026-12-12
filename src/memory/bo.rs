@@ -265,6 +265,12 @@ pub struct BoRecord {
     pub backup: Option<SystemPages>,
     /// The ledger client (index plus one) whose file created the buffer; 0 for none.
     pub client: u16,
+    /// A ledger client (index plus one) other than the creator that holds a handle,
+    /// a desktop client when one does; 0 for none. A window the display server shows
+    /// is such a buffer.
+    pub holder: u16,
+    /// Its VRAM pages are counted in the ledger's shared desktop pages.
+    pub shared_charged: bool,
     /// Monotonic time of the last eviction or move back, 0 for never (RS07 hold time).
     pub moved_ns: u64,
     /// Prefers VRAM but sits in system memory after pressure; restore brings it back.

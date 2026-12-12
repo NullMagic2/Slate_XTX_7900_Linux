@@ -57,6 +57,7 @@ SLATE_RUST_EXPORT int slate_xtx_rust_ioctl(u64 cookie, u32 file, u64 drm_file, u
 SLATE_RUST_EXPORT s64 slate_xtx_rust_file_open(u64 cookie, u64 drm_file);
 SLATE_RUST_EXPORT void slate_xtx_rust_file_close(u64 cookie, u32 file);
 SLATE_RUST_EXPORT void slate_xtx_rust_gem_free(u64 cookie, u64 id);
+SLATE_RUST_EXPORT void slate_xtx_rust_gem_open(u64 cookie, u32 file, u64 id);
 SLATE_RUST_EXPORT void slate_xtx_rust_gem_close(u64 cookie, u32 file, u64 id);
 SLATE_RUST_EXPORT u64 slate_xtx_rust_pool_count(u64 cookie);
 SLATE_RUST_EXPORT u64 slate_xtx_rust_pool_scan(u64 cookie, u64 wanted);
@@ -80,6 +81,7 @@ SLATE_RUST_EXPORT void slate_xtx_rust_thermal_check(u32 index);
 SLATE_RUST_EXPORT s64 slate_xtx_rust_reserve_show(u64 cookie, u32 attribute, u8 *buffer, u64 capacity);
 SLATE_RUST_EXPORT int slate_xtx_rust_reserve_store(u64 cookie, u32 attribute, u64 value);
 SLATE_RUST_EXPORT void slate_xtx_rust_master_changed(u64 cookie, u32 file, u32 master);
+SLATE_RUST_EXPORT void slate_xtx_rust_display_user(u64 cookie);
 SLATE_RUST_EXPORT s64 slate_xtx_rust_power_show(u64 cookie, u32 attribute, u8 *buffer, u64 capacity);
 SLATE_RUST_EXPORT int slate_xtx_rust_power_store(u64 cookie, u32 attribute, const u8 *text, u64 length);
 SLATE_RUST_EXPORT u32 slate_xtx_rust_power_visible(u64 cookie, u32 attribute);

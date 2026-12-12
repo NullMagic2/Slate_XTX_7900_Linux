@@ -31,6 +31,7 @@ use crate::ip::vcn4::{PspAccess, Vcn4, VcnContext, VcnPolicy};
 use crate::ip::Hardware;
 use crate::memory::layout::KernelVram;
 use crate::owners::objects::{CallbackFn, DmaPage, IrqHandler, IrqVectors, WorkItem};
+use crate::submit::host::{host_offset, HostPool, HostView};
 use crate::owners::objects::{FirmwareImage, ObjectBridge};
 use crate::owners::{BridgeObject, OwnerKind, ReleaseFn};
 use crate::power::gfxoff::GfxoffAction;
@@ -392,6 +393,8 @@ pub struct ProbedDevice {
     pub ip_status: [BlockStatus; MAX_IP_BLOCKS],
     /// The system page faulting GPU accesses go to (adev->dummy_page_addr).
     pub dummy_page: Option<DmaPage>,
+    /// System memory for writeback slots and the IH rings, mapped by the GART.
+    pub host_pool: Option<HostPool>,
     /// The VRAM BAR resize that probe attempted, if any, and its result.
     pub vram_bar_resize: Option<(u32, Result<(), Error>)>,
     /// Where the VBIOS came from and its byte range in the VbiosLoaded buffer.
@@ -418,7 +421,7 @@ impl ProbedDevice {
             visible_vram_size: 0,
             grbm_status: 0,
             common: Soc21Common::EMPTY,
-            gmc: Gmc11 { layout: McLayout::EMPTY, gart_table: 0, mem_scratch: 0, dummy_page: 0 },
+            gmc: Gmc11 { layout: McLayout::EMPTY, gart_table: 0, mem_scratch: 0, dummy_page: 0, host_pool: 0 },
             ih: Ih6::EMPTY,
             psp: Psp13::new(),
             smu: Smu13Block::INITIAL,
@@ -443,6 +446,7 @@ impl ProbedDevice {
             training_region: None,
             ip_status: [BlockStatus::EMPTY; MAX_IP_BLOCKS],
             dummy_page: None,
+            host_pool: None,
             vram_bar_resize: None,
             vbios: None,
             posted: false,
@@ -458,6 +462,7 @@ impl ProbedDevice {
         self.interrupts = None;
         // The dummy page is DMA-mapped for the device, so it goes while PCI is still enabled.
         self.dummy_page = None;
+        self.host_pool = None;
         self.psp.reset();
         self.smu.manager.reset();
         self.gfxoff = GfxoffControl::INITIAL;
@@ -995,6 +1000,7 @@ pub struct DeviceHardware<'a, B: ProbeBridge> {
     vram: u64,
     aperture: u64,
     dummy_page: &'a mut Option<DmaPage>,
+    host_pool: &'a mut Option<HostPool>,
     identity: PciIdentity,
     mc_layout: &'a mut Option<McLayout>,
     kernel_vram: &'a mut Option<KernelVram>,
@@ -1127,6 +1133,15 @@ impl<B: ProbeBridge> GmcContext for DeviceHardware<'_, B> {
 
         Ok(self.dummy_page.as_ref().map(|page| page.bus_address()).unwrap_or(0))
     }
+
+    fn host_pool(&mut self) -> Result<u64, Error> {
+        if self.host_pool.is_none() {
+            let mut objects = self.bridge.objects();
+            *self.host_pool = Some(HostPool::alloc(&mut objects)?);
+        }
+
+        Ok(self.host_pool.as_ref().map(|pool| pool.bus_address()).unwrap_or(0))
+    }
 }
 
 impl<B: ProbeBridge> PspContext for DeviceHardware<'_, B> {
@@ -1236,26 +1251,56 @@ impl<B: ProbeBridge> DeviceHardware<'_, B> {
     }
 }
 
+impl<B: ProbeBridge> DeviceHardware<'_, B> {
+    /// The host pool, when offset is one of its tagged offsets.
+    fn host(&self, offset: u64) -> Option<(HostView, u64)> {
+        let offset = host_offset(offset)?;
+        let base = self.mc_layout.map(|layout| layout.host_pool_start()).unwrap_or(0);
+
+        self.host_pool.as_ref().map(|pool| (pool.view(base), offset))
+    }
+}
+
 impl<B: ProbeBridge> GpuMemory for DeviceHardware<'_, B> {
     fn reserve_vram(&mut self, size: u64, align: u64) -> Result<u64, Error> {
         self.kernel_vram.as_mut().ok_or(Error::Busy)?.reserve(size, align)
     }
 
+    fn reserve_host(&mut self, size: u64, align: u64) -> Result<u64, Error> {
+        match self.host_pool.as_mut() {
+            Some(pool) => pool.reserve(size, align),
+            None => GpuMemory::reserve_vram(self, size, align),
+        }
+    }
+
     fn write_vram(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-        self.bridge.mmio_write_bytes(self.vram, offset, bytes)
+        match self.host(offset) {
+            Some((host, offset)) => host.write(&mut self.bridge.objects(), offset, bytes),
+            None => self.bridge.mmio_write_bytes(self.vram, offset, bytes),
+        }
     }
 
     fn read_vram(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), Error> {
-        self.bridge.mmio_read_bytes(self.vram, offset, bytes)
+        match self.host(offset) {
+            Some((host, offset)) => host.read(&mut self.bridge.objects(), offset, bytes),
+            None => self.bridge.mmio_read_bytes(self.vram, offset, bytes),
+        }
     }
 
     fn fill_vram64(&mut self, offset: u64, value: u64, count: u64) -> Result<(), Error> {
-        self.bridge.mmio_fill64(self.vram, offset, value, count)
+        match self.host(offset) {
+            Some((host, offset)) => host.fill64(&mut self.bridge.objects(), offset, value, count),
+            None => self.bridge.mmio_fill64(self.vram, offset, value, count),
+        }
     }
 
-    /// Kernel VRAM is reached through the framebuffer aperture GMC placed.
+    /// Kernel VRAM is reached through the framebuffer aperture GMC placed, the host
+    /// pool through the GART.
     fn vram_gpu_address(&self, offset: u64) -> u64 {
-        self.mc_layout.map(|layout| layout.vram_start).unwrap_or(0) + offset
+        match self.host(offset) {
+            Some((host, offset)) => host.gpu_address(offset),
+            None => self.mc_layout.map(|layout| layout.vram_start).unwrap_or(0) + offset,
+        }
     }
 
     fn write_doorbell32(&mut self, index: u32, value: u32) -> Result<(), Error> {
@@ -1483,6 +1528,7 @@ fn bring_up_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice, ba
         vram,
         aperture,
         dummy_page: &mut device.dummy_page,
+        host_pool: &mut device.host_pool,
         identity: device.identity,
         mc_layout: &mut device.mc_layout,
         kernel_vram: &mut device.kernel_vram,
@@ -1580,6 +1626,7 @@ pub fn remove<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) {
             vram,
             aperture: device.visible_vram_size,
             dummy_page: &mut device.dummy_page,
+            host_pool: &mut device.host_pool,
             identity: device.identity,
             mc_layout: &mut device.mc_layout,
             kernel_vram: &mut device.kernel_vram,
@@ -1664,6 +1711,7 @@ fn drain_ih_rings<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) -> 
         vram,
         aperture: device.visible_vram_size,
         dummy_page: &mut device.dummy_page,
+        host_pool: &mut device.host_pool,
         identity: device.identity,
         mc_layout: &mut device.mc_layout,
         kernel_vram: &mut device.kernel_vram,
@@ -1817,6 +1865,7 @@ pub struct ResetBlocks<'a> {
     pub ip_status: &'a mut [BlockStatus; MAX_IP_BLOCKS],
     pub map: &'a crate::device::discovery::IpMap,
     pub dummy_page: &'a mut Option<DmaPage>,
+    pub host_pool: &'a mut Option<HostPool>,
     pub mc_layout: &'a mut Option<McLayout>,
     pub kernel_vram: &'a mut Option<KernelVram>,
     pub engine_firmware: &'a mut Option<EngineFirmware>,
@@ -1850,6 +1899,7 @@ impl ResetBlocks<'_> {
             vram: self.vram,
             aperture: self.visible_vram_size,
             dummy_page: &mut *self.dummy_page,
+            host_pool: &mut *self.host_pool,
             identity: self.identity,
             mc_layout: &mut *self.mc_layout,
             kernel_vram: &mut *self.kernel_vram,
@@ -1919,6 +1969,15 @@ impl ResetBlocks<'_> {
         *self.ip_status = lifecycle.statuses();
         self.display.set_reset_mode(false);
 
+        // smu_cmn_send_smc_msg_with_param names the message it failed on.
+        let mailbox = &self.smu.manager.mailbox;
+        if result.is_err() && mailbox.errors != 0 {
+            hw.bridge.log_info(format_args!(
+                "SMU: last message {:#x} param {:#x} response {:#x}; {} failed, {} timed out",
+                mailbox.last_msg, mailbox.last_param, mailbox.last_response, mailbox.errors, mailbox.timeouts
+            ));
+        }
+
         if step == BlockStep::Resume && result.is_ok() {
             self.gfxoff.firmware_restarted();
             self.gfxoff.supported = self.smu.manager.supported & crate::ip::smu13::features::GFXOFF != 0;
@@ -1947,6 +2006,7 @@ impl ResetBlocks<'_> {
             vram: self.vram,
             aperture: self.visible_vram_size,
             dummy_page: &mut *self.dummy_page,
+            host_pool: &mut *self.host_pool,
             identity: self.identity,
             mc_layout: &mut *self.mc_layout,
             kernel_vram: &mut *self.kernel_vram,
@@ -2051,6 +2111,7 @@ impl ResetBlocks<'_> {
             vram: self.vram,
             aperture: self.visible_vram_size,
             dummy_page: &mut *self.dummy_page,
+            host_pool: &mut *self.host_pool,
             identity: self.identity,
             mc_layout: &mut *self.mc_layout,
             kernel_vram: &mut *self.kernel_vram,
@@ -2140,6 +2201,7 @@ pub fn recovery_parts(device: &mut ProbedDevice) -> Option<RecoveryParts<'_>> {
             ip_status: &mut device.ip_status,
             map: &device.ip_map,
             dummy_page: &mut device.dummy_page,
+            host_pool: &mut device.host_pool,
             mc_layout: &mut device.mc_layout,
             kernel_vram: &mut device.kernel_vram,
             engine_firmware: &mut device.engine_firmware,
@@ -2174,6 +2236,7 @@ pub fn with_submission<B: ProbeBridge, R>(
         vram,
         aperture: device.visible_vram_size,
         dummy_page: &mut device.dummy_page,
+        host_pool: &mut device.host_pool,
         identity: device.identity,
         mc_layout: &mut device.mc_layout,
         kernel_vram: &mut device.kernel_vram,
@@ -2208,6 +2271,7 @@ pub fn with_user_queues<B: ProbeBridge, R>(
         vram,
         aperture: device.visible_vram_size,
         dummy_page: &mut device.dummy_page,
+        host_pool: &mut device.host_pool,
         identity: device.identity,
         mc_layout: &mut device.mc_layout,
         kernel_vram: &mut device.kernel_vram,
@@ -2326,6 +2390,7 @@ pub fn with_power<B: ProbeBridge, R>(
         vram,
         aperture: device.visible_vram_size,
         dummy_page: &mut device.dummy_page,
+        host_pool: &mut device.host_pool,
         identity: device.identity,
         mc_layout: &mut device.mc_layout,
         kernel_vram: &mut device.kernel_vram,
@@ -2362,6 +2427,7 @@ pub fn with_psp<B: ProbeBridge, R>(
         vram,
         aperture: device.visible_vram_size,
         dummy_page: &mut device.dummy_page,
+        host_pool: &mut device.host_pool,
         identity: device.identity,
         mc_layout: &mut device.mc_layout,
         kernel_vram: &mut device.kernel_vram,
@@ -2519,6 +2585,7 @@ pub fn clockgating_flags<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevi
         vram,
         aperture: device.visible_vram_size,
         dummy_page: &mut device.dummy_page,
+        host_pool: &mut device.host_pool,
         identity: device.identity,
         mc_layout: &mut device.mc_layout,
         kernel_vram: &mut device.kernel_vram,

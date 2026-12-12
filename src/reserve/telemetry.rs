@@ -12,7 +12,7 @@ use core::ops::DerefMut;
 
 use crate::memory::vm_fault::MemoryInfo;
 use crate::reserve::floor::KernelFloor;
-use crate::reserve::ledger::{Client, Ledger, LedgerTotals, MIB};
+use crate::reserve::ledger::{Client, ClientId, Ledger, LedgerTotals, MIB};
 use crate::reserve::pool::{ReserveStats, ReserveUse, PAGES_PER_MIB};
 use crate::reserve::throttle::MoveStats;
 
@@ -94,6 +94,7 @@ impl Attribute {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub pool: ReserveStats,
+    pub desktop: crate::memory::pool::PoolStats,
     pub totals: LedgerTotals,
     pub floor: KernelFloor,
     pub moves: MoveStats,
@@ -136,6 +137,12 @@ pub fn write_attribute<W: Write + ?Sized>(out: &mut W, attribute: Attribute, sna
                 )?;
             }
 
+            let desktop = snapshot.desktop;
+            writeln!(
+                out, "desktop target_kb={} cached_kb={} wc_kb={} served_kb={}",
+                desktop.desktop_target * KIB_PER_PAGE, desktop.desktop_cached * KIB_PER_PAGE,
+                desktop.desktop_wc * KIB_PER_PAGE, desktop.desktop_hits * KIB_PER_PAGE
+            )?;
             writeln!(out, "fences reserved={} available={}", snapshot.fences_reserved, snapshot.fences_available)?;
             writeln!(
                 out,
@@ -179,25 +186,30 @@ pub fn write_attribute<W: Write + ?Sized>(out: &mut W, attribute: Attribute, sna
     }
 }
 
-/// Writes the client list: process, roles, reservation, VRAM use and protection.
+/// Writes the client list: process, roles, reservation, VRAM use, protection, and what
+/// outside(client) reports: pages of its buffers that prefer VRAM but sit in system
+/// memory, and the part of those waiting for the restore work.
 pub fn write_clients<W: Write + ?Sized, C: DerefMut<Target = [Client]>>(
     out: &mut W,
     ledger: &Ledger<C>,
+    outside: impl Fn(ClientId) -> (u64, u64),
 ) -> fmt::Result {
     let protected = ledger.protected_set();
 
-    writeln!(out, "tgid files desktop reserved_mb vram_mb protected")?;
+    writeln!(out, "tgid files desktop reserved_mb vram_mb protected outside_mb waiting_mb")?;
 
     for (id, client) in ledger.clients() {
         writeln!(
             out,
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
             client.key,
             client.files,
             client.is_desktop() as u32,
             client.reserved_pages / PAGES_PER_MIB,
             client.vram_pages / PAGES_PER_MIB,
-            protected.contains(Some(id)) as u32
+            protected.contains(Some(id)) as u32,
+            outside(id).0 / PAGES_PER_MIB,
+            outside(id).1 / PAGES_PER_MIB
         )?;
     }
 

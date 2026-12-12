@@ -42,6 +42,10 @@ pub struct PoolStats {
     pub pooled: u64,
     pub reused: u64,
     pub given_back: u64,
+    pub desktop_target: u64,
+    pub desktop_cached: u64,
+    pub desktop_wc: u64,
+    pub desktop_hits: u64,
 }
 
 /// Two stacks of page handles in one storage: cached at the front, write-combined at
@@ -52,6 +56,7 @@ pub struct PagePool<S: DerefMut<Target = [u64]>> {
     cached: usize,
     write_combined: usize,
     cap: u64,
+    floor: usize,
     stats: PoolStats,
 }
 
@@ -68,7 +73,7 @@ impl<S: DerefMut<Target = [u64]>> PagePool<S> {
             return Err(Error::InvalidArgument);
         }
 
-        Ok(PagePool { pages, half, cached: 0, write_combined: 0, cap: cap_pages, stats: PoolStats::default() })
+        Ok(PagePool { pages, half, cached: 0, write_combined: 0, floor: 0, cap: cap_pages, stats: PoolStats::default() })
     }
 
     /// Pages held now, both cachings.
@@ -81,11 +86,31 @@ impl<S: DerefMut<Target = [u64]>> PagePool<S> {
     }
 
     pub fn stats(&self) -> PoolStats {
-        PoolStats { pooled: self.count(), ..self.stats }
+        PoolStats {
+            pooled: self.count(),
+            desktop_target: 2 * self.floor as u64,
+            desktop_cached: self.cached.min(self.floor) as u64,
+            desktop_wc: self.write_combined.min(self.floor) as u64,
+            ..self.stats
+        }
+    }
+
+    /// Protect both cache types independently. Released pages replenish the floor first.
+    pub fn set_desktop_floor(&mut self, per_type: u64) {
+        self.floor = per_type.min(self.cap / 2) as usize;
+    }
+
+    /// Only pages above the two floors may be reclaimed.
+    pub fn reclaimable(&self) -> u64 {
+        (self.cached.saturating_sub(self.floor) + self.write_combined.saturating_sub(self.floor)) as u64
     }
 
     /// Pops up to out.len() pages of a caching; returns how many were filled.
     pub fn take(&mut self, caching: Caching, out: &mut [u64]) -> usize {
+        self.take_for(caching, out, false)
+    }
+
+    pub fn take_for(&mut self, caching: Caching, out: &mut [u64], desktop: bool) -> usize {
         let held = match caching {
             Caching::Cached => &mut self.cached,
             Caching::WriteCombined => &mut self.write_combined,
@@ -94,7 +119,9 @@ impl<S: DerefMut<Target = [u64]>> PagePool<S> {
             Caching::Cached => 0,
             Caching::WriteCombined => self.half,
         };
-        let count = out.len().min(*held);
+        let surplus = held.saturating_sub(self.floor);
+        let count = out.len().min(if desktop { *held } else { surplus });
+        self.stats.desktop_hits += count.saturating_sub(surplus) as u64;
 
         for slot in out[..count].iter_mut() {
             *held -= 1;
@@ -109,7 +136,13 @@ impl<S: DerefMut<Target = [u64]>> PagePool<S> {
     /// Keeps freed pages while the pool is under its cap; returns how many it kept.
     /// The caller frees pages[kept..] itself.
     pub fn give(&mut self, caching: Caching, pages: &[u64]) -> usize {
-        let room = self.cap.saturating_sub(self.count()) as usize;
+        // Leave room to replenish the other cache type even after a large free.
+        let other = match caching {
+            Caching::Cached => self.write_combined,
+            Caching::WriteCombined => self.cached,
+        };
+        let free = (self.cap - self.count()) as usize;
+        let room = free.saturating_sub(self.floor.saturating_sub(other));
         let kept = pages.len().min(room);
         let (base, held) = match caching {
             Caching::Cached => (0, &mut self.cached),
@@ -128,7 +161,7 @@ impl<S: DerefMut<Target = [u64]>> PagePool<S> {
     /// cost the most to keep (ttm_pool_shrink walks pool types the same way). Returns the
     /// count and caching of the pages written to out.
     pub fn shrink(&mut self, out: &mut [u64]) -> (usize, Caching) {
-        let caching = if self.write_combined > 0 { Caching::WriteCombined } else { Caching::Cached };
+        let caching = if self.write_combined > self.floor { Caching::WriteCombined } else { Caching::Cached };
         let taken = self.take(caching, out);
 
         self.stats.reused -= taken as u64;

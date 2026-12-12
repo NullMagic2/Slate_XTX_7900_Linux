@@ -60,10 +60,33 @@ tracepoint:drm:drm_vblank_event { $now = nsecs; $prev = @vbl; if ($prev > 0) { @
 tracepoint:drm:drm_vblank_event_queued { $now = nsecs; @queued = $now; $v = @vbl; @queue_after_vblank_us = hist(($now - $v) / 1000); }
 tracepoint:drm:drm_vblank_event_delivered { $now = nsecs; $q = @queued; $v = @vbl;
     if ($q > 0) { @flip_us = hist(($now - $q) / 1000); }
-    @delivered_after_vblank_us = hist(($now - $v) / 1000); @queued = 0; }
+    @delivered_after_vblank_us = hist(($now - $v) / 1000); @queued = 0;
+    $l = @last_flip; if ($l > 0) { @flip_gap_us = lhist(($now - $l) / 1000, 0, 40000, 2000); } @last_flip = $now;
+    $c = @commit; if ($c > 0) { @commit_to_flip_us = lhist(($now - $c) / 1000, 0, 40000, 2000); @commit = 0; } }
+kprobe:drm_mode_atomic_ioctl { @commit = nsecs; $v = @vbl; @commit_after_vblank_us = lhist((nsecs - $v) / 1000, 0, 20000, 1000); @commits[comm] = count(); }
 interval:s:'"$seconds"' { exit(); }
 END { clear(@init); }' > "$out/pacing.txt" 2> "$out/pacing.err" &
 pacer=$!
+# Raw event order for pacing questions: every vblank interrupt, flip event and commit with
+# its sequence number, so a flip event stamped with a stale vblank count shows up.
+bpftrace -e '
+tracepoint:drm:drm_vblank_event { printf("%llu vblank crtc %d seq %u time %lld hp %d\n", nsecs / 1000, args->crtc, args->seq, args->time, args->high_prec); }
+tracepoint:drm:drm_vblank_event_queued { printf("%llu queued crtc %d seq %u %s\n", nsecs / 1000, args->crtc, args->seq, comm); }
+tracepoint:drm:drm_vblank_event_delivered { printf("%llu delivered crtc %d seq %u %s\n", nsecs / 1000, args->crtc, args->seq, comm); }
+kprobe:drm_mode_atomic_ioctl { printf("%llu commit %s\n", nsecs / 1000, comm); }
+kprobe:drm_wait_vblank_ioctl { printf("%llu wait_vblank %s\n", nsecs / 1000, comm); }
+kretprobe:drm_wait_vblank_ioctl { printf("%llu wait_vblank_done %s\n", nsecs / 1000, comm); }
+tracepoint:syscalls:sys_enter_ioctl /((args->cmd >> 8) & 0xff) == 0x64/ { @io[tid] = nsecs; @nr[tid] = args->cmd & 0xff; }
+tracepoint:syscalls:sys_exit_ioctl /@io[tid]/ { printf("%llu drm_ioctl 0x%x %s/%d took %llu\n", @io[tid] / 1000, @nr[tid], comm, tid, (nsecs - @io[tid]) / 1000); delete(@io[tid]); delete(@nr[tid]); }
+tracepoint:syscalls:sys_enter_sendmsg { printf("%llu sendmsg fd %d %s/%d\n", nsecs / 1000, args->fd, comm, tid); }
+tracepoint:syscalls:sys_exit_recvmsg /args->ret > 0/ { printf("%llu recvmsg %d bytes %s/%d\n", nsecs / 1000, args->ret, comm, tid); }
+interval:s:'"$seconds"' { exit(); }' > "$out/events.txt" 2> "$out/events.err" &
+# Slate only: C bridge calls that returned an errno, by function, value and thread name, so
+# a failed ioctl can be traced to the kernel service that refused.
+[[ "$driver" == slate_xtx_7900 ]] && bpftrace -e '
+kretprobe:slate_xtx_bridge_*, kretprobe:slate_xtx_rust_* /(int32)retval < 0 && (int32)retval > -200/ { @bridge_errors[func, (int32)retval, comm] = count(); }
+tracepoint:syscalls:sys_exit_ioctl /args->ret < 0 && args->ret != -4 && args->ret != -11 && args->ret != -62 && args->ret != -25/ { @ioctl_errors[comm, args->ret] = count(); }
+interval:s:'"$seconds"' { exit(); }' > "$out/errors.txt" 2> "$out/errors.err" &
 # Builds before the interrupt thread had a hard handler of another name.
 irq_entry=slate_xtx_irq_thread
 grep -q ' slate_xtx_irq_thread\b' /proc/kallsyms || irq_entry=slate_xtx_irq_handler
@@ -73,6 +96,9 @@ grep -q ' slate_xtx_irq_thread\b' /proc/kallsyms || irq_entry=slate_xtx_irq_hand
 kprobe:'"$irq_entry"' { @it[tid] = nsecs; @irq_threads = count(); }
 kretprobe:'"$irq_entry"' /@it[tid]/ { @irq_thread_us = hist((nsecs - @it[tid]) / 1000); delete(@it[tid]); }
 kprobe:slate_xtx_work_run { @works = count(); }
+kprobe:slate_xtx_bridge_mmio_copy_from { @io[tid] = nsecs; @iolen[tid] = arg3; }
+kprobe:slate_xtx_bridge_mmio_read32 { @io[tid] = nsecs; @iolen[tid] = 0; }
+kretprobe:slate_xtx_bridge_mmio_copy_from,kretprobe:slate_xtx_bridge_mmio_read32 /@io[tid]/ { $d = nsecs - @io[tid]; @bar_read_ns[func, @iolen[tid]] = hist($d); @bar_read_total_us[comm] = sum($d / 1000); @bar_reads[comm] = count(); delete(@io[tid]); delete(@iolen[tid]); }
 kprobe:slate_xtx_bridge_memory_lock { @mw[tid] = nsecs; }
 kretprobe:slate_xtx_bridge_memory_lock /@mw[tid]/ { $n = nsecs; @memory_wait_us[comm] = hist(($n - @mw[tid]) / 1000); @memory_wait_total_us[comm] = sum(($n - @mw[tid]) / 1000); delete(@mw[tid]); @mh[tid] = $n; }
 kprobe:slate_xtx_bridge_memory_unlock /@mh[tid]/ { @memory_hold_us[comm] = hist((nsecs - @mh[tid]) / 1000); @memory_hold_total_us[comm] = sum((nsecs - @mh[tid]) / 1000); delete(@mh[tid]); }
@@ -81,7 +107,7 @@ kretprobe:slate_xtx_bridge_device_lock /@dw[tid]/ { $n = nsecs; @device_wait_us[
 kretprobe:slate_xtx_bridge_device_trylock { if (retval == 0) { @dh[tid] = nsecs; @trylock_ok[comm] = count(); } else { @trylock_busy[comm] = count(); } }
 kprobe:slate_xtx_bridge_device_unlock /@dh[tid]/ { @device_hold_us[comm] = hist((nsecs - @dh[tid]) / 1000); @device_hold_total_us[comm] = sum((nsecs - @dh[tid]) / 1000); delete(@dh[tid]); }
 interval:s:'"$seconds"' { exit(); }
-END { clear(@mw); clear(@mh); clear(@dw); clear(@dh); clear(@it); }' > "$out/locks.txt" 2> "$out/locks.err" &
+END { clear(@mw); clear(@mh); clear(@dw); clear(@dh); clear(@it); clear(@io); clear(@iolen); }' > "$out/locks.txt" 2> "$out/locks.err" &
 locker=$!
 perf record -a -g -F 1999 -o "$out/perf.data" -- sleep "$seconds" > "$out/perf.err" 2>&1
 wait

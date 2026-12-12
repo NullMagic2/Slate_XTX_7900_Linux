@@ -3,7 +3,7 @@
 //! Created: 2026-12-09
 //! Ported from: amdgpu_device.c amdgpu_device_wb_init, amdgpu_device_wb_get and
 //! amdgpu_device_wb_free, Linux 7.4-rc6.
-//! Architecture: one kernel VRAM range of AMDGPU_MAX_WB slots of 256 bits each; rings
+//! Architecture: one host-pool range (kernel VRAM on a device without a pool) of AMDGPU_MAX_WB slots of 256 bits each; rings
 //! and IH take slots at init and give them back at fini.
 
 use super::GpuMemory;
@@ -21,7 +21,7 @@ const WB_ALIGN: u64 = 4096;
 /// The writeback page and which slots are taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Writeback {
-    /// VRAM offset and GPU address of slot 0.
+    /// Kernel memory offset and GPU address of slot 0.
     vram_offset: u64,
     gpu_address: u64,
     used: [u64; WB_WORDS],
@@ -33,7 +33,7 @@ impl Writeback {
 
     /// amdgpu_device_wb_init: reserves and zeroes the writeback range.
     pub fn init(mem: &mut impl GpuMemory) -> Result<Writeback> {
-        let vram_offset = mem.reserve_vram(WB_BYTES, WB_ALIGN)?;
+        let vram_offset = mem.reserve_host(WB_BYTES, WB_ALIGN)?;
         mem.fill_vram64(vram_offset, 0, WB_BYTES / 8)?;
 
         Ok(Writeback { vram_offset, gpu_address: mem.vram_gpu_address(vram_offset), used: [0; WB_WORDS] })

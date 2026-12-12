@@ -336,7 +336,7 @@ fn gtt_budget_and_gart_binding_write_snooped_entries() {
     let first = range.first;
     gtt.unbind(&mut bridge, &mut range).unwrap();
     assert_eq!(bridge.read64(GART_TABLE_OFFSET + first * 8), DUMMY_PAGE);
-    assert_eq!(gtt.gart_free_pages(), GART_PAGES);
+    assert_eq!(gtt.gart_free_pages(), GART_PAGES - gtt.transfer_pages());
 
     drop(pages);
     assert_no_live_owners();
@@ -1458,11 +1458,46 @@ fn with_a_copy_engine_clears_and_moves_run_on_it_and_vram_needs_no_visibility() 
     manager.move_to(&mut bridge, &mut fences, id, Domain::Gtt).unwrap();
     let pages = bridge.pages.keys().copied().max().unwrap();
     assert_eq!(bridge.pages[&pages].bytes[5], 0x42);
-    assert_eq!(manager.gtt().gart_free_pages(), GART_PAGES, "the copy window closed");
+    assert_eq!(manager.gtt().gart_free_pages(), GART_PAGES - manager.gtt().transfer_pages(), "the copy window closed");
 
     manager.move_to(&mut bridge, &mut fences, id, Domain::Vram).unwrap();
     let offset = manager.bo_ref(id).unwrap().placement().offset as usize;
     assert_eq!(bridge.vram[offset + 5], 0x42);
+
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn engine_moves_a_buffer_larger_than_the_gart() {
+    let _guard = serial();
+    let mut manager = manager();
+    let mut bridge = ModelBridge::new();
+    bridge.engine = true;
+    let mut fences = ModelFences::default();
+    let file = manager.file_open(&mut bridge, DRM_FILE).unwrap();
+    let gart_free = manager.gtt().gart_free_pages();
+    let size = 3 * GART_PAGES * PAGE;
+
+    // Three times the model GART: the copy goes through the transfer window in pieces.
+    let (id, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM | DOMAIN_GTT, 0)).unwrap();
+    let marks = [5, size / 2 + 7, size - 3];
+    let offset = manager.bo_ref(id).unwrap().placement().offset;
+    for (index, mark) in marks.iter().enumerate() {
+        bridge.vram[(offset + mark) as usize] = 0x40 + index as u8;
+    }
+
+    manager.move_to(&mut bridge, &mut fences, id, Domain::Gtt).unwrap();
+    let pages = bridge.pages.keys().copied().max().unwrap();
+    for (index, mark) in marks.iter().enumerate() {
+        assert_eq!(bridge.pages[&pages].bytes[*mark as usize], 0x40 + index as u8);
+    }
+    assert_eq!(manager.gtt().gart_free_pages(), gart_free, "the move took no GART space");
+
+    manager.move_to(&mut bridge, &mut fences, id, Domain::Vram).unwrap();
+    let offset = manager.bo_ref(id).unwrap().placement().offset;
+    for (index, mark) in marks.iter().enumerate() {
+        assert_eq!(bridge.vram[(offset + mark) as usize], 0x40 + index as u8);
+    }
 
     manager.file_close(&mut bridge, &mut fences, file);
 }
@@ -1598,16 +1633,19 @@ fn with_a_copy_engine_page_tables_are_written_through_staging() {
     // back before the next engine update uses the existing window.
     let before = bridge.engine_jobs;
     let pages = slate_xtx::memory::vm_update::PT_STAGING_PAGES as u64;
-    let entries: Vec<_> = (0..pages).map(|i| bridge.read64(GART_TABLE_OFFSET + i * 8)).collect();
-    bridge.vram_fill64(GART_TABLE_OFFSET, DUMMY_PAGE, pages).unwrap();
+    // The staging window is the only binding, wherever the GART placed it.
+    let first = (0..GART_PAGES).find(|i| bridge.read64(GART_TABLE_OFFSET + i * 8) != 0).unwrap();
+    let table = GART_TABLE_OFFSET + first * 8;
+    let entries: Vec<_> = (0..pages).map(|i| bridge.read64(table + i * 8)).collect();
+    bridge.vram_fill64(table, DUMMY_PAGE, pages).unwrap();
     manager.rebuild_after_vram_loss(&mut bridge).unwrap();
     assert_eq!(bridge.engine_jobs, before);
     for (i, entry) in entries.into_iter().enumerate() {
-        assert_eq!(bridge.read64(GART_TABLE_OFFSET + i as u64 * 8), entry);
+        assert_eq!(bridge.read64(table + i as u64 * 8), entry);
     }
 
     manager.shutdown(&mut bridge);
-    assert_eq!(manager.gtt().gart_free_pages(), GART_PAGES, "the staging window left the GART");
+    assert_eq!(manager.gtt().gart_free_pages(), GART_PAGES - manager.gtt().transfer_pages(), "the staging window left the GART");
     manager.file_close(&mut bridge, &mut fences, file);
 }
 
@@ -1948,6 +1986,7 @@ fn cs_maps_the_user_fence_once_and_applies_the_byte_offset() {
     let free = manager.gtt().gart_free_pages();
     let mut entries = [ReserveEntry { bo, usage: Usage::Write }];
     let mut prepared = Prepared::default();
+    let mut first = None;
     for offset in [32, 4088] {
         let parsed = CsParsed { user_fence: Some((handle, offset)), ..CsParsed::default() };
         let reservation = prepare_buffers(
@@ -1962,18 +2001,24 @@ fn cs_maps_the_user_fence_once_and_applies_the_byte_offset() {
         )
         .unwrap();
         manager.release(reservation);
-        assert_eq!(prepared.uf_address, Some(GART_START + u64::from(offset)));
+        // One GART page, wherever the GART placed it, plus the byte offset.
+        let address = prepared.uf_address.unwrap();
+        assert_eq!((address - GART_START) % PAGE, u64::from(offset));
+        assert!(address < GART_START + GART_PAGES * PAGE);
+        assert_eq!(*first.get_or_insert(address - u64::from(offset)), address - u64::from(offset), "mapped once");
         assert_eq!(manager.gtt().gart_free_pages(), free - 1);
     }
     // GMC clears all entries, but the GEM handle and its MC address survive.
     // A second alloc_gart would reuse the existing range without writing it.
-    let entry = bridge.read64(GART_TABLE_OFFSET);
+    let base = first.unwrap();
+    let table = GART_TABLE_OFFSET + (base - GART_START) / PAGE * 8;
+    let entry = bridge.read64(table);
     assert_ne!(entry, DUMMY_PAGE);
     for _ in 0..2 {
-        bridge.vram_fill64(GART_TABLE_OFFSET, DUMMY_PAGE, 1).unwrap();
+        bridge.vram_fill64(table, DUMMY_PAGE, 1).unwrap();
         manager.rebuild_after_vram_loss(&mut bridge).unwrap();
-        assert_eq!(bridge.read64(GART_TABLE_OFFSET), entry, "restore the user fence on wake");
-        assert_eq!(manager.alloc_gart(&mut bridge, id).unwrap(), GART_START);
+        assert_eq!(bridge.read64(table), entry, "restore the user fence on wake");
+        assert_eq!(manager.alloc_gart(&mut bridge, id).unwrap(), base);
         assert_eq!(manager.gtt().gart_free_pages(), free - 1);
     }
     manager.file_close(&mut bridge, &mut fences, file);

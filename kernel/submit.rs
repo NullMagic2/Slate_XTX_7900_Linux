@@ -290,7 +290,6 @@ fn lists(index: usize) -> Result<&'static mut BoLists<KernelSlice<ListHeader>, K
 /// Frees the device's BO lists at remove, after the memory manager is gone.
 pub fn detach(index: usize) {
     if let Some(slot) = LISTS.get(index) {
-        CP_BOOT_SAMPLES[index].store(CP_BOOT_SAMPLE_LIMIT, Ordering::Relaxed);
         // SAFETY: memory::detach already ran, so no with_memory reaches this cell.
         unsafe { *slot.lists.get() = None };
     }
@@ -405,15 +404,15 @@ fn cs_scratch<T: Default>() -> Result<KernelSlice<T>> {
 
 // Keep enough early graphics and compute submissions to correlate the first desktop CP fault
 // with the submitted header and its page-table entries. No IB payload is logged.
-const CP_BOOT_SAMPLE_LIMIT: u32 = 12;
-static CP_BOOT_SAMPLES: [AtomicU32; MAX_DEVICES] = [const { AtomicU32::new(CP_BOOT_SAMPLE_LIMIT) }; MAX_DEVICES];
+pub(crate) const CP_BOOT_SAMPLE_LIMIT: u8 = 12;
 
 #[inline(never)]
-fn log_boot_cp_ibs(index: usize, state: &mut MemoryState, file: FileId, ibs: &[CsIb]) {
+fn log_boot_cp_ibs(state: &mut MemoryState, file: FileId, ibs: &[CsIb]) {
     for ib in ibs.iter().filter(|ib| matches!(ib.engine.0, HW_IP_GFX | HW_IP_COMPUTE)) {
-        if CP_BOOT_SAMPLES[index].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err() {
+        if state.boot_samples == 0 {
             return;
         }
+        state.boot_samples -= 1;
         let mut bytes = [0; 4];
         let header = state.manager.read_va(&mut state.bridge, file, ib.va, &mut bytes).map(|()| u32::from_le_bytes(bytes));
         let entries = state.manager.check_vm_entries(&mut state.bridge, file, ib.va);
@@ -439,6 +438,28 @@ impl Drop for CsReservations {
         // SAFETY: this handle owns the ww context and all references in the batch.
         unsafe { crate::slate_xtx_bridge_cs_batch_free(self.0) }
     }
+}
+
+/// Submissions refused for lack of memory since load; the first few and then every 256th
+/// are logged, as amdgpu logs "Not enough memory for command submission".
+static CS_NO_MEMORY: AtomicU32 = AtomicU32::new(0);
+
+/// Names the stage of a submission that ran out of memory in the kernel log, with the
+/// memory manager's table use when the caller has it, so the full table shows.
+#[inline(never)]
+fn note_no_memory(stage: &str, state: Option<&MemoryState>, error: Error) -> Error {
+    if error == Error::OutOfMemory {
+        let count = CS_NO_MEMORY.fetch_add(1, Ordering::Relaxed);
+
+        if count < 8 || count.is_multiple_of(256) {
+            match state.map(|state| state.manager.table_use()) {
+                Some(tables) => log(LOG_INFO, format_args!("CS out of memory at {} (#{}): {:?}", stage, count + 1, tables)),
+                None => log(LOG_INFO, format_args!("CS out of memory at {} (#{})", stage, count + 1)),
+            }
+        }
+    }
+
+    error
 }
 
 /// amdgpu_cs_ioctl: parse, buffers and plan under the memory lock with the device
@@ -509,11 +530,12 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         // Even a partial list drops its last GEM references outside the memory mutex.
         Ok((entries, reservations, resolved))
     }).ok_or(Error::NoDevice)??;
-    let count = resolved?;
+    let count = resolved.map_err(|error| note_no_memory("resolve", None, error))?;
     // Every gang member needs an IB. A single-IB submission publishes just one fence.
     let slots = parsed.num_ibs.min(cs::GANG_SIZE);
     // SAFETY: the batch owns the resolved objects and has not been locked before.
-    status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) })?;
+    status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) })
+        .map_err(|error| note_no_memory("reservation lock", None, error))?;
     for (i, entry) in entries[..count].iter().enumerate() {
         let mut raw = 0;
         let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
@@ -529,18 +551,20 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         let reservation = cs::prepare_resolved_buffers(
             &mut state.manager, &mut state.bridge, &mut state.fences,
             FileId(file), &parsed, entries, prepared,
-        )?;
+        )
+        .map_err(|error| note_no_memory("buffer validation", Some(state), error))?;
         let video = cs::prepare_video(&state.manager, &mut state.bridge, FileId(file), &parsed, &mut bufs, prepared);
         if let Err(error) = video {
             state.manager.release(reservation);
             return Err(error);
         }
 
-        if CP_BOOT_SAMPLES[index].load(Ordering::Relaxed) != 0 {
-            log_boot_cp_ibs(index, state, FileId(file), &bufs.ibs[..parsed.num_ibs]);
+        if state.boot_samples != 0 {
+            log_boot_cp_ibs(state, FileId(file), &bufs.ibs[..parsed.num_ibs]);
         }
 
-        let submitted = plan_and_push(index, &caller, &parsed, &mut bufs, prepared, plan, &mut state.fences, &reservations);
+        let submitted = plan_and_push(&caller, &parsed, &mut bufs, prepared, plan, &mut state.fences, &reservations)
+            .map_err(|error| note_no_memory("plan and push", None, error));
         let result = submitted.and_then(|(submitted, hold)| {
             cs::attach_submit(
                 &mut state.manager,
@@ -586,10 +610,10 @@ fn jpeg_staging(parsed: &cs::CsParsed, ibs: &[CsIb]) -> Result<Option<KernelSlic
 }
 
 #[inline(never)]
-/// Plans under the device lock, waits for dependencies beyond the kept ones without
-/// it, then pushes under it again and takes a reference to the leader's dma_fence.
+/// Plans and pushes under the device lock and takes a reference to the leader's
+/// dma_fence. Dependencies beyond the kept ones are waited for without the lock, between
+/// the plan and a push under it again.
 fn plan_and_push(
-    index: usize,
     caller: &Caller,
     parsed: &cs::CsParsed,
     bufs: &mut CsBuffers<'_>,
@@ -598,6 +622,7 @@ fn plan_and_push(
     fences: &mut JobFences,
     reservations: &CsReservations,
 ) -> Result<(cs::Submitted, Option<FenceHold>)> {
+    let index = fences.index;
     // User-queue fences on the buffers are no scheduler dependency: CS waits for them on
     // the CPU first (amdgpu_sync_resv would add them as foreign fences).
     for fence in prepared.implicit.iter().flatten() {
@@ -606,18 +631,10 @@ fn plan_and_push(
         }
     }
 
-    with_device(index, |bridge, device| {
-        let mut objects = KernelObjects { pdev: bridge.pdev, release: crate::release };
-        cs::plan_submit(&mut device.sched, &mut device.contexts, &mut objects, caller, parsed, bufs, prepared, plan)
-    })
-    .ok_or(Error::NoDevice)??;
-    let plan = &*plan;
-
-    for fence in plan.waits.iter().flatten() {
-        fences.wait(fence, u64::MAX)?;
-    }
-
-    with_device(index, |bridge, device| {
+    let push = |bridge: &mut crate::KernelProbe,
+                device: &mut slate_xtx::device::probe::ProbedDevice,
+                bufs: &mut CsBuffers<'_>,
+                plan: &cs::Plan| {
         let submitted = with_submission(bridge, device, |hw, s, sched, contexts, objects| {
             let submitted = cs::push_submit_with_fences(
                 sched, contexts, s, hw, objects, caller, parsed, bufs, prepared, plan,
@@ -641,8 +658,27 @@ fn plan_and_push(
         crate::video::poll(index, device);
         crate::recovery::refresh_watchdog_locked(index, device);
         Ok(submitted)
+    };
+
+    // A plan without CPU waits, the usual case, is pushed in the same hold of the lock.
+    let pushed = with_device(index, |bridge, device| {
+        let mut objects = KernelObjects { pdev: bridge.pdev, release: crate::release };
+        cs::plan_submit(&mut device.sched, &mut device.contexts, &mut objects, caller, parsed, bufs, prepared, plan)?;
+        if plan.waits.iter().any(Option::is_some) {
+            return Ok(None);
+        }
+        push(bridge, device, bufs, plan).map(Some)
     })
-    .ok_or(Error::NoDevice)?
+    .ok_or(Error::NoDevice)??;
+    if let Some(submitted) = pushed {
+        return Ok(submitted);
+    }
+
+    for fence in plan.waits.iter().flatten() {
+        fences.wait(fence, u64::MAX)?;
+    }
+
+    with_device(index, |bridge, device| push(bridge, device, bufs, plan)).ok_or(Error::NoDevice)?
 }
 
 fn get32(arg: &[u8], offset: usize) -> u32 {

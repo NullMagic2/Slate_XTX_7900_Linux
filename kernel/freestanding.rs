@@ -1717,6 +1717,11 @@ pub extern "C" fn slate_xtx_rust_gem_free(cookie: u64, id: u64) {
 }
 
 #[no_mangle]
+pub extern "C" fn slate_xtx_rust_gem_open(cookie: u64, file: u32, id: u64) {
+    memory::gem_open(cookie, file, id);
+}
+
+#[no_mangle]
 pub extern "C" fn slate_xtx_rust_gem_close(cookie: u64, file: u32, id: u64) {
     memory::gem_close(cookie, file, id);
 }
@@ -2026,6 +2031,12 @@ pub extern "C" fn slate_xtx_rust_gem_unpin_scanout(cookie: u64, id: u64) {
 #[no_mangle]
 pub extern "C" fn slate_xtx_rust_master_changed(cookie: u64, file: u32, master: u32) {
     reserve::master_changed(cookie, file, master != 0);
+}
+
+/// The calling process committed display state on the device.
+#[no_mangle]
+pub extern "C" fn slate_xtx_rust_display_user(cookie: u64) {
+    reserve::display_user(cookie);
 }
 
 /// # Safety

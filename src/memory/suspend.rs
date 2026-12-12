@@ -16,6 +16,7 @@ use crate::memory::bo::{BoId, BoState, Domain};
 use crate::memory::bridge::{MemoryBridge, SystemPages};
 use crate::memory::extents::Chain;
 use crate::memory::fences::FenceOps;
+use crate::memory::gtt::Transfer;
 use crate::memory::manager::{MemoryManager, MemoryStorage, MOVE_IDLE_WAIT_MS};
 use crate::memory::mappings::NIL;
 use crate::memory::pte::pde_entry;
@@ -155,30 +156,12 @@ impl<S: MemoryStorage> MemoryManager<S> {
         to_vram: bool,
     ) -> Result<()> {
         if bridge.copy_engine_ready() {
-            let mut window = self.gtt.bind(bridge, pages, true)?;
-            let gart = self.gtt.gpu_address(&window);
-            let base = self.vram_start;
-            let mut last = None;
-            let mut offset = 0;
+            let mut transfer = Transfer::new(pages, self.vram_start, to_vram, true, false, MOVE_IDLE_WAIT_MS);
+            let (vram_manager, gtt) = (&self.vram, &mut self.gtt);
+            let issued = vram_manager
+                .for_each_buffer_run(chain, pages.count(), |first, run| transfer.run(gtt, bridge, fences, first, run));
 
-            let issued = self.vram.for_each_buffer_run(chain, window.pages, |first, run| {
-                let vram_address = base + (first << VRAM_PAGE_SHIFT);
-                let bytes = run << VRAM_PAGE_SHIFT;
-                let (source, destination) =
-                    if to_vram { (gart + offset, vram_address) } else { (vram_address, gart + offset) };
-
-                last = Some(bridge.engine_copy(source, destination, bytes)?);
-                offset += bytes;
-                Ok(())
-            });
-
-            let waited = match last {
-                Some(fence) => fences.wait(&fence, MOVE_IDLE_WAIT_MS),
-                None => Ok(()),
-            };
-            let unbound = self.gtt.unbind(bridge, &mut window);
-
-            return issued.and(waited).and(unbound);
+            return transfer.finish(&mut self.gtt, bridge, fences, issued);
         }
 
         let mut buffer = [0u8; BACKUP_CHUNK_BYTES];

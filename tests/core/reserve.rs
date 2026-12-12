@@ -19,6 +19,8 @@ use slate_xtx::memory::fences::Usage;
 use slate_xtx::memory::layout::KernelVram;
 use slate_xtx::memory::manager::{MemoryConfig, MemoryManager, ReserveEntry};
 use slate_xtx::memory::placement::CreateRequest;
+use slate_xtx::memory::vm_update::{VaOperation, VaRequest};
+use slate_xtx::memory::pte::{VM_PAGE_READABLE, VM_PAGE_WRITEABLE};
 use slate_xtx::owners::{live_count, OwnerKind};
 use slate_xtx::reserve::floor::{KernelFloor, SCANOUT_SURFACE_BYTES, SCANOUT_WINDOW_BYTES};
 use slate_xtx::reserve::ledger::{Client, Ledger, MIB, MIN_RESERVED_VRAM_MB};
@@ -267,6 +269,81 @@ fn admission_refuses_what_does_not_fit_and_changes_nothing() {
 }
 
 #[test]
+fn a_compositor_using_a_handed_over_display_file_is_a_desktop_client() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    // The session manager (process 1) opens the display file and holds master on it;
+    // the compositor (process 2) renders through a file of its own.
+    let display = open(&mut manager, &mut bridge, 1);
+    let render = open(&mut manager, &mut bridge, 2);
+    manager.set_master(display, true).unwrap();
+    let compositor = manager.client_of(render).unwrap();
+
+    assert!(!manager.ledger().is_protected(Some(compositor)));
+    assert!(manager.register_desktop_process(2));
+    assert!(manager.ledger().is_protected(Some(compositor)));
+    // A process with no file on the card has nothing to register.
+    assert!(!manager.register_desktop_process(9));
+
+    for file in [display, render] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn an_app_larger_than_vram_keeps_running_beside_the_desktop() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let app = open(&mut manager, &mut bridge, 2);
+    manager.set_master(desktop, true).unwrap();
+
+    // The app takes 72 MiB of textures on a 64 MiB card and names all of them per job.
+    let mut textures = Vec::new();
+    for _ in 0..72 {
+        let (id, _) =
+            manager.create(&mut bridge, &mut fences, app, &request(MIB, DOMAIN_VRAM | DOMAIN_GTT)).unwrap();
+        // Mapped like Mesa maps them, so every move rewrites page tables.
+        let va = VaRequest {
+            operation: VaOperation::Map,
+            bo: Some(id),
+            va: (16 + textures.len() as u64 * 4) * MIB,
+            offset: 0,
+            size: MIB,
+            flags: VM_PAGE_READABLE | VM_PAGE_WRITEABLE,
+        };
+        manager.gem_va(&mut bridge, &mut fences, app, &va).unwrap();
+        textures.push(id);
+    }
+
+    let mut frames = Vec::new();
+    for round in 0..200 {
+        bridge.now_ns += 16_000_000;
+        // The desktop draws a frame into a new buffer now and then, dropping an old one.
+        if round % 3 == 0 {
+            let (frame, _) = manager.create(&mut bridge, &mut fences, desktop, &request(2 * MIB, DOMAIN_VRAM)).unwrap();
+            assert_eq!(domain(&manager, frame), Domain::Vram);
+            frames.push(frame);
+            validate(&mut manager, &mut bridge, &mut fences, frame);
+            if frames.len() > 3 {
+                let old = frames.remove(0);
+                manager.gem_closed(&mut bridge, &mut fences, desktop, old);
+                manager.gem_released(&mut bridge, &mut fences, old);
+            }
+        }
+        let entries: Vec<ReserveEntry> =
+            textures.iter().map(|id| ReserveEntry { bo: manager.bo_ref(*id).unwrap(), usage: Usage::Read }).collect();
+        let reservation = manager.reserve(&entries).unwrap();
+        manager.validate(&mut bridge, &mut fences, &reservation, &entries).unwrap();
+        manager.release(reservation);
+    }
+
+    for file in [desktop, app] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
 fn desktop_buffers_are_never_evicted_for_a_background_app() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
@@ -297,6 +374,54 @@ fn desktop_buffers_are_never_evicted_for_a_background_app() {
     for file in [desktop, app, other] {
         manager.file_close(&mut bridge, &mut fences, file);
     }
+}
+
+#[test]
+fn windows_the_display_server_holds_share_the_desktop_floor() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let editor = open(&mut manager, &mut bridge, 2);
+    let app = open(&mut manager, &mut bridge, 3);
+    let other = open(&mut manager, &mut bridge, 4);
+
+    // The editor draws its window and hands it to the display server, which is
+    // recognised as the desktop only afterwards.
+    let (window, _) = manager.create(&mut bridge, &mut fences, editor, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+    manager.gem_opened(editor, window);
+    manager.gem_opened(desktop, window);
+    assert_eq!(manager.ledger().totals().desktop_used, 0);
+    manager.set_master(desktop, true).unwrap();
+    assert_eq!(manager.ledger().totals().desktop_used, 16 * MIB);
+
+    let (big, _) = manager.create(&mut bridge, &mut fences, other, &request(30 * MIB, DOMAIN_VRAM)).unwrap();
+    let pin = manager.pin_for_job(&manager.bo_ref(big).unwrap()).unwrap();
+
+    // The only unpinned buffer in VRAM is the window: the app falls back to GTT.
+    let (hog, _) = manager.create(&mut bridge, &mut fences, app, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, hog), Domain::Gtt);
+    assert_eq!(domain(&manager, window), Domain::Vram);
+    assert!(manager.throttle().stats.refused >= 1);
+
+    // The display server's own frame comes first: with it the desktop is over its
+    // floor, so the window is ordinary again while the frame stays protected.
+    manager.unpin_job(&mut bridge, &mut fences, pin);
+    let (frame, _) = manager.create(&mut bridge, &mut fences, desktop, &request(6 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, frame), Domain::Vram);
+    assert_eq!(manager.ledger().totals().desktop_used, 22 * MIB);
+    assert!(!manager.ledger().shared_protected());
+    manager.gem_closed(&mut bridge, &mut fences, desktop, frame);
+    manager.gem_released(&mut bridge, &mut fences, frame);
+    assert!(manager.ledger().shared_protected());
+
+    // The display server drops the window: it is the editor's ordinary buffer again.
+    manager.gem_closed(&mut bridge, &mut fences, desktop, window);
+    assert_eq!(manager.ledger().totals().desktop_used, 0);
+
+    for file in [desktop, editor, app, other] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+    assert_eq!(manager.ledger().totals().desktop_used, 0);
 }
 
 #[test]
@@ -482,6 +607,36 @@ fn buffers_come_back_once_pressure_ends_protected_first() {
     }
 }
 
+#[test]
+fn a_buffer_created_under_pressure_moves_to_vram_once_there_is_room() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+    let hog = open(&mut manager, &mut bridge, 2);
+
+    let (fill, _) = manager.create(&mut bridge, &mut fences, hog, &request(48 * MIB, DOMAIN_VRAM)).unwrap();
+    let pin = manager.pin_for_job(&manager.bo_ref(fill).unwrap()).unwrap();
+    // No room and nothing to evict: the app's texture starts in system memory.
+    let (texture, _) = manager.create(&mut bridge, &mut fences, app, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, texture), Domain::Gtt);
+
+    // The hog exits. An idle app's buffer comes back by the restore work...
+    manager.unpin_job(&mut bridge, &mut fences, pin);
+    manager.gem_released(&mut bridge, &mut fences, fill);
+    manager.reap(&mut bridge, &mut fences);
+    bridge.now_ns += CALM_NS;
+    assert!(manager.restore_wanted());
+    while manager.restore_wanted() {
+        bridge.now_ns += SECOND;
+        manager.restore_tick(&mut bridge, &mut fences);
+    }
+    assert_eq!(domain(&manager, texture), Domain::Vram);
+
+    for file in [app, hog] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
 // ---- telemetry and the ioctl (RS06, RS04)
 
 fn ioctl(
@@ -556,8 +711,8 @@ fn ioctl_and_sysfs_report_the_ledger_after_each_step() {
     assert_eq!(text(Attribute::MemInfoGttTotal, &snapshot), format!("{}\n", memory.gtt_total));
 
     let mut clients = String::new();
-    write_clients(&mut clients, manager.ledger()).unwrap();
-    assert_eq!(clients.lines().nth(1).unwrap(), "77 1 1 4 0 1");
+    write_clients(&mut clients, manager.ledger(), |client| manager.outside_vram_pages(client)).unwrap();
+    assert_eq!(clients.lines().nth(1).unwrap(), "77 1 1 4 0 1 0 0");
 
     manager.file_close(&mut bridge, &mut fences, game);
     let (totals, _) = manager.reserve_totals(None);
@@ -576,7 +731,7 @@ fn pool_telemetry_counts_kib_and_every_budget() {
     assert_eq!(text(Attribute::ReservePoolUsedKb, &snapshot), "16\n");
 
     let table = text(Attribute::ReservePool, &snapshot);
-    assert_eq!(table.lines().count(), 1 + ReserveUse::ALL.len() + 2);
+    assert_eq!(table.lines().count(), 1 + ReserveUse::ALL.len() + 3);
     assert!(table.contains("fences reserved=0 available=0"));
     assert!(table.contains("bounce 640 0 16 0 16"));
 
@@ -732,4 +887,127 @@ fn worker_restores_use_the_background_entity_and_evictions_do_not() {
 
     manager.file_close(&mut bridge, &mut fences, app);
     manager.file_close(&mut bridge, &mut fences, hog);
+}
+
+#[test]
+fn a_consumed_quota_stays_unavailable_until_refill() {
+    let mut pool = EmergencyPool::new(vec![0; 256], 256).unwrap();
+    pool.refill(&(1..=256).collect::<Vec<_>>());
+    let grant = pool.take(ReserveUse::Bounce, &mut [0; 64]).unwrap();
+    pool.consume(grant);
+    assert_eq!(pool.check_request(ReserveUse::Bounce, 17), Err(Error::OutOfMemory));
+    assert_eq!(pool.check_request(ReserveUse::Recovery, 96), Ok(()));
+    pool.refill(&[300; 16]);
+    assert_eq!(pool.check_request(ReserveUse::Bounce, 32), Ok(()));
+    assert_eq!(pool.check_request(ReserveUse::Bounce, 33), Err(Error::OutOfMemory));
+}
+
+#[test]
+fn desktop_pages_survive_reclaim_and_refill_with_the_same_cache_type() {
+    use slate_xtx::memory::pool::{Caching::*, PagePool};
+    let mut pool = PagePool::new(vec![0; 16], 8).unwrap();
+    pool.set_desktop_floor(2);
+    assert_eq!(pool.give(Cached, &[1, 2, 3, 4, 5, 6, 7]), 6);
+    assert_eq!(pool.give(WriteCombined, &[8, 9]), 2);
+    let mut pages = [0; 8];
+    assert_eq!(pool.reclaimable(), 4);
+    assert_eq!(pool.shrink(&mut pages), (4, Cached));
+    assert_eq!(pool.shrink(&mut pages).0, 0);
+    assert_eq!(pool.take(WriteCombined, &mut pages), 0);
+    assert_eq!(pool.take_for(WriteCombined, &mut pages, true), 2);
+    assert_eq!(&pages[..2], &[9, 8]);
+    assert_eq!(pool.stats().desktop_hits, 2);
+    assert_eq!(pool.give(WriteCombined, &[10, 11]), 2);
+    assert_eq!(pool.reclaimable(), 0);
+    pool.set_desktop_floor(0);
+    assert_eq!(pool.reclaimable(), 4);
+}
+
+#[test]
+fn desktop_can_get_cached_and_wc_pages_after_normal_gtt_and_ram_run_out() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let app = open(&mut manager, &mut bridge, 2);
+    manager.set_master(desktop, true).unwrap();
+    manager.set_desktop_gtt_reserve(2);
+    let (bulk, _) = manager.create(&mut bridge, &mut fences, app, &request(GTT_LIMIT - 2 * PAGE, DOMAIN_GTT)).unwrap();
+    bridge.fail_pages = true;
+    bridge.desktop_pages = 2;
+    for flags in [0, create::CPU_GTT_USWC] {
+        let frame = CreateRequest { flags, ..request(PAGE, DOMAIN_GTT) };
+        let (id, _) = manager.create(&mut bridge, &mut fences, desktop, &frame).unwrap();
+        assert_eq!(domain(&manager, id), Domain::Gtt);
+        assert_eq!(bridge.pages.iter().max_by_key(|(handle, _)| *handle).unwrap().1.cached, flags == 0);
+    }
+    assert_eq!(domain(&manager, bulk), Domain::Gtt);
+    assert_eq!(bridge.desktop_pages, 0);
+    assert_eq!(manager.gtt().used_pages(), GTT_LIMIT / PAGE);
+    assert!(bridge.reserve_taken.is_empty());
+    for file in [app, desktop] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn eviction_waits_for_a_requesters_own_running_queue() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+    let pinned_by_queue = CreateRequest { flags: create::VM_ALWAYS_VALID, ..request(40 * MIB, DOMAIN_VRAM) };
+    let (first, _) = manager.create(&mut bridge, &mut fences, app, &pinned_by_queue).unwrap();
+    bridge.running_queue = Some(app);
+    let (new, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, first), Domain::Vram);
+    assert_eq!(domain(&manager, new), Domain::Gtt);
+    assert_eq!(manager.evictions(), 0);
+    manager.file_close(&mut bridge, &mut fences, app);
+}
+
+#[test]
+fn closing_an_exporter_does_not_transfer_old_charges_to_the_next_client() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    let old = open(&mut manager, &mut bridge, 1);
+    let (shared, _) = manager.create(&mut bridge, &mut fences, old, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    manager.file_close(&mut bridge, &mut fences, old);
+    let desktop = open(&mut manager, &mut bridge, 2);
+    manager.set_master(desktop, true).unwrap();
+    manager.create(&mut bridge, &mut fences, desktop, &request(4 * MIB, DOMAIN_VRAM)).unwrap();
+    manager.gem_released(&mut bridge, &mut fences, shared);
+    manager.reap(&mut bridge, &mut fences);
+    assert_eq!(manager.ledger().totals().desktop_used, 4 * MIB);
+    manager.file_close(&mut bridge, &mut fences, desktop);
+}
+
+#[test]
+fn validation_does_not_spend_desktop_headroom_on_optional_promotions() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+    let (old, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    let (new, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, old), Domain::Gtt);
+    bridge.now_ns += 2 * SECOND;
+    validate(&mut manager, &mut bridge, &mut fences, old);
+    assert_eq!(domain(&manager, new), Domain::Vram);
+    assert_eq!(manager.evictions(), 1);
+    assert_eq!(manager.throttle().stats.validate_bytes, 0);
+    manager.file_close(&mut bridge, &mut fences, app);
+}
+
+#[test]
+fn impossible_gtt_request_leaves_other_clients_resident() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let other = open(&mut manager, &mut bridge, 1);
+    let app = open(&mut manager, &mut bridge, 2);
+    manager.set_desktop_gtt_reserve(2);
+    let (existing, _) = manager.create(&mut bridge, &mut fences, other, &request(PAGE, DOMAIN_GTT)).unwrap();
+    let _ = manager.create(&mut bridge, &mut fences, app, &request(GTT_LIMIT - PAGE, DOMAIN_GTT));
+    assert_eq!(domain(&manager, existing), Domain::Gtt);
+    assert_eq!(manager.evictions(), 0);
+    for file in [other, app] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
 }

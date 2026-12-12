@@ -58,6 +58,8 @@ const NO_INJECTED_SLOT: u32 = u32::MAX;
 /// uses zero kernel stack and zero dynamic allocation (RC02, RC17).
 struct RecoverySlot {
     timer: UnsafeCell<Option<Timer>>,
+    /// The deadline the watchdog timer is armed for, in monotonic ms; 0 when it is not.
+    armed_deadline_ms: AtomicU64,
     attached: AtomicBool,
     device_lost: AtomicBool,
     cpu_revoked: AtomicBool,
@@ -85,6 +87,7 @@ unsafe impl Sync for RecoverySlot {}
 static RECOVERY_SLOTS: [RecoverySlot; MAX_DEVICES] = [const {
     RecoverySlot {
         timer: UnsafeCell::new(None),
+        armed_deadline_ms: AtomicU64::new(0),
         attached: AtomicBool::new(false),
         device_lost: AtomicBool::new(false),
         cpu_revoked: AtomicBool::new(false),
@@ -168,6 +171,8 @@ pub fn take_memory_restore_pending(index: usize) -> bool {
 /// Watchdog timer callback (softirq): queues recovery work without taking any lock.
 fn watchdog_timer_cb(cookie: u64) -> bool {
     if let Some(index) = index_of(cookie) {
+        // The work this queues arms the timer again under the device lock.
+        RECOVERY_SLOTS[index].armed_deadline_ms.store(0, Ordering::Release);
         let _ = RECOVERY_SLOTS[index].pending_kind.compare_exchange(
             PENDING_NONE,
             PENDING_WATCHDOG,
@@ -289,7 +294,7 @@ pub fn report_userq_queue_reset(index: usize, owner_pid: u64) {
     log(LOG_WARNING, format_args!("device {}: hung user queue of pid {} reset through MES", index, owner_pid));
 }
 
-/// Re-arms the watchdog timer to the scheduler's earliest in-flight job deadline (RC01).
+/// Arms the watchdog timer for the scheduler's earliest in-flight job deadline (RC01).
 pub fn refresh_watchdog_locked(index: usize, device: &ProbedDevice) {
     let slot = match RECOVERY_SLOTS.get(index) {
         Some(slot) => slot,
@@ -308,17 +313,22 @@ pub fn refresh_watchdog_locked(index: usize, device: &ProbedDevice) {
     let pdev = device.objects.handle(ProbeStage::PciEnabled).unwrap_or(0);
     let mut objects = KernelObjects { pdev, release: crate::release };
 
-    match device.sched.next_deadline() {
-        Some(deadline_ms) => {
-            // SAFETY: monotonic clock read.
-            let now_ms = unsafe { slate_xtx_bridge_monotonic_ms() };
-            let delay_ms = deadline_ms.saturating_sub(now_ms).max(1);
-            timer.arm(&mut objects, delay_ms.saturating_mul(NS_PER_MS));
-        }
-        None => {
-            timer.cancel(&mut objects);
-        }
+    // The timer only ever moves earlier here. Jobs finish and start far more often than
+    // one times out, so a timer that is already due no later than the next deadline is
+    // left alone: when it fires, the recovery work finds nothing hung and arms it for
+    // the deadline of that moment.
+    let Some(deadline_ms) = device.sched.next_deadline() else {
+        return;
+    };
+    let armed_ms = slot.armed_deadline_ms.load(Ordering::Acquire);
+    if armed_ms != 0 && armed_ms <= deadline_ms {
+        return;
     }
+    // SAFETY: monotonic clock read.
+    let now_ms = unsafe { slate_xtx_bridge_monotonic_ms() };
+    let delay_ms = deadline_ms.saturating_sub(now_ms).max(1);
+    slot.armed_deadline_ms.store(deadline_ms.max(1), Ordering::Release);
+    timer.arm(&mut objects, delay_ms.saturating_mul(NS_PER_MS));
 }
 
 /// Convenience wrapper taking the device lock to refresh the watchdog after submission.
@@ -359,6 +369,7 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, device: &mut ProbedDevice) -
     slot.cpu_revoked.store(false, Ordering::Release);
     slot.memory_restore_pending.store(false, Ordering::Release);
     slot.pending_kind.store(PENDING_NONE, Ordering::Release);
+    slot.armed_deadline_ms.store(0, Ordering::Release);
 
     let mut objects = KernelObjects { pdev, release: crate::release };
     let timer = Timer::create(&mut objects, watchdog_timer_cb, cookie)?;
@@ -817,6 +828,8 @@ fn run_recovery_locked(
         return false;
     };
 
+    log(LOG_WARNING, format_args!("GPU recovery started: {:?}", source));
+
     // A fatal ECC error: the UMC error addresses are read before Mode1 clears them (OB03).
     if ras_fault.is_some() {
         crate::observe::before_ras_reset(index, bridge, device);
@@ -947,6 +960,7 @@ fn run_ladder_on_device(
         },
     };
     let vram_start = device.mc_layout.map(|layout| layout.vram_start).unwrap_or(0);
+    let host_start = device.mc_layout.map(|layout| layout.host_pool_start()).unwrap_or(0);
     let mut objects = bridge.objects();
 
     let parts = match recovery_parts(device) {
@@ -960,6 +974,7 @@ fn run_ladder_on_device(
         vram: parts.blocks.vram,
         doorbells: parts.blocks.doorbells,
         vram_start,
+        host: parts.blocks.host_pool.as_ref().map(|pool| pool.view(host_start)),
     };
     let mut ops = KernelRecoveryOps {
         index,
@@ -1035,6 +1050,8 @@ struct RecoveryHardware<'a> {
     vram: u64,
     doorbells: u64,
     vram_start: u64,
+    /// The host pool behind the tagged offsets of writeback slots and IH rings.
+    host: Option<slate_xtx::submit::host::HostView>,
 }
 
 impl Hardware for RecoveryHardware<'_> {
@@ -1060,25 +1077,47 @@ impl Hardware for RecoveryHardware<'_> {
     }
 }
 
+impl RecoveryHardware<'_> {
+    fn host(&self, offset: u64) -> Option<(slate_xtx::submit::host::HostView, u64)> {
+        self.host.zip(slate_xtx::submit::host::host_offset(offset))
+    }
+}
+
 impl GpuMemory for RecoveryHardware<'_> {
     fn reserve_vram(&mut self, _size: u64, _align: u64) -> Result<u64> {
         Err(Error::Busy)
     }
 
+    fn reserve_host(&mut self, _size: u64, _align: u64) -> Result<u64> {
+        Err(Error::Busy)
+    }
+
     fn write_vram(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
-        self.bridge.mmio_write_bytes(self.vram, offset, bytes)
+        match self.host(offset) {
+            Some((host, offset)) => host.write(&mut self.bridge.objects(), offset, bytes),
+            None => self.bridge.mmio_write_bytes(self.vram, offset, bytes),
+        }
     }
 
     fn read_vram(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
-        self.bridge.mmio_read_bytes(self.vram, offset, bytes)
+        match self.host(offset) {
+            Some((host, offset)) => host.read(&mut self.bridge.objects(), offset, bytes),
+            None => self.bridge.mmio_read_bytes(self.vram, offset, bytes),
+        }
     }
 
     fn fill_vram64(&mut self, offset: u64, value: u64, count: u64) -> Result<()> {
-        self.bridge.mmio_fill64(self.vram, offset, value, count)
+        match self.host(offset) {
+            Some((host, offset)) => host.fill64(&mut self.bridge.objects(), offset, value, count),
+            None => self.bridge.mmio_fill64(self.vram, offset, value, count),
+        }
     }
 
     fn vram_gpu_address(&self, offset: u64) -> u64 {
-        self.vram_start + offset
+        match self.host(offset) {
+            Some((host, offset)) => host.gpu_address(offset),
+            None => self.vram_start + offset,
+        }
     }
 
     fn write_doorbell32(&mut self, index: u32, value: u32) -> Result<()> {

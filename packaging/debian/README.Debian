@@ -35,6 +35,26 @@ Automatic runtime PM (-1) keeps a connected display awake. The card can
 suspend when disconnected and idle. The module options are stored in
 /etc/modprobe.d/slate-xtx-7900.conf.
 
+Protected VRAM
+--------------
+  sudo slate-xtx-ctl set-reserved 512
+  slate-xtx-ctl show
+
+This applies the minimum in MiB immediately and saves it for the next Slate
+bind at the same PCI address. The minimum is 512 MiB including the kernel
+floor. The usual default is 2048 MiB. Existing buffers stay in place.
+No module reload, reboot or initramfs update is required. The setting is
+independent of the system RAM reserves. With multiple cards, add
+--card 0000:03:00.0 before set-reserved, using your own address.
+
+  sudo slate-xtx-ctl set-reserved 1024 --temporary
+  sudo slate-xtx-ctl set-reserved default
+
+The first command leaves the saved choice intact. The second removes the
+generated /etc/udev/rules.d/80-slate-xtx-vram-<slot>.rules file and restores
+the loaded module's configured value. The rule only matches Slate and
+survives package upgrades. Clear it before uninstalling to forget the choice.
+
 ROCm
 ----
 amdgpu registers /dev/kfd whenever it loads, also for an integrated GPU, so beside

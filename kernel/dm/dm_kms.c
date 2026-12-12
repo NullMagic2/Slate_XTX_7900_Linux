@@ -690,6 +690,10 @@ static int slate_dm_atomic_check(struct drm_device *drm, struct drm_atomic_state
     if (dm->lost)
         return -ENODEV;
 
+    /* A commit from user space comes through a master file: the caller is the compositor. */
+    if (current->mm)
+        slate_xtx_rust_display_user((u64)(uintptr_t)drm->dev_private);
+
     error = drm_atomic_helper_check_modeset(drm, state);
     if (error)
         return error;

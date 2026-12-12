@@ -28,7 +28,7 @@ gears() {
     "$here/build/gl_paths" "/dev/dri/$node"
     gears '-geometry 300x300' 11 gears_300
     gears '-fullscreen' 11 gears_fullscreen
-    timeout 30 python3 "$here/tests/gpu/probe/gtk_redraw.py" 8
+    timeout 30 python3 -W ignore "$here/tests/gpu/probe/gtk_redraw.py" 8 || echo "shm_redraw invalid sample"
     echo "webkit_scroll_shm $(WEBKIT_DISABLE_DMABUF_RENDERER=1 timeout 40 python3 "$here/tests/gpu/probe/webkit_scroll.py" 8 2> /dev/null | tail -1)"
     echo "webkit_scroll_dmabuf $(timeout 40 python3 "$here/tests/gpu/probe/webkit_scroll.py" 8 2> /dev/null | tail -1)"
 } 2>&1 | tee "$out"

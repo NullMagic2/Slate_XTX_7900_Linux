@@ -15,8 +15,13 @@ import os
 import pathlib
 import struct
 import sys
+import tempfile
 
 DRIVER_DIR = pathlib.Path("/sys/bus/pci/drivers/slate_xtx_7900")
+
+RULES_DIR = pathlib.Path("/etc/udev/rules.d")
+MODULE_RESERVE = pathlib.Path("/sys/module/slate_xtx_7900/parameters/reserved_vram_mb")
+MIN_MIB = 512
 
 # DRM_IOWR(DRM_COMMAND_BASE + DRM_SLATE_XTX_RESERVE, struct drm_slate_xtx_reserve).
 DRM_COMMAND_BASE = 0x40
@@ -96,15 +101,70 @@ def command_show(arguments):
         print(f"{entry.name}:{separator}{text.replace(chr(10), separator)}")
 
 
+def rule_path(card):
+    slot = card.replace(":", "_").replace(".", "_")
+    return RULES_DIR / f"80-slate-xtx-vram-{slot}.rules"
+
+
+def set_reserved(card, value, temporary):
+    # The kernel still checks application reservations and the physical VRAM limit.
+    target = DRIVER_DIR / card / "reserve" / "reserved_vram_mb"
+    reset = value == "default"
+    if reset and temporary:
+        sys.exit("error: default clears the saved choice, omit --temporary")
+    if reset:
+        mib = max(MIN_MIB, int(MODULE_RESERVE.read_text()))
+    elif value.isascii() and value.isdecimal() and len(value) <= 10 and int(value) >= MIN_MIB:
+        mib = int(value)
+    else:
+        sys.exit(f"error: specify at least {MIN_MIB} MiB or 'default'")
+
+    # udev runs this once after a successful PCI bind, including the normal
+    # real-root boot. The rule cannot touch amdgpu or another PCI slot.
+    rule = rule_path(card)
+    with target.open("r+") as live:
+        fcntl.flock(live, fcntl.LOCK_EX)
+        if temporary:
+            target.write_text(f"{mib}\n")
+            return
+        RULES_DIR.mkdir(parents=True, exist_ok=True)
+        previous = live.read().strip()
+        pending = None
+        try:
+            if not reset:
+                with tempfile.NamedTemporaryFile("w", dir=RULES_DIR, delete=False) as file:
+                    pending = pathlib.Path(file.name)
+                    file.write(f'ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="slate_xtx_7900", '
+                               f'KERNEL=="{card}", ATTR{{reserve/reserved_vram_mb}}="{mib}"\n')
+                    os.fchmod(file.fileno(), 0o644)
+                    file.flush()
+                    os.fsync(file.fileno())
+            target.write_text(f"{mib}\n")
+            try:
+                if reset:
+                    rule.unlink(missing_ok=True)
+                else:
+                    pending.replace(rule)
+                    pending = None
+            except OSError:
+                target.write_text(f"{previous}\n")
+                raise
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+
+
 def command_set_reserved(arguments):
-    target = DRIVER_DIR / pick_card(arguments.card) / "reserve" / "reserved_vram_mb"
-
+    card = pick_card(arguments.card)
     try:
-        target.write_text(f"{arguments.megabytes}\n")
+        set_reserved(card, arguments.megabytes, arguments.temporary)
+        active = (DRIVER_DIR / card / "reserve" / "reserved_vram_mb").read_text().strip()
     except OSError as error:
-        sys.exit(f"error: {target}: {error.strerror} (needs root; at least 512 MiB; must fit in VRAM)")
-
-    print(f"reserved_vram_mb = {target.read_text().strip()}")
+        sys.exit(f"error: {card}: {error} (requires root and enough unreserved VRAM)")
+    mode = "temporary" if arguments.temporary else "saved for this PCI slot"
+    if arguments.megabytes == "default":
+        mode = "module default, saved choice cleared"
+    print(f"{card}: reserved_vram_mb = {active} ({mode})")
 
 
 def command_query(arguments):
@@ -148,8 +208,9 @@ def main():
     query.add_argument("--vram-bytes", action="store_true", help="print only the physical VRAM size in bytes")
     query.set_defaults(run=command_query)
 
-    set_reserved = commands.add_parser("set-reserved", help="set the reserved VRAM minimum in MiB (root)")
-    set_reserved.add_argument("megabytes", type=int)
+    set_reserved = commands.add_parser("set-reserved", help="apply and save protected VRAM for this card (root)")
+    set_reserved.add_argument("megabytes", help="MiB (minimum 512), or default to clear the saved choice")
+    set_reserved.add_argument("--temporary", action="store_true", help="change only the current binding")
     set_reserved.set_defaults(run=command_set_reserved)
 
     run = commands.add_parser("run", help="run a program with a VRAM reservation")

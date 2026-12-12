@@ -120,6 +120,8 @@ pub struct Ledger<C: DerefMut<Target = [Client]>> {
     kernel_floor: u64,
     reserved_vram: u64,
     app_reserved_pages: u64,
+    /// VRAM pages of buffers a desktop client holds and another client created.
+    shared_pages: u64,
 }
 
 fn pages_of(bytes: u64) -> u64 {
@@ -138,7 +140,7 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
             *client = Client::default();
         }
 
-        let ledger = Ledger { clients, vram_bytes, kernel_floor, reserved_vram: 0, app_reserved_pages: 0 };
+        let ledger = Ledger { clients, vram_bytes, kernel_floor, reserved_vram: 0, app_reserved_pages: 0, shared_pages: 0 };
         ledger.admit(kernel_floor, reserved_vram, 0)?;
 
         Ok(Ledger { reserved_vram: pages_of(reserved_vram) << VRAM_PAGE_SHIFT, ..ledger })
@@ -279,6 +281,27 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
         }
     }
 
+    /// True for a live desktop client.
+    pub fn is_desktop(&self, id: Option<ClientId>) -> bool {
+        id.and_then(|id| self.get(id)).is_some_and(|client| client.is_desktop())
+    }
+
+    /// Adds VRAM pages of a buffer another client created and a desktop client holds.
+    pub fn charge_shared(&mut self, pages: u64) {
+        self.shared_pages += pages;
+    }
+
+    pub fn uncharge_shared(&mut self, pages: u64) {
+        self.shared_pages = self.shared_pages.saturating_sub(pages);
+    }
+
+    /// True when the buffers the desktop holds are protected: with the desktop clients'
+    /// own buffers they fit the desktop floor. The desktop's own buffers come first, so
+    /// windows beyond the floor never cost the display server its protection.
+    pub fn shared_protected(&self) -> bool {
+        self.desktop_usage().1 + self.shared_pages <= self.desktop_floor_pages()
+    }
+
     fn desktop_usage(&self) -> (u32, u64) {
         self.clients
             .iter()
@@ -325,10 +348,12 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
     /// Protection no buffer backs yet, in pages, and the part of it that belongs to id.
     /// The desktop floor is held back always, compositor or not, so the desktop and the
     /// driver keep room even before a compositor is recognised.
-    fn unused_protection(&self, id: Option<ClientId>) -> (u64, u64) {
-        let desktop_unused = self.desktop_floor_pages().saturating_sub(self.desktop_usage().1);
+    /// shared: the buffer is one the desktop holds, so the desktop floor is its own too.
+    fn unused_protection(&self, id: Option<ClientId>, shared: bool) -> (u64, u64) {
+        let desktop_unused =
+            self.desktop_floor_pages().saturating_sub(self.desktop_usage().1 + self.shared_pages);
         let mut total = desktop_unused;
-        let mut own = 0;
+        let mut own = if shared { desktop_unused } else { 0 };
 
         for (index, client) in self.clients.iter().enumerate() {
             if !client.in_use {
@@ -339,17 +364,22 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
             total += unused;
 
             if id.is_some_and(|id| id.index() == index) {
-                own += unused + if client.is_desktop() { desktop_unused } else { 0 };
+                own += unused + if client.is_desktop() && !shared { desktop_unused } else { 0 };
             }
         }
 
         (total, own)
     }
 
+    /// Space actually available to an ordinary client without displacing other buffers.
+    pub(crate) fn unprotected_pages(&self, free: u64) -> u64 {
+        free.saturating_sub(self.unused_protection(None, false).0)
+    }
+
     /// May a buffer of client id take pages of VRAM when free_pages are free? Other
     /// clients' unused protection is off limits; the client's own is not.
-    pub fn may_place(&self, id: Option<ClientId>, pages: u64, free_pages: u64) -> bool {
-        let (unused, own) = self.unused_protection(id);
+    pub fn may_place(&self, id: Option<ClientId>, shared: bool, pages: u64, free_pages: u64) -> bool {
+        let (unused, own) = self.unused_protection(id, shared);
         let held_back = unused - own.min(pages).min(unused);
 
         free_pages >= held_back.saturating_add(pages)
@@ -366,10 +396,10 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
             desktop_floor: self.desktop_floor(),
             app_reserved: self.app_reserved(),
             protected_total: self.kernel_floor.max(self.reserved_vram) + self.app_reserved(),
-            protected_unused: self.unused_protection(None).0 << VRAM_PAGE_SHIFT,
+            protected_unused: self.unused_protection(None, false).0 << VRAM_PAGE_SHIFT,
             desktop_clients,
             app_clients: app_clients as u32,
-            desktop_used: desktop_pages << VRAM_PAGE_SHIFT,
+            desktop_used: (desktop_pages + self.shared_pages) << VRAM_PAGE_SHIFT,
         }
     }
 

@@ -303,44 +303,12 @@ pub fn refill(index: usize) -> u64 {
 /// Builds a cached page array of count pages from a use budget of the pool (the
 /// KernelMemory bridge's pages_alloc_reserve). The pages stay with the buffer; the
 /// memory work refills the pool afterwards.
-pub fn alloc_pages(index: usize, pdev: u64, cookie: u64, count: u64, use_: ReserveUse) -> Result<u64> {
-    let mut handle = 0;
-    // SAFETY: pdev is the bound device; the output is a local.
-    status(unsafe { slate_xtx_bridge_pages_create(pdev, cookie, count, CACHED, &mut handle) })?;
-
-    let mut pages = [0u64; STEP_PAGES];
-    let mut filled = 0;
-
-    while filled < count {
-        let step = (count - filled).min(STEP_PAGES as u64) as usize;
-        let taken = with_pool(index, |pool| match pool.take(use_, &mut pages[..step]) {
-            Ok(grant) => {
-                pool.consume(grant);
-                true
-            }
-            Err(_) => false,
-        });
-
-        // SAFETY: on success the array owns the pages it was handed, on failure too.
-        let result = match taken {
-            Some(true) => status(unsafe { slate_xtx_bridge_pages_fill(handle, pages.as_ptr(), step as u64) }),
-            _ => Err(Error::OutOfMemory),
-        };
-
-        if let Err(error) = result {
-            crate::memory_pool::release_pages(handle);
-            // SAFETY: queue_work from process context; the work refills the pool.
-            unsafe { slate_xtx_bridge_memory_work_queue(index as u32) };
-            return Err(error);
-        }
-
-        filled += step as u64;
-    }
-
-    // SAFETY: as above.
-    unsafe { slate_xtx_bridge_memory_work_queue(index as u32) };
-
-    Ok(handle)
+pub fn alloc_pages(index: usize, count: u64, use_: ReserveUse) -> Result<u64> {
+    let mut array = lend_array(index, use_, count)?;
+    let grant = array.grant.take().ok_or(Error::NoDevice)?;
+    give_back(index, grant, &[])?;
+    // Transfer the entire mapped array to SystemPages. Its owner releases it normally.
+    Ok(core::mem::take(&mut array.handle))
 }
 
 /// Lends out.len() pages of a use budget for code that must not use the general
@@ -463,6 +431,9 @@ impl ReservedArray {
 
 impl Drop for ReservedArray {
     fn drop(&mut self) {
+        if self.handle == 0 {
+            return;
+        }
         let mut pages = [0u64; STEP_PAGES];
 
         loop {
@@ -485,7 +456,10 @@ impl Drop for ReservedArray {
         }
 
         if let Some(grant) = self.grant.take() {
-            let _ = with_pool(self.index, |pool| pool.consume(grant));
+            if grant.count() != 0 {
+                // Mapping failed after a partial fill. Replace only the pages the bridge freed.
+                let _ = give_back(self.index, grant, &[]);
+            }
         }
 
         // SAFETY: the array is empty now; this frees it.
@@ -497,6 +471,7 @@ impl Drop for ReservedArray {
 /// when the budget or the pool cannot cover it. Never calls the general page allocator.
 pub fn lend_array(index: usize, use_: ReserveUse, count: u64) -> Result<ReservedArray> {
     let slot = RESERVES.get(index).ok_or(Error::NoDevice)?;
+    with_pool(index, |pool| pool.check_request(use_, count)).ok_or(Error::NoDevice)??;
     let pdev = slot.pdev.load(Ordering::Relaxed);
     let mut handle = 0;
 
@@ -582,10 +557,33 @@ pub fn ioctl(cookie: u64, file: u32, drm_file: u64, number: u32, argument: &mut 
     })
 }
 
+/// The process last registered by display_user, so a commit takes the memory lock only
+/// when the display changes hands; 0 for none.
+static DISPLAY_USER: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
+
+/// A file closed or DRM master changed: the next commit registers its process again.
+pub fn forget_display_user(index: usize) {
+    DISPLAY_USER[index].store(0, Ordering::Relaxed);
+}
+
 /// A file took or dropped DRM master.
 pub fn master_changed(cookie: u64, file: u32, on: bool) {
     if let Some(index) = index_of(cookie) {
+        forget_display_user(index);
         let _ = with_memory(index, |state| state.manager.set_master(FileId(file), on));
+    }
+}
+
+/// The calling process changed the display state, which only a DRM master file allows:
+/// it is the display server, so its own client is a desktop client too.
+pub fn display_user(cookie: u64) {
+    // SAFETY: reads the current task's thread-group id.
+    let tgid = unsafe { slate_xtx_bridge_current_tgid() };
+
+    if let Some(index) = index_of(cookie).filter(|index| DISPLAY_USER[*index].load(Ordering::Relaxed) != tgid) {
+        if with_memory(index, |state| state.manager.register_desktop_process(tgid)) == Some(true) {
+            DISPLAY_USER[index].store(tgid, Ordering::Relaxed);
+        }
     }
 }
 
@@ -601,6 +599,7 @@ pub fn show(cookie: u64, attribute: u32, bytes: &mut [u8]) -> i64 {
         let manager = &state.manager;
         let snapshot = Snapshot {
             pool,
+            desktop: crate::memory_pool::stats(index),
             totals: manager.reserve_totals(None).0,
             floor: *manager.floor(),
             moves: manager.throttle().stats,
@@ -612,7 +611,7 @@ pub fn show(cookie: u64, attribute: u32, bytes: &mut [u8]) -> i64 {
         };
 
         crate::objects::format_report(bytes, |out| match attribute {
-            Attribute::ReserveClients => write_clients(out, manager.ledger()),
+            Attribute::ReserveClients => write_clients(out, manager.ledger(), |client| manager.outside_vram_pages(client)),
             _ => write_attribute(out, attribute, &snapshot),
         })
     });

@@ -3,8 +3,8 @@
 //! wptr writeback, overflow recovery, IV decoding and clock and power gating.
 //! Created: 2026-12-09
 //! Ported from: ih_v6_0.c and amdgpu_ih.c (ring_init, process, decode_iv_helper), 7.4-rc6.
-//! Architecture: registered third, after COMMON and GMC. Rings are kernel VRAM ranges
-//! (MC_SPACE 4, as upstream under PSP loading); process hands each decoded IV to a
+//! Architecture: registered third, after COMMON and GMC. Rings are host-pool ranges
+//! behind the GART (MC_SPACE 4, as upstream under PSP loading); process hands each decoded IV to a
 //! caller-supplied dispatcher, which submit::irq routes to fence and fault handlers.
 
 use super::pptable13;
@@ -713,7 +713,7 @@ impl IhRing {
         let ring_size = ring_size.next_power_of_two();
         let wptr_slot = hw.writeback().get()?;
         let rptr_slot = hw.writeback().get()?;
-        let vram_offset = hw.reserve_vram(ring_size as u64, RING_ALIGN)?;
+        let vram_offset = hw.reserve_host(ring_size as u64, RING_ALIGN)?;
         hw.fill_vram64(vram_offset, 0, ring_size as u64 / 8)?;
         let gpu_addr = hw.vram_gpu_address(vram_offset);
         let wb = hw.writeback();

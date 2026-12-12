@@ -19,7 +19,7 @@ firmware and command queues. For example, a test can erase the GPU’s
 completion counters during suspend and check that every queue works after
 resume.
 
-## Experimental desktop packages
+## Experimental desktop packages for 0.4
 
 Desktop boot is experimental. Earlier builds reached GNOME on the test RX
 7900 XTX and then froze during application startup. Keep the standard Linux
@@ -27,9 +27,9 @@ boot entry available for recovery while testing Slate.
 
 Choose a distribution for installation instructions and checksums.
 
-- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-ubuntu26.04-15)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-mint-15)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.2-debian13-15)
+- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-1)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-1)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-1)
 
 The packages use DKMS to build the module locally. Automatic boot setup
 requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and
@@ -51,6 +51,15 @@ distribution entry. Avoid switching drivers on a live desktop.
 To restore the original boot menu, run `sudo apt remove slate-xtx-7900`
 and reboot. See the [package guide](packaging/debian/README.Debian) for
 verification commands.
+
+## Adjust protected VRAM
+
+With Slate bound, `sudo slate-xtx-ctl set-reserved 512` applies 512 MiB
+immediately and remembers it for this PCI slot. The minimum includes the
+kernel floor. Add `--temporary` for a single session or use
+`sudo slate-xtx-ctl set-reserved default` to clear the saved choice.
+Inspect the active value with `slate-xtx-ctl show`. Adjusting the reserve
+requires no reboot or initramfs update.
 
 ## Start with the software model
 

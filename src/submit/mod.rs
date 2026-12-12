@@ -12,6 +12,7 @@ pub mod copy;
 pub mod cs;
 pub mod ctx;
 pub mod fence;
+pub mod host;
 pub mod ib;
 pub mod irq;
 pub mod ring;
@@ -27,6 +28,12 @@ use crate::ip::Hardware;
 pub trait GpuMemory {
     /// Reserves a fixed kernel range of CPU-visible VRAM; returns its VRAM offset.
     fn reserve_vram(&mut self, size: u64, align: u64) -> Result<u64>;
+    /// Reserves a fixed range for what the CPU reads back from the GPU: system memory
+    /// where the device has a host pool (its offsets carry host::HOST_TAG and work with
+    /// every call below), kernel VRAM otherwise.
+    fn reserve_host(&mut self, size: u64, align: u64) -> Result<u64> {
+        self.reserve_vram(size, align)
+    }
     fn write_vram(&mut self, offset: u64, bytes: &[u8]) -> Result<()>;
     fn read_vram(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()>;
     /// Writes count copies of a 64-bit value at a VRAM byte offset.

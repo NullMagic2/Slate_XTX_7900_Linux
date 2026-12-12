@@ -13,11 +13,11 @@ use crate::error::{Error, Result};
 use crate::memory::bo::{create, BoId, BoState, Domain, DOMAIN_VRAM};
 use crate::memory::bridge::{GemObject, MemoryBridge, PendingGem, SystemPages};
 use crate::memory::fences::FenceOps;
+use crate::memory::gtt::Transfer;
 use crate::memory::manager::{MemoryManager, MemoryStorage, MOVE_IDLE_WAIT_MS};
 use crate::memory::vm::{GPU_PAGE_SHIFT, VA_HOLE_MASK};
 use crate::memory::vm_update::{VaOperation, VaRequest};
 use crate::memory::vram::VRAM_PAGE_SHIFT;
-use crate::reserve::protect::engine_copy;
 use crate::uapi::file::FileId;
 
 /// KFD allocations are page aligned (amdgpu_bo_create with PAGE_SIZE alignment).
@@ -362,37 +362,20 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Err(Error::NoDevice);
         }
 
-        let mut window = self.gtt.bind(bridge, pages, true)?;
-        let gart = self.gtt.gpu_address(&window);
-        let mut last = None;
+        let mut transfer = Transfer::new(pages, self.vram_start, to_vram, true, false, MOVE_IDLE_WAIT_MS);
         let mut index = 0;
         let mut issued = Ok(());
 
-        while index < vram_pages.len() {
+        while index < vram_pages.len() && issued.is_ok() {
             let mut run = 1;
             while index + run < vram_pages.len() && vram_pages[index + run] == vram_pages[index] + run as u64 {
                 run += 1;
             }
-            let system = gart + ((index as u64) << VRAM_PAGE_SHIFT);
-            let vram = self.vram_start + (vram_pages[index] << VRAM_PAGE_SHIFT);
-            let bytes = (run as u64) << VRAM_PAGE_SHIFT;
-            let (source, destination) = if to_vram { (system, vram) } else { (vram, system) };
-            match engine_copy(bridge, false, source, destination, bytes) {
-                Ok(fence) => last = Some(fence),
-                Err(error) => {
-                    issued = Err(error);
-                    break;
-                }
-            }
+
+            issued = transfer.run(&mut self.gtt, bridge, fences, vram_pages[index], run as u64);
             index += run;
         }
 
-        // The window may only close once the engine is done with it.
-        let waited = match last {
-            Some(fence) => fences.wait(&fence, MOVE_IDLE_WAIT_MS),
-            None => Ok(()),
-        };
-        let unbound = self.gtt.unbind(bridge, &mut window);
-        issued.and(waited).and(unbound)
+        transfer.finish(&mut self.gtt, bridge, fences, issued)
     }
 }

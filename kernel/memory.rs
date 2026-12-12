@@ -317,7 +317,11 @@ impl MemoryBridge for KernelMemory {
     fn pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64> {
         let index = self.cookie as usize - 1;
 
-        crate::memory_pool::alloc_pages(index, self.pdev, self.cookie, count, cached)
+        crate::memory_pool::alloc_pages(index, self.pdev, self.cookie, count, cached, false)
+    }
+
+    fn desktop_pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64> {
+        crate::memory_pool::alloc_pages(self.cookie as usize - 1, self.pdev, self.cookie, count, cached, true)
     }
 
     fn now_ns(&mut self) -> u64 {
@@ -336,7 +340,7 @@ impl MemoryBridge for KernelMemory {
     fn pages_alloc_reserve(&mut self, count: u64, use_: ReserveUse) -> Result<u64> {
         let index = self.cookie as usize - 1;
 
-        crate::reserve::alloc_pages(index, self.pdev, self.cookie, count, use_)
+        crate::reserve::alloc_pages(index, count, use_)
     }
 
     fn pages_bus_addresses(&mut self, handle: u64, first: u64, out: &mut [u64]) -> Result<()> {
@@ -452,6 +456,7 @@ pub struct MemoryState {
     pub manager: MemoryManager<KernelStorage>,
     pub bridge: KernelMemory,
     pub fences: JobFences,
+    pub boot_samples: u8,
 }
 
 /// One device's memory. The state word and the C mutex of the same index guard the cell.
@@ -648,7 +653,7 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, device: &ProbedDevice) -> Re
     unsafe { slate_xtx_bridge_doorbell_facts(pdev, &mut doorbell_bus, &mut doorbell_bytes) };
     let parts = MemoryParts::<KernelStorage> {
         vram_words: KernelSlice::new(Buddy::<KernelSlice<u64>>::storage_words(vram_pages))?,
-        gtt_words: KernelSlice::new(Buddy::<KernelSlice<u64>>::storage_words(layout.gart_pages()))?,
+        gtt_words: KernelSlice::new(Buddy::<KernelSlice<u64>>::storage_words(layout.user_gart_pages()))?,
         onchip_words: KernelSlice::new(slate_xtx::memory::onchip::ONCHIP_WORDS)?,
         doorbell_words: KernelSlice::new(
             slate_xtx::memory::doorbell::DoorbellPool::<KernelSlice<u64>>::storage_words(doorbell_bytes),
@@ -688,7 +693,7 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, device: &ProbedDevice) -> Re
         max_pfn: layout.max_pfn,
         gart: GartLayout {
             gart_start: layout.gart_start,
-            gart_pages: layout.gart_pages(),
+            gart_pages: layout.user_gart_pages(),
             table_offset: device.gmc.gart_table,
             dummy_page: device.gmc.dummy_page,
         },
@@ -699,8 +704,13 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, device: &ProbedDevice) -> Re
         reserved_vram,
     };
 
-    let manager = MemoryManager::new(parts, &config)?;
-    if let Err(error) = crate::memory_pool::attach(index, cookie) {
+    // One 4K RGBA frame per caching mode, bounded on small hosts and small GTTs.
+    let per_type = (32 * slate_xtx::reserve::pool::PAGES_PER_MIB)
+        .min(slate_xtx::memory::pool::pool_cap_pages(ram) / 4)
+        .min(gtt_limit / 4096 / 16);
+    let mut manager = MemoryManager::new(parts, &config)?;
+    manager.set_desktop_gtt_reserve(per_type * 2);
+    if let Err(error) = crate::memory_pool::attach(index, cookie, pdev, per_type) {
         crate::memory_pool::detach(index);
         return Err(error);
     }
@@ -713,7 +723,9 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, device: &ProbedDevice) -> Re
     // still taken so a racing fault on a stale object waits for a consistent slot.
     unsafe {
         slate_xtx_bridge_memory_lock(index as u32);
-        *slot.inner.get() = Some(MemoryState { manager, bridge, fences: JobFences { index } });
+        *slot.inner.get() = Some(MemoryState {
+            manager, bridge, fences: JobFences { index }, boot_samples: crate::submit::CP_BOOT_SAMPLE_LIMIT,
+        });
         slate_xtx_bridge_memory_unlock(index as u32);
     }
 
@@ -813,9 +825,16 @@ pub fn file_open(cookie: u64, drm_file: u64) -> Result<FileId> {
 
 pub fn file_close(cookie: u64, file: u32) {
     if let Some((index, _)) = slot_of(cookie) {
+        crate::reserve::forget_display_user(index);
         let _ = with_memory(index, |state| {
             state.manager.file_close(&mut state.bridge, &mut state.fences, FileId(file));
         });
+    }
+}
+
+pub fn gem_open(cookie: u64, file: u32, raw: u64) {
+    if let (Some((index, _)), Some(id)) = (slot_of(cookie), BoId::from_raw(raw)) {
+        let _ = with_memory(index, |state| state.manager.gem_opened(FileId(file), id));
     }
 }
 

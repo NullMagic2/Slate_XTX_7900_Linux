@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "slate-xtx-core"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "slate-xtx-kernel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "slate-xtx-core",
 ]

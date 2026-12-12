@@ -226,6 +226,8 @@ pub struct UserQueues {
     pub fences: FenceDrivers,
     pub trace: StateTrace,
     pub stats: UserQueueStats,
+    /// The doorbell and error of the last queue MES would not unmap for an eviction.
+    pub last_evict_failure: Option<(u32, Error)>,
     /// vm_manager.max_pfn, for each queue's VA range.
     pub max_pfn: u64,
     next_generation: u32,
@@ -321,6 +323,7 @@ impl UserQueues {
         processes: [EMPTY_PROCESS; MAX_USERQ_PROCESSES],
         fences: FenceDrivers::EMPTY,
         trace: StateTrace::EMPTY,
+        last_evict_failure: None,
         stats: UserQueueStats {
             created: 0,
             destroyed: 0,
@@ -1281,7 +1284,12 @@ impl UserQueues {
 
         let mut failed = false;
         for slot in 0..MAX_USER_QUEUES {
-            if self.queues[slot].used && self.queues[slot].desc.file == file && self.unmap(hw, s, slot).is_err() {
+            if !self.queues[slot].used || self.queues[slot].desc.file != file {
+                continue;
+            }
+
+            if let Err(error) = self.unmap(hw, s, slot) {
+                self.last_evict_failure = Some((self.queues[slot].desc.doorbell_index, error));
                 failed = true;
             }
         }
