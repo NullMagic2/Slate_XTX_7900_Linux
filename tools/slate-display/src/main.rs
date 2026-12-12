@@ -74,15 +74,16 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
     let t = |key: &'static str| app.ui.tr(key);
     let mut hits = vec![];
     let values = app.values;
-    let lut = preview_lut(values, app.current);
+    let lut = preview_lut(app.current, values);
     let preview = |x: i32, c: u32| {
-        if app.remaining().is_some() || (app.compare && x < app.split) {
+        if !app.compare || x >= app.split {
             c
         } else {
             adjust(&lut, c)
         }
     };
     let device = app.display();
+    p.rect(0, 84, WIDTH, 1, c.border);
     toolbar(p, app, &mut hits);
     hits.push(Hit(Display, 676, 12, 284, 61));
     hits.push(Hit(Compare, 383, 123, 121, 32));
@@ -127,7 +128,6 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
         190,
     );
     chevron(p, c, 938, 42);
-    p.rect(0, 84, WIDTH, 1, c.border);
     card(p, c, 30, 108, 494, 342);
     p.text(50, 139, t("Preview"), 19, true, c.text, 0);
     p.round(
@@ -188,16 +188,25 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
         );
     }
     card(p, c, 30, 468, 494, 112);
-    p.text(50, 497, t("Color profile"), 18, true, c.text, 0);
-    p.round(50, 520, 294, 40, 10, c.button);
-    for (i, c) in [0xff868e, c.accent, 0x7d9ff8].into_iter().enumerate() {
-        p.dot(70 + i as i32 * 8, 540, 6, c)
+    p.text_fit(48, 499, t("Preset"), 15, true, c.text, 0, 124);
+    p.round(178, 479, 199, 40, 10, c.button);
+    for (i, color) in [0xff868e, c.accent, 0x7d9ff8].into_iter().enumerate() {
+        p.dot(193 + i as i32 * 7, 499, 5, color)
     }
-    p.text_fit(100, 540, app.profile_label(), 15, false, c.text, 0, 207);
-    chevron(p, c, 322, 540);
-    button(p, c, 356, 520, 148, t("+  Save profile"), false);
-    hits.push(Hit(Profiles, 50, 520, 294, 40));
-    hits.push(Hit(Save, 356, 520, 148, 40));
+    p.text_fit(220, 499, app.profile_label(), 14, false, c.text, 0, 123);
+    chevron(p, c, 358, 499);
+    button(p, c, 385, 479, 119, t("+  Save"), false);
+    hits.push(Hit(Profiles, 178, 479, 199, 40));
+    hits.push(Hit(Save, 385, 479, 119, 40));
+    p.text_fit(48, 549, t("Monitor ICC"), 15, true, c.text, 0, 124);
+    p.round(178, 529, 326, 40, 10, c.button);
+    if let Some(entry) = app.icc.get(app.icc_index) {
+        p.text_fit(193, 549, &entry.1, 14, false, c.text, 0, 270);
+        chevron(p, c, 484, 549);
+        hits.push(Hit(Icc, 178, 529, 326, 40));
+    } else {
+        p.text_fit(193, 549, t("Unavailable"), 14, false, c.muted, 0, 286);
+    }
     card(p, c, 544, 108, 416, 472);
     p.text(568, 139, t("Tone"), 19, true, c.text, 0);
     p.text(568, 376, t("Color balance"), 19, true, c.text, 0);
@@ -234,7 +243,6 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
         p.dot(568 + w, y + 23, 4, tone);
     }
     p.rect(0, 603, WIDTH, 1, c.border);
-    p.dot(42, 635, 4, c.accent);
     let problem = if !app.warning.is_empty() {
         &app.warning
     } else {
@@ -244,15 +252,7 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
         p.text_fit(56, 635, app.ui.tr(problem), 14, false, c.warning, 0, 470)
     } else if !app.note.is_empty() {
         small(p, c, 56, 635, app.ui.tr(&app.note))
-    } else {
-        small(
-            p,
-            c,
-            56,
-            635,
-            t("Preview only until applied   ·   Digital brightness"),
-        )
-    };
+    }
     p.text_fit(740, 635, t("Reset to defaults"), 14, true, c.muted, 2, 191);
     let available = device.is_some_and(|d| d.reason.is_empty());
     button(p, c, 769, 615, 191, t("Apply changes"), available);
@@ -308,36 +308,34 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     let c = app.ui.colors();
     let t = |key: &'static str| app.ui.tr(key);
     let (title, subtitle, submit) = match app.dialog {
-        Dialog::Project | Dialog::ProjectConfirm(..) => return project::render(p, app, hits),
+        Dialog::Project | Dialog::ProjectConfirm(..) | Dialog::MonitorConfirm(..) => return project::render(p, app, hits),
         Dialog::Languages | Dialog::Main => return,
         Dialog::Save => (
-            "Save color profile",
+            "Save new preset",
             "Reuse these adjustments on any display.",
-            "Save profile",
+            "Save preset",
         ),
         Dialog::Delete(_) => (
-            "Delete profile?",
+            "Delete preset?",
             "The current display settings will remain unchanged.",
             "Delete",
         ),
-        Dialog::Confirm(_) => (
-            "Keep these colors?",
-            "Check your desktop before confirming.",
-            "Keep changes",
+        Dialog::Icc => (
+            "Monitor profile (ICC)",
+            "Applies across the desktop on this monitor.",
+            "",
         ),
         Dialog::Displays => (
             "Choose a display",
             "Switching displays discards unapplied edits.",
             "",
         ),
-        Dialog::Profiles => (
-            "Color profiles",
-            "Choose a preset or a saved adjustment.",
-            "",
-        ),
+        Dialog::Profiles => ("Presets", "Choose a preset or a saved adjustment.", ""),
     };
-    let list = matches!(app.dialog, Dialog::Displays | Dialog::Profiles);
-    let confirm = matches!(app.dialog, Dialog::Confirm(_));
+    let list = matches!(
+        app.dialog,
+        Dialog::Displays | Dialog::Profiles | Dialog::Icc
+    );
     let y = if list { 86 } else { 204 };
     let bottom = HEIGHT - y;
     card(p, c, 246, y, 498, bottom - y);
@@ -351,38 +349,18 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         Cancel,
         if list { 602 } else { 272 },
         116,
-        if confirm {
-            "Revert"
-        } else if list {
-            "Done"
-        } else {
-            "Cancel"
-        },
+        if list { "Done" } else { "Cancel" },
         false,
     );
     if !list {
         button_at(Commit, 543, 175, submit, true)
     }
     match app.dialog {
-        Dialog::Confirm(_) => {
-            let sec = app.remaining().unwrap();
-            p.text(
-                272,
-                y + 121,
-                &t("Reverting in {} s").replace("{}", &sec.to_string()),
-                18,
-                true,
-                c.accent,
-                0,
-            );
-            p.round(272, y + 151, 446, 6, 3, c.button);
-            p.round(272, y + 151, (sec * 446 / 15) as i32, 6, 3, c.accent)
-        }
         Dialog::Save => {
             p.round(272, y + 98, 446, 48, 8, c.accent);
             p.round(273, y + 99, 444, 46, 7, c.bg);
             let (name, color) = if app.name.is_empty() {
-                (t("Profile name").to_owned(), c.muted)
+                (t("Preset name").to_owned(), c.muted)
             } else {
                 (format!("{}│", app.name), c.text)
             };
@@ -397,9 +375,12 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             c.text,
             0,
         ),
-        Dialog::Profiles | Dialog::Displays => {
+        Dialog::Profiles | Dialog::Displays | Dialog::Icc => {
+            let icc = app.dialog == Dialog::Icc;
             let displays = app.dialog == Dialog::Displays;
-            let len = if displays {
+            let len = if icc {
+                app.icc.len()
+            } else if displays {
                 app.displays.len()
             } else {
                 app.profiles.len()
@@ -408,7 +389,9 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             let start = app.page * per;
             for i in start..(start + per).min(len) {
                 let top = y + 93 + (i - start) as i32 * 52;
-                let (name, selected) = if displays {
+                let (name, selected) = if icc {
+                    (app.icc[i].1.as_str(), app.icc_index == i)
+                } else if displays {
                     (app.displays[i].name.as_str(), app.selected == i)
                 } else {
                     (
@@ -416,7 +399,7 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                         app.profile_name() == app.profiles[i].0,
                     )
                 };
-                let delete = !displays && i >= model::PRESETS.len();
+                let delete = !icc && !displays && i >= model::PRESETS.len();
                 let w = if delete { 350 } else { 446 };
                 p.round(
                     272,
@@ -429,7 +412,7 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 p.text_fit(
                     284,
                     top + if displays { 14 } else { 23 },
-                    if !displays && !delete {
+                    if !icc && !displays && !delete {
                         app.ui.tr(name)
                     } else {
                         name
@@ -479,7 +462,7 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 button(p, c, 370, bottom - 65, 90, t("Next"), false)
             }
         }
-        Dialog::Languages | Dialog::Main | Dialog::Project | Dialog::ProjectConfirm(..) => (),
+        Dialog::Languages | Dialog::Main | Dialog::Project | Dialog::ProjectConfirm(..) | Dialog::MonitorConfirm(..) => (),
     }
     if !app.warning.is_empty() {
         p.text_fit(
@@ -632,6 +615,13 @@ fn main() -> Result<(), Failure> {
                 Some("picker") => (),
                 Some("languages") => app.dialog = Dialog::Languages,
                 Some("displays") => app.dialog = Dialog::Displays,
+                Some("confirm") if app.display().is_some() => {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(project::CONFIRM_SECONDS);
+                    app.dialog = Dialog::MonitorConfirm(deadline, app.selected);
+                    app.focus = Some(Action::Cancel);
+                }
+                Some("icc") => app.dialog = Dialog::Icc,
+                Some("theme") => app.hover = Some(Action::Theme),
                 Some("profiles") => app.dialog = Dialog::Profiles,
                 None => (),
                 _ => return Err("Unknown screenshot view".into()),
@@ -647,6 +637,6 @@ fn main() -> Result<(), Failure> {
             Ok(())
         }
         None | Some("--project") => native::run(app, draw),
-        _ => Err("Usage: slate-display [--project | --screenshot FILE.png [project|picker|languages|displays|profiles]]".into()),
+        _ => Err("Usage: slate-display [--project | --screenshot FILE.png [project|picker|languages|displays|profiles|icc|theme|confirm]]".into()),
     }
 }

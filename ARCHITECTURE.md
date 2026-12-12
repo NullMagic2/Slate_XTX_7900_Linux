@@ -128,6 +128,31 @@ deadline; when it passes the device is marked lost, fences fail, ioctls return
 ENODEV and the wedged uevent tells the compositor. Recovery allocates only from
 the reserve.
 
+On a graphics queue timeout Slate identifies the oldest hardware fence when
+two deadlines coincide. A command fault can expire that job early only if
+its VMID matches. The failed job and its queued work get error fences.
+The scheduler skips replay of work with a recorded memory fault and tracks
+every remaining job until replay succeeds or full reset cancels it.
+
+After a successful GFX queue reset, a context can submit fresh work if the
+stall had no associated command or memory fault and its VRAM survived.
+It can recover again after 60 successful job retirements or one minute,
+whichever comes first. This bounds consecutive stalls without forcing an
+otherwise healthy desktop to wait a minute between recoveries. The driver
+keeps the hang count and reset status available to applications.
+
+A full Mode1 reset runs the VBIOS ASIC_INIT command before the first IP
+resume phase, even if BIOS scratch 7 still reports that the card is posted.
+The driver reserves 32 KiB of ATOM workspace at probe and serializes POST
+with display firmware calls. A failed POST stops recovery before display
+replay. Ordinary resume still checks scratch 7, and queue resets skip POST.
+
+Mode1 invalidates old contexts and queued memory transfers. The kernel
+rebuilds GART mappings and GPU page tables outside the device lock, before
+reopening CPU access and notifying DRM of success. A failed rebuild leaves
+the device unavailable. Restoring mappings cannot reconstruct lost buffer
+contents. Clients that lose their contexts must recreate graphics resources.
+
 ### The checks belong to these boundaries
 
 | Check | Responsibility |

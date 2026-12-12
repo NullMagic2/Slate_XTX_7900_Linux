@@ -40,6 +40,22 @@ static char *slate_xtx_lockup_timeout = "2000";
 module_param_named(lockup_timeout, slate_xtx_lockup_timeout, charp, 0444);
 MODULE_PARM_DESC(lockup_timeout, "Job timeout in ms (gfx,compute,sdma,video; default 2000; <0 = infinite)");
 
+/* Serialize only the pending fault record, including timer producers. */
+static DEFINE_SPINLOCK(slate_pending_lock);
+
+u64 slate_xtx_bridge_pending_lock(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&slate_pending_lock, flags);
+    return flags;
+}
+
+void slate_xtx_bridge_pending_unlock(u64 flags)
+{
+    spin_unlock_irqrestore(&slate_pending_lock, (unsigned long)flags);
+}
+
 u64 slate_xtx_bridge_param_lockup_timeout(u8 *buffer, u64 capacity)
 {
     const char *spec = slate_xtx_lockup_timeout ? slate_xtx_lockup_timeout : "";
@@ -104,29 +120,46 @@ void slate_xtx_bridge_drm_unmap_cpu(u64 drm_handle)
         unmap_mapping_range(drm->anon_inode->i_mapping, 0, 0, 1);
 }
 
+static void slate_timeout_comm(u64 pid, char (*comm)[TASK_COMM_LEN])
+{
+    struct task_struct *task = NULL;
+    struct pid *task_pid = NULL;
+
+    if (pid) {
+        task_pid = find_get_pid((pid_t)pid);
+        task = task_pid ? get_pid_task(task_pid, PIDTYPE_TGID) : NULL;
+        if (task) {
+            get_task_comm(*comm, task);
+            put_task_struct(task);
+        }
+        put_pid(task_pid);
+    }
+}
+
+/* Record the context owner before attempting recovery. An open context can
+ * outlive the submitting process, and does not itself establish fault. */
+void slate_xtx_bridge_log_timeout_owner(u64 pid)
+{
+    char comm[TASK_COMM_LEN] = "";
+
+    slate_timeout_comm(pid, &comm);
+    if (!comm[0])
+        strscpy(comm, "unknown", sizeof(comm));
+    pr_warn("slate_xtx_7900: GPU timeout context owner pid=%llu comm=%*pE\n",
+            pid, (int)strnlen(comm, sizeof(comm)), comm);
+}
+
 /* Sends the DRM wedged uevent, or a WEDGED change uevent on kernels before 6.14 (RC13). */
 int slate_xtx_bridge_drm_wedged(u64 drm_handle, u32 needs_rebind, u64 pid)
 {
     struct drm_device *drm = (struct drm_device *)(uintptr_t)drm_handle;
 
     char comm[TASK_COMM_LEN] = "";
-    struct task_struct *task = NULL;
-    struct pid *task_pid = NULL;
 
     if (!drm)
         return -ENODEV;
 
-    /* The guilty task's name, when it still runs (drm_wedge_task_info.comm). */
-    if (pid) {
-        task_pid = find_get_pid((pid_t)pid);
-        task = task_pid ? get_pid_task(task_pid, PIDTYPE_TGID) : NULL;
-        if (task) {
-            get_task_comm(comm, task);
-            put_task_struct(task);
-        }
-        put_pid(task_pid);
-    }
-
+    slate_timeout_comm(pid, &comm);
     return slate_xtx_send_wedged(drm, needs_rebind != 0, pid, comm);
 }
 

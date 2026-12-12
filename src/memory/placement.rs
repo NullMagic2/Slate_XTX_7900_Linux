@@ -358,6 +358,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
             } else {
                 false
             };
+            if domain == Domain::Vram && error == Error::OutOfMemory && !self.fits_after_eviction(id) {
+                self.note_refused();
+                return Err(error);
+            }
             let full = error == Error::OutOfMemory && (domain == Domain::Vram || over_budget);
             let request = self.vram_request(&self.bos[id.slot as usize], bridge.copy_engine_ready());
             let need_visible = domain == Domain::Vram

@@ -7,7 +7,7 @@
 //! prepare_suspend and rebuild_after_vram_loss after resume. Unlike upstream, the move is
 //! sized against free RAM first and refused cleanly when it would push the machine into
 //! swap (Areas for Improvement 2); pinned buffers such as scanout stay in VRAM, and for
-//! hibernation their contents are also saved to RAM (backup_pinned, from freeze) and
+//! system sleep their contents are also saved to RAM (backup_pinned, from freeze) and
 //! written back after the hardware resumes (restore_pinned), as amdgpu_bo_evict_vram
 //! plus the hibernation backup of pinned objects does upstream.
 
@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::memory::bo::{BoId, BoState, Domain};
 use crate::memory::bridge::{MemoryBridge, SystemPages};
 use crate::memory::extents::Chain;
-use crate::memory::fences::FenceOps;
+use crate::memory::fences::{FenceOps, Usage};
 use crate::memory::gtt::Transfer;
 use crate::memory::manager::{MemoryManager, MemoryStorage, MOVE_IDLE_WAIT_MS};
 use crate::memory::mappings::NIL;
@@ -97,7 +97,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
             }
 
             let chain = record.vram;
-            let pages = SystemPages::alloc(bridge, record.pages_count(), true)?;
+            let count = record.pages_count();
+            // A pin fixes placement, but the compositor may still be writing.
+            self.bos[slot].fences.wait(fences, Usage::Write, MOVE_IDLE_WAIT_MS)?;
+            let pages = SystemPages::alloc(bridge, count, true)?;
             self.copy_vram_pages(bridge, fences, &chain, &pages, false)?;
             self.bos[slot].backup = Some(pages);
             saved += 1;

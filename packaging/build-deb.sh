@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Module: packaging.build_deb
-# Purpose: Build the slate-xtx-7900 distribution-specific .deb (DKMS source, tools, udev and modprobe files).
+# Purpose: Build the slate-xtx-7900 distribution-specific .deb (DKMS source, Slate Display, tools, udev and modprobe files).
 # Created: 2026-12-10
 # Architecture: Stages a package root with dpkg-deb only (no debhelper): the module
 # source goes to /usr/src/slate-xtx-7900-VERSION for DKMS, built objects excluded.
 # Usage: packaging/build-deb.sh [OUTPUT_DIR] [ubuntu26.04|mint|debian13]
 
 set -euo pipefail
+umask 022
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
@@ -26,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-2"
+deb_version="$version~$target-10"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -35,6 +36,8 @@ name=slate-xtx-7900
 source_dir="$root/usr/src/$name-$version"
 
 mkdir -p "$source_dir" "$root/DEBIAN"
+# Stage the actual panel files alongside DKMS. Never install a nested .deb.
+bash tools/slate-display/build-deb.sh --stage "$root"
 
 # Module source: everything Kbuild and cargo need, nothing they produced.
 cp -p Cargo.toml Cargo.lock "$source_dir/"
@@ -60,6 +63,9 @@ install -D -m 0755 packaging/boot/detect "$root/usr/lib/$name/detect"
 install -D -m 0755 packaging/boot/kfd-view "$root/usr/lib/$name/kfd-view"
 install -D -m 0644 packaging/boot/72-slate-xtx-desktop.rules "$root/usr/lib/udev/rules.d/72-slate-xtx-desktop.rules"
 units="$root/usr/lib/systemd/system"
+install -D -m 0755 packaging/boot/save-gpu-dump "$root/usr/lib/$name/save-gpu-dump"
+install -D -m 0644 packaging/boot/73-slate-xtx-dump.rules "$root/usr/lib/udev/rules.d/73-slate-xtx-dump.rules"
+install -D -m 0644 packaging/boot/slate-xtx-dump@.service "$units/slate-xtx-dump@.service"
 install -D -m 0644 packaging/boot/slate-xtx.service "$units/slate-xtx.service"
 install -D -m 0644 packaging/boot/slate-xtx-kfd.service "$units/slate-xtx-kfd.service"
 mkdir -p "$units/multi-user.target.wants"
@@ -68,7 +74,7 @@ doc="$root/usr/share/doc/$name"
 mkdir -p "$doc"
 sed "s/@TARGET@/$label/g" packaging/debian/README.Debian > "$doc/README.Debian"
 install -D -m 0644 packaging/debian/copyright "$doc/copyright"
-printf '%s (%s) %s; urgency=medium\n\n  * Experimental DKMS package for %s.\n\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
+printf '%s (%s) %s; urgency=medium\n\n  * Include Slate Display with the experimental DKMS driver for %s.\n\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
     "$name" "$deb_version" "$suite" "$label" "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")" | gzip -9n > "$doc/changelog.Debian.gz"
 
 for script in postinst prerm postrm; do
@@ -79,9 +85,12 @@ install -m 0644 packaging/debian/conffiles "$root/DEBIAN/conffiles"
 size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
 sed -e "s/@HEADERS@/$headers/" -e "s/@FIRMWARE@/$firmware/" -e "s/@TARGET@/$label/" \
     -e "s/@DEBVERSION@/$deb_version/" -e "s/@SIZE@/$size/" packaging/debian/control.in > "$root/DEBIAN/control"
-(cd "$root" && find . -path ./DEBIAN -prune -o -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 md5sum) > "$root/DEBIAN/md5sums"
+# dpkg tracks the two files under /etc as conffiles.
+(cd "$root" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum) > "$root/DEBIAN/md5sums"
 
+find "$root" -type f -exec chmod go-w {} +
 find "$root" -type d -exec chmod 0755 {} +
 deb="$out/${name}_${deb_version}_amd64.deb"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$deb"
 echo "Built $deb"
+(cd "$out" && sha256sum "${name}"_*_amd64.deb > SHA256SUMS)

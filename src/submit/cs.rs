@@ -550,8 +550,14 @@ pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
         if entry.bo.flags() & create::EXPLICIT_SYNC != 0 {
             continue;
         }
-        let _ =
-            mm.for_each_fence(entry.bo.id, |fence, _write| add_fence(&mut prepared.implicit, &mut implicit, *fence));
+        let mut overflow = false;
+        let result = mm.for_each_fence(entry.bo.id, |fence, _write| {
+            overflow |= !add_fence(&mut prepared.implicit, &mut implicit, *fence);
+        });
+        if overflow || result.is_err() {
+            mm.release(reservation);
+            return Err(result.err().unwrap_or(Error::Busy));
+        }
     }
 
     prepared.entries = entries.len();
@@ -684,27 +690,29 @@ fn vm_binding(file: FileId, root_physical: u64, tlb_sequence: u64) -> VmBinding 
     VmBinding { vm_id: file.0 as u64 + 1, pd_address: pde_entry(root_physical), generation: tlb_sequence }
 }
 
-/// Adds a fence keeping only the newest per timeline; extra timelines are dropped
-/// from the list only when it is full, which plan_submit turns into waits.
-fn add_fence(list: &mut [Option<FenceRef>], count: &mut usize, fence: FenceRef) {
+/// Keep only the newest per timeline. Never discard a distinct dependency.
+fn add_fence(list: &mut [Option<FenceRef>], count: &mut usize, fence: FenceRef) -> bool {
     for held in list.iter_mut().flatten() {
         if held.ring() == fence.ring() {
             if fence.seqno() > held.seqno() {
                 *held = fence;
             }
-            return;
+            return true;
         }
     }
-
-    if let Some(slot) = list.get_mut(*count) {
-        *slot = Some(fence);
-        *count += 1;
-    }
+    let Some(slot) = list.get_mut(*count) else { return false };
+    *slot = Some(fence);
+    *count += 1;
+    true
 }
 
 /// The engines and dependencies of a submit, decided under the device lock.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
+    context_generation: u64,
+    /// A dependency wait may let recovery replace the context's backing memory.
+    pub vram_lost: u32,
+    pub gpu_reset: u32,
     /// Gang members: entity and IP type; the leader is the member of the last IB.
     pub gang: [Option<(usize, u32)>; GANG_SIZE],
     pub gang_size: usize,
@@ -722,6 +730,9 @@ pub struct Plan {
 impl Default for Plan {
     fn default() -> Plan {
         Plan {
+            context_generation: 0,
+            vram_lost: 0,
+            gpu_reset: 0,
             gang: [None; GANG_SIZE],
             gang_size: 0,
             ib_counts: [0; GANG_SIZE],
@@ -777,7 +788,12 @@ pub fn plan_submit<B: ObjectBridge>(
     let file = caller.file;
     ctx.check_submit(file, parsed.ctx_id)?;
 
-    *plan = Plan::default();
+    *plan = Plan {
+        context_generation: ctx.generation(file, parsed.ctx_id).ok_or(Error::InvalidArgument)?,
+        vram_lost: ctx.counters.vram_lost,
+        gpu_reset: ctx.counters.gpu_reset,
+        ..Plan::default()
+    };
     let mut de_preempt = 0;
 
     for ib in &bufs.ibs[..parsed.num_ibs] {
@@ -794,7 +810,12 @@ pub fn plan_submit<B: ObjectBridge>(
         };
 
         plan.ib_counts[member] += 1;
-        if plan.ib_counts[member] > max_ibs(ip) || ib.bytes / 4 > ib_packet_size_max_dw(ip) {
+        if plan.ib_counts[member] > max_ibs(ip)
+            || ib.bytes < 4
+            || ib.bytes & 3 != 0
+            || ib.va & 3 != 0
+            || ib.bytes / 4 > ib_packet_size_max_dw(ip)
+        {
             return Err(Error::InvalidArgument);
         }
         // A secure IB needs a ring that runs them: gfx, and the VCN secure ring with TMZ.
@@ -824,7 +845,7 @@ pub fn plan_submit<B: ObjectBridge>(
     let mut count = 0;
     for dep in &bufs.deps[..parsed.num_deps] {
         if let Some(fence) = ctx.fence(sched, bridge, file, dep.ctx, dep.engine, dep.seq)? {
-            add_dep(&mut candidates, &mut count, fence, dep.scheduled);
+            add_dep(&mut candidates, &mut count, fence, dep.scheduled)?;
         }
     }
 
@@ -832,7 +853,7 @@ pub fn plan_submit<B: ObjectBridge>(
     for fence in prepared.implicit.iter().flatten() {
         let owner = Scheduler::fence_entity(fence).and_then(|entity| ctx.entity_file(entity));
         if owner != Some(file) && !sched.is_signaled(fence) {
-            add_dep(&mut candidates, &mut count, *fence, false);
+            add_dep(&mut candidates, &mut count, *fence, false)?;
         }
     }
 
@@ -891,21 +912,22 @@ fn vcn_instance_limit(sched: &mut Scheduler, prepared: &Prepared, plan: &mut Pla
     }
 }
 
-fn add_dep(list: &mut [Option<(FenceRef, bool)>], count: &mut usize, fence: FenceRef, scheduled: bool) {
+fn add_dep(list: &mut [Option<(FenceRef, bool)>], count: &mut usize, fence: FenceRef, scheduled: bool) -> Result<()> {
     for (held, only_scheduled) in list.iter_mut().flatten() {
         if held.ring() == fence.ring() {
-            if fence.seqno() >= held.seqno() {
-                *only_scheduled = if fence.seqno() == held.seqno() { *only_scheduled && scheduled } else { scheduled };
+            // Scheduling a newer job does not complete its predecessor.
+            *only_scheduled &= scheduled;
+            if fence.seqno() > held.seqno() {
                 *held = fence;
             }
-            return;
+            return Ok(());
         }
     }
 
-    if let Some(slot) = list.get_mut(*count) {
-        *slot = Some((fence, scheduled));
-        *count += 1;
-    }
+    let slot = list.get_mut(*count).ok_or(Error::Busy)?;
+    *slot = Some((fence, scheduled));
+    *count += 1;
+    Ok(())
 }
 
 /// The jobs of a submit once pushed: the leader's last fence (the user-visible handle),
@@ -955,6 +977,16 @@ pub fn push_submit_with_fences<B: ObjectBridge>(
     plan: &Plan,
     publish: &mut impl FnMut(u64, Usage),
 ) -> Result<Submitted> {
+    // A plan can outlive the lock while waiting on a fence. Never submit an
+    // IB from erased VRAM, even if the same context ID has since been reused.
+    if plan.vram_lost != ctx.counters.vram_lost
+        || ctx.generation(caller.file, parsed.ctx_id) != Some(plan.context_generation)
+    {
+        return Err(Error::Canceled);
+    }
+    if plan.gpu_reset != ctx.counters.gpu_reset {
+        ctx.check_submit(caller.file, parsed.ctx_id)?;
+    }
     if !s.accel_working {
         return Err(Error::Busy);
     }

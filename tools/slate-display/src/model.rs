@@ -54,13 +54,12 @@ impl Bridge {
         let installed = env::current_exe()?.with_file_name("backend.py");
         let path = env::var_os("SLATE_DISPLAY_BACKEND")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if installed.is_file() {
-                    installed
-                } else {
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("backend.py")
-                }
-            });
+            .or_else(|| installed.is_file().then_some(installed))
+            // cargo run supplies the source directory at runtime.
+            .or_else(|| {
+                env::var_os("CARGO_MANIFEST_DIR").map(|dir| PathBuf::from(dir).join("backend.py"))
+            })
+            .ok_or("Slate Display backend.py is missing. Please reinstall the package.")?;
         let mut child = Command::new("/usr/bin/python3")
             .arg(path)
             .stdin(Stdio::piped())

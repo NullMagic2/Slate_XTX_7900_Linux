@@ -248,6 +248,7 @@ pub fn run(
             }
         }
         if dirty {
+            app.flush_colors();
             let (image, targets) = draw(&app, view.density());
             hits = targets;
             let bg = image.pixels()[0];
@@ -324,7 +325,7 @@ pub fn run(
                                         (x - WIDTH / 2).abs() >= crate::project::SIZE[0] / 2
                                             || (y - HEIGHT / 2).abs() >= crate::project::SIZE[1] / 2
                                     }
-                                    Dialog::Displays | Dialog::Profiles => {
+                                    Dialog::Displays | Dialog::Profiles | Dialog::Icc => {
                                         !(246..744).contains(&x) || !(86..HEIGHT - 86).contains(&y)
                                     }
                                     Dialog::Save | Dialog::Delete(_) => {
@@ -381,7 +382,7 @@ pub fn run(
                 _ => (),
             }
         }
-        if Instant::now() >= next_refresh && app.remaining().is_none() && app.drag.is_none() {
+        if Instant::now() >= next_refresh && app.remaining().is_none() {
             dirty |= app.refresh_monitors();
             next_refresh = Instant::now() + Duration::from_secs(2);
         }

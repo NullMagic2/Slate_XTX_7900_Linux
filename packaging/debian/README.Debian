@@ -1,6 +1,19 @@
 Slate XTX 7900 on @TARGET@
 ==============================
 
+Slate Display
+-------------
+The driver package includes the Slate Display application. An upgrade
+replaces the earlier slate-display package. User presets and preferences
+stay in the user's configuration directory. Launch Slate Display from the
+app menu on GNOME or run slate-display. The panel uses Mutter and works on
+either boot entry. See /usr/share/doc/slate-display/README.md for details.
+
+Run slate-display-shortcut enable as your desktop user to assign Super+P.
+Before removing the driver package, run slate-display-shortcut disable to
+return the shortcut to GNOME. Screen layout previews revert after 30 seconds
+unless confirmed.
+
 Desktop boot
 ------------
 Connect your monitor directly to the RX 7900 XTX before restarting. On a
@@ -66,3 +79,11 @@ leave amdgpu's compute device in place, and run programs for the XTX through the
 slate-xtx-rocm launcher instead.
 
   sudo slate-xtx-rocm rocminfo
+
+Recovery diagnostics
+--------------------
+Read the previous boot with journalctl -k -b -1 -g 'slate_xtx_7900|Mode1'.
+On systemd, a udev event starts a short-lived helper for a Slate GPU dump.
+It keeps up to six snapshots (64 KiB each) in /var/log/slate-xtx-7900,
+readable only by root. These contain process IDs, addresses, ring commands
+and register state. Review before sharing. No data is uploaded.

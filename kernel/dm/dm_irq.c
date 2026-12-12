@@ -236,7 +236,9 @@ void slate_dm_hotplug_work(struct work_struct *work)
     }
 
     if (changed && dm->drm) {
+        mutex_lock(&dm->dc_lock);
         slate_dm_report_timings(dm);
+        mutex_unlock(&dm->dc_lock);
         drm_kms_helper_hotplug_event(dm->drm);
     }
 }

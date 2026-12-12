@@ -23,7 +23,8 @@ const PACKETS_PER_IB: u64 = 128;
 /// SDMA IBs end on an 8-dword boundary (sdma_v6_0_ring_pad_ib).
 const SDMA_IB_ALIGN_DW: usize = 8;
 /// Dwords staged before each write to VRAM.
-const STAGE_DW: usize = 64;
+// Two stack buffers share this bound. Four 1 GiB copy packets fit per batch.
+const STAGE_DW: usize = 32;
 
 /// What a copy-engine job does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

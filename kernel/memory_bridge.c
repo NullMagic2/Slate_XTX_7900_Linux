@@ -263,6 +263,13 @@ void slate_xtx_bridge_memory_work_cancel(u32 index)
         cancel_work_sync(&slate_xtx_memory_works[index].work);
 }
 
+int slate_xtx_bridge_memory_trylock(u32 index)
+{
+    if (index >= SLATE_XTX_MEMORY_LOCKS)
+        return -EINVAL;
+    return mutex_trylock(&slate_xtx_memory_locks[index]) ? 0 : -EBUSY;
+}
+
 int slate_xtx_bridge_memory_lock(u32 index)
 {
     if (index >= SLATE_XTX_MEMORY_LOCKS)

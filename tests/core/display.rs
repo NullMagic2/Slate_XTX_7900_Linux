@@ -949,3 +949,19 @@ fn soak_mode_changes_leave_no_dc_object_behind() {
 
     assert_eq!(live_count(OwnerKind::DcObject), live, "{changes} mode changes left references behind");
 }
+
+#[test]
+fn dp05_failed_freeze_still_thaws_on_reset_without_a_copy() {
+    let _counter = DC_COUNTER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut context = FakeDisplay::new();
+    let mut display = running(&mut context);
+    display.set_reset_mode(true);
+    context.fail = Some(DisplayOp::Freeze);
+    assert_eq!(display.suspend(&mut context), Err(Error::TimedOut));
+    // ResetBlocks clears reset_mode between halt and hardware reinitialization.
+    display.set_reset_mode(false);
+    context.fail = None;
+    display.resume(&mut context).unwrap();
+    assert_eq!(context.steps[2], (DisplayOp::Replay, 0));
+    assert_eq!(display.phase(), DisplayPhase::Running);
+}

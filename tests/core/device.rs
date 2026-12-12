@@ -627,8 +627,8 @@ impl ProbeBridge for FakeBridge {
             return Err(Error::OutOfMemory);
         }
 
-        // The first buffer probe asks for is the ATOM scratch area.
-        if self.buffers.is_empty() && self.fail_at == Some(ProbeStage::AtomScratch) {
+        let stage = if self.buffers.is_empty() { ProbeStage::AtomScratch } else { ProbeStage::AtomWorkspace };
+        if self.fail_at == Some(stage) {
             record("fail alloc".to_string());
             return Err(Error::OutOfMemory);
         }
@@ -731,6 +731,7 @@ fn failure_at_each_stage_undoes_only_earlier_stages() {
         ProbeStage::RegistersMapped,
         ProbeStage::VbiosLoaded,
         ProbeStage::AtomScratch,
+        ProbeStage::AtomWorkspace,
         ProbeStage::DoorbellsMapped,
         ProbeStage::VramMapped,
         ProbeStage::DrmRegistered,
@@ -779,6 +780,7 @@ fn bound_device_keeps_its_ip_map_and_releases_in_reverse_once() {
             format!("release dma_buffer {HOST_POOL_HANDLE}"),
             format!("release bar_mapping {VRAM_HANDLE}"),
             format!("release bar_mapping {DOORBELL_HANDLE}"),
+            format!("release kernel_buffer {}", FIRST_BUFFER_HANDLE + 1),
             format!("release kernel_buffer {FIRST_BUFFER_HANDLE}"),
             format!("release kernel_buffer {VBIOS_HANDLE}"),
             format!("release bar_mapping {BAR_HANDLE}"),
@@ -837,7 +839,7 @@ fn small_vram_bar_is_resized_before_it_is_mapped() {
 }
 
 #[test]
-fn unposted_card_is_posted_through_asic_init_and_the_workspace_is_freed() {
+fn unposted_card_runs_asic_init_and_keeps_workspace_until_remove() {
     let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     take_events();
     let mut bridge = FakeBridge::with_image(None);
@@ -859,8 +861,11 @@ fn unposted_card_is_posted_through_asic_init_and_the_workspace_is_freed() {
     assert!(bound.posted);
     assert_eq!(bridge.card.borrow()[&(REG_HELPER as u32)], HELPER_VALUE);
     let workspace = FIRST_BUFFER_HANDLE + 1;
-    assert!(events.contains(&format!("release kernel_buffer {workspace}")), "workspace pool must be freed");
+    assert!(!events.contains(&format!("release kernel_buffer {workspace}")));
     assert_no_live_owners_except_bound(&bound);
+    drop(bound);
+    assert!(take_events().contains(&format!("release kernel_buffer {workspace}")));
+    assert_no_live_owners();
 }
 
 #[test]
@@ -876,10 +881,10 @@ fn unposted_card_with_silent_psp_is_refused_and_unwound() {
     assert_no_live_owners();
 }
 
-/// A bound device holds exactly its seven probe objects.
+/// A bound device holds its firmware buffers until remove.
 fn assert_no_live_owners_except_bound(bound: &ProbedDevice) {
     assert!(bound.is_bound());
-    assert_eq!(live_count(OwnerKind::KernelBuffer), 2, "VBIOS copy and ATOM scratch only");
+    assert_eq!(live_count(OwnerKind::KernelBuffer), 3, "VBIOS copy, ATOM scratch and workspace");
 }
 
 fn bound_source(bridge: &mut FakeBridge) -> VbiosSource {
@@ -1533,10 +1538,16 @@ fn full_reset_halt_realign_and_reinit_bring_every_ring_back_on_the_model() {
     // every block back with queues restarting; every ring passes its tests.
     bridge.gpu.mes_frozen = false;
     bridge.gpu.hung.clear();
+    // The scratch bit can survive Mode1. Only a new ASIC_INIT writes REG_HELPER.
+    let psp = resolve(&bound.ip_map, MP0_SMN_C2PMSG_35, 0).unwrap();
+    bridge.card.borrow_mut().insert(psp, PSP_BOOTLOADER_READY);
+    let next = bridge.next_buffer;
     {
         let mut parts = recovery_parts(&mut bound).unwrap();
         parts.blocks.reinit(&mut bridge, parts.submit).unwrap();
     }
+    assert_eq!(bridge.card.borrow().get(&(REG_HELPER as u32)), Some(&HELPER_VALUE), "Mode1 requires ASIC_INIT");
+    assert_eq!(bridge.next_buffer, next, "no allocation during recovery");
     assert!(bound.ip_status[..7].iter().all(|status| status.hw), "every block back up");
     for id in 0..NUM_RINGS {
         assert_eq!(bound.submit.is_ready(id), id != RING_KIQ, "ring {id} ready after re-init");
@@ -1554,6 +1565,41 @@ fn full_reset_halt_realign_and_reinit_bring_every_ring_back_on_the_model() {
     assert!(fence_state(stuck.leader_dma.unwrap()).flatten().is_some());
     bound.sched.resume_all();
 
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
+}
+
+#[test]
+fn retained_card_skips_asic_init_on_normal_resume() {
+    use slate_xtx::device::probe::{resume_blocks, suspend_blocks};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+    let next = bridge.next_buffer;
+    suspend_blocks(&mut bridge, &mut bound).unwrap();
+    // The model retained scratch 7, and no new PSP bootloader handshake is available.
+    resume_blocks(&mut bridge, &mut bound).unwrap();
+    assert!(!bridge.card.borrow().contains_key(&(REG_HELPER as u32)));
+    assert_eq!(bridge.next_buffer, next);
+    assert!(bound.submit.accel_working);
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
+}
+
+#[test]
+fn failed_reset_post_stops_before_block_resume() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+    let mut parts = slate_xtx::device::probe::recovery_parts(&mut bound).unwrap();
+    parts.blocks.halt(&mut bridge, parts.submit).unwrap();
+    // Scratch still claims POST completed, but PSP is silent.
+    assert_eq!(parts.blocks.reinit(&mut bridge, parts.submit), Err(Error::TimedOut));
+    assert_eq!(parts.submit.ready, 0);
+    assert!(bound.ip_status.iter().all(|status| !status.hw));
     remove(&mut bridge, &mut bound);
     assert_no_live_owners();
 }
@@ -1750,6 +1796,10 @@ fn a_hung_gfx_job_on_the_model_is_reset_through_mes_and_the_innocent_job_runs_ag
     service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
     let job = bound.sched.oldest_inflight(&bound.submit, RING_GFX0).unwrap();
 
+    // Both hardware slots are occupied. This stale frame must never be replayed.
+    let queued =
+        submit_cs(&mut bridge, &mut bound, &guilty, guilty_ctx, &[gfx_ib], &[], vec![], &Prepared::default()).unwrap();
+
     let target = reserve_pages(DEFAULT_RESERVE_MB);
     let mut pool = EmergencyPool::new(vec![0u64; target as usize], target).unwrap();
     pool.refill(&(1..=target).collect::<Vec<u64>>());
@@ -1784,6 +1834,7 @@ fn a_hung_gfx_job_on_the_model_is_reset_through_mes_and_the_innocent_job_runs_ag
     assert_eq!(outcome, Ok(ResetOutcome::QueueReset { ring: Some(RING_GFX0), reemitted: 1 }));
     assert!(bridge.gpu.mes_frames[frames_before..].contains(&8), "MES got the queue reset frame");
     assert_eq!(fence_state(hung.leader_dma.unwrap()), Some(Some(Error::TimedOut.to_errno())));
+    assert_eq!(fence_state(queued.leader_dma.unwrap()), Some(Some(Error::Canceled.to_errno())));
     assert_eq!(ops.wedged.len(), 1);
     assert!(!ops.wedged[0].0, "a queue reset sends the wedged event with recovery NONE");
 
@@ -1794,6 +1845,16 @@ fn a_hung_gfx_job_on_the_model_is_reset_through_mes_and_the_innocent_job_runs_ag
     let device = &mut *bound;
     assert_ne!(device.contexts.query2(&device.sched, 1, guilty_ctx).unwrap() & QUERY2_FLAGS_GUILTY, 0);
     assert_eq!(device.contexts.query2(&device.sched, 2, innocent_ctx).unwrap() & QUERY2_FLAGS_GUILTY, 0);
+
+    // The client that owned the failed frame can submit fresh work on the same context.
+    let fresh =
+        submit_cs(&mut bridge, &mut bound, &guilty, guilty_ctx, &[gfx_ib], &[], vec![], &Prepared::default())
+            .expect("first recovered GFX timeout should leave the client able to render");
+    for _ in 0..3 {
+        service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    }
+    assert_eq!(fence_state(fresh.leader_dma.unwrap()), Some(Some(0)));
+    assert_eq!(fence_state(hung.leader_dma.unwrap()), Some(Some(Error::TimedOut.to_errno())));
 
     remove(&mut bridge, &mut bound);
     assert_no_live_owners();
@@ -2649,7 +2710,11 @@ fn soak_resets_leave_no_owner_behind() {
     let (mut bound, _) = recovery_device(&mut bridge);
     let bound_live = live_owners();
 
+    let psp = resolve(&bound.ip_map, MP0_SMN_C2PMSG_35, 0).unwrap();
+    bridge.card.borrow_mut().insert(psp, PSP_BOOTLOADER_READY);
+    let next = bridge.next_buffer;
     for reset in 0..resets {
+        bridge.card.borrow_mut().remove(&(REG_HELPER as u32));
         // Halt, realign every ring, re-init: the full reset's block cycle (RC08).
         let mut objects = bridge.objects();
         {
@@ -2668,10 +2733,126 @@ fn soak_resets_leave_no_owner_behind() {
             parts.sched.resume_all();
         }
         drop(objects);
+        assert_eq!(bridge.card.borrow().get(&(REG_HELPER as u32)), Some(&HELPER_VALUE));
+        assert_eq!(bridge.next_buffer, next);
         assert_eq!(live_owners(), bound_live, "reset {reset} changed the live owners");
     }
 
     remove(&mut bridge, &mut bound);
     drop(bound);
     assert_eq!(live_owners(), start, "remove after {resets} resets left owners behind");
+}
+
+#[test]
+fn delayed_graphics_submission_cannot_cross_vram_loss() {
+    use slate_xtx::device::probe::with_submission;
+    use slate_xtx::submit::cs::{self, CsBuffers, CsIb, CsParsed, Plan, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX, PRIORITY_NORMAL};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+    let caller = Caller { file: 1, may_raise_priority: false };
+    let id = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+    let mut ibs = [CsIb { flags: 0, va: 0x40_0000, bytes: 16, engine: (HW_IP_GFX, 0, 0) }];
+    let mut bufs = CsBuffers { ibs: &mut ibs, deps: &mut [], post: &mut [], foreign: &mut [], staged: &mut [] };
+    let parsed = CsParsed { ctx_id: id, num_ibs: 1, ..CsParsed::default() };
+    let prepared = Prepared::default();
+    let mut plan = Box::new(Plan::default());
+
+    with_submission(&mut bridge, &mut bound, |hw, s, sched, contexts, objects| {
+        cs::plan_submit(sched, contexts, objects, &caller, &parsed, &bufs, &prepared, &mut plan).unwrap();
+        let before = sched.jobs_in_use();
+        // A dependency wait releases the device lock between planning and fence publication.
+        contexts.record_reset(None, true, false);
+        let result = cs::push_submit(sched, contexts, s, hw, objects, &caller, &parsed, &mut bufs, &prepared, &plan);
+        assert_eq!(result.err(), Some(Error::Canceled));
+        assert_eq!(sched.jobs_in_use(), before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn delayed_graphics_submission_cannot_enter_recycled_context() {
+    use slate_xtx::device::probe::with_submission;
+    use slate_xtx::submit::cs::{self, CsBuffers, CsIb, CsParsed, Plan, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX, PRIORITY_NORMAL};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+    let caller = Caller { file: 1, may_raise_priority: false };
+    let id = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+    let mut ibs = [CsIb { flags: 0, va: 0x40_0000, bytes: 16, engine: (HW_IP_GFX, 0, 0) }];
+    let mut bufs = CsBuffers { ibs: &mut ibs, deps: &mut [], post: &mut [], foreign: &mut [], staged: &mut [] };
+    let parsed = CsParsed { ctx_id: id, num_ibs: 1, ..CsParsed::default() };
+    let prepared = Prepared::default();
+    let mut plan = Box::new(Plan::default());
+
+    with_submission(&mut bridge, &mut bound, |hw, s, sched, contexts, objects| {
+        cs::plan_submit(sched, contexts, objects, &caller, &parsed, &bufs, &prepared, &mut plan).unwrap();
+        let before = sched.jobs_in_use();
+        // A dependency wait releases the device lock between planning and fence publication.
+        contexts.free(sched, objects, caller.file, id, &mut |_| {}).unwrap();
+        assert_eq!(contexts.alloc(&caller, PRIORITY_NORMAL).unwrap(), id);
+        contexts.entity(sched, objects, caller.file, id, (HW_IP_GFX, 0, 0)).unwrap();
+        let result = cs::push_submit(sched, contexts, s, hw, objects, &caller, &parsed, &mut bufs, &prepared, &plan);
+        assert_eq!(result.err(), Some(Error::Canceled));
+        assert_eq!(sched.jobs_in_use(), before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn closing_context_keeps_newest_fence_pending_until_hardware_is_done() {
+    use slate_xtx::device::probe::{service_jobs, with_submission};
+    use slate_xtx::submit::cs::{CsIb, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX, PRIORITY_NORMAL};
+    use slate_xtx::submit::state::RING_GFX0;
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, va) = recovery_device(&mut bridge);
+    let caller = Caller { file: 1, may_raise_priority: false };
+    let id = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+    let ib = CsIb { flags: 0, va, bytes: 20, engine: (HW_IP_GFX, 0, 0) };
+    let mut push = |device: &mut ProbedDevice| {
+        submit_cs(&mut bridge, device, &caller, id, &[ib], &[], vec![], &Prepared::default()).unwrap()
+    };
+    let running = push(&mut bound);
+    bound.sched.pause_ring(RING_GFX0);
+    let queued = push(&mut bound);
+    with_submission(&mut bridge, &mut bound, |_, _, sched, contexts, objects| {
+        contexts.free(sched, objects, caller.file, id, &mut |_| {}).unwrap();
+        assert!(!sched.is_signaled(&running.leader.unwrap()));
+        assert!(!sched.is_signaled(&queued.leader.unwrap()), "the newest fence protects the older job too");
+    }).unwrap();
+    bound.sched.resume_ring(RING_GFX0);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    assert!(bound.sched.is_signaled(&running.leader.unwrap()));
+    assert!(bound.sched.is_signaled(&queued.leader.unwrap()));
+    assert_eq!(fence_state(queued.leader_dma.unwrap()), Some(Some(Error::Canceled.to_errno())));
+    assert_eq!(bound.sched.jobs_in_use(), 0);
+}
+
+#[test]
+fn dispatch_error_leaves_job_cancellable() {
+    use slate_xtx::device::probe::with_submission;
+    use slate_xtx::submit::{ib::JobDesc, sched::Priority, state::RING_GFX0};
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+    with_submission(&mut bridge, &mut bound, |hw, s, sched, _, objects| {
+        let entity = sched.create_entity(objects, Priority::Normal, 1 << RING_GFX0).unwrap();
+        let bad = JobDesc::default();
+        let fence = sched.push(objects, entity, &bad, None, &mut [], 0).unwrap();
+        assert_eq!(sched.run(hw, s, objects), Err(Error::InvalidArgument));
+        sched.kill_entity(objects, entity, &mut |_| {});
+        assert!(sched.is_signaled(&fence));
+        assert!(sched.destroy_entity(entity));
+        assert_eq!(sched.jobs_in_use(), 0);
+    }).unwrap();
 }

@@ -17,7 +17,7 @@ use crate::memory::gtt::Transfer;
 use crate::memory::manager::{MemoryManager, MemoryStorage, MOVE_IDLE_WAIT_MS};
 use crate::memory::vm::{GPU_PAGE_SHIFT, VA_HOLE_MASK};
 use crate::memory::vm_update::{VaOperation, VaRequest};
-use crate::memory::vram::VRAM_PAGE_SHIFT;
+use crate::memory::vram::{VM_RESERVED_VRAM, VRAM_PAGE_SHIFT};
 use crate::uapi::file::FileId;
 
 /// KFD allocations are page aligned (amdgpu_bo_create with PAGE_SIZE alignment).
@@ -244,10 +244,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// amdgpu_amdkfd_get_available_memory with Slate's reserve: free ordinary VRAM less
     /// the protection other clients have not used yet, plus the file's own reservation.
     pub fn kfd_available_vram(&self, file: FileId) -> u64 {
-        let (totals, own) = self.reserve_totals(Some(file));
-        let free = self.ordinary_free_pages() << VRAM_PAGE_SHIFT;
-
-        free.saturating_sub(totals.protected_unused.saturating_sub(own))
+        let free = self.ordinary_free_pages().saturating_sub(VM_RESERVED_VRAM >> VRAM_PAGE_SHIFT);
+        self.ledger.available_pages(self.client_of(file).ok(), free) << VRAM_PAGE_SHIFT
     }
 
     /// The VRAM KFD reports as the node's memory bank: all of it less what the ledger

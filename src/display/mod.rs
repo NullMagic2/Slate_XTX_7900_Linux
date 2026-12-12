@@ -499,11 +499,13 @@ impl<C: DisplayContext> IpBlock<C> for Display {
         if self.reset_mode {
             self.frozen = None;
 
+            // The bridge freezes commits before allocating its state copy.
+            // Even a failed copy needs Replay(0) to wake those waiters.
+            self.phase = DisplayPhase::Frozen;
             let handle = self.op(context, DisplayOp::Freeze, 0)?;
 
             self.frozen = Display::adopt(context, OwnerKind::DisplayState, handle);
             self.stats.freezes += 1;
-            self.phase = DisplayPhase::Frozen;
         } else {
             self.saved = None;
 
@@ -524,9 +526,8 @@ impl<C: DisplayContext> IpBlock<C> for Display {
             return Ok(());
         }
 
-        // What was kept decides: a frozen copy replays (DP05), a saved state restores
-        // (DP06); with neither, the manager restarts DC and detects again.
-        let result = if self.frozen.is_some() || (self.reset_mode && self.saved.is_none()) {
+        // The reset flag only covers halt. The phase survives through re-init.
+        let result = if self.phase == DisplayPhase::Frozen {
             let frozen = self.frozen.take();
             let handle = frozen.as_ref().map(BridgeObject::handle).unwrap_or(0);
             let result = self.op(context, DisplayOp::Replay, handle);

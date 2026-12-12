@@ -43,8 +43,7 @@ struct PowerSlot {
     runtime_suspended: AtomicBool,
     /// adev->in_s3 while system resume runs.
     resuming_s3: AtomicBool,
-    displays_connected: AtomicBool,
-    crtc_active: AtomicBool,
+    display_state: AtomicU32,
     user_queues: AtomicBool,
 }
 
@@ -64,8 +63,7 @@ static SLOTS: [PowerSlot; MAX_DEVICES] = [const {
         runpm_param: AtomicU32::new(0),
         runtime_suspended: AtomicBool::new(false),
         resuming_s3: AtomicBool::new(false),
-        displays_connected: AtomicBool::new(false),
-        crtc_active: AtomicBool::new(false),
+        display_state: AtomicU32::new(0),
         user_queues: AtomicBool::new(false),
     }
 }; MAX_DEVICES];
@@ -362,6 +360,11 @@ pub(crate) fn pm_suspend(cookie: u64, stop_blocks: impl FnOnce(&mut KernelProbe,
     match result {
         Ok(()) => 0,
         Err(error) => {
+            // The IP lifecycle rolls back its completed phases. PM skips
+            // our resume callback on failure, so unwind the queue phase here.
+            if let Err(resume) = crate::userq::resume(index, false) {
+                log(LOG_WARNING, format_args!("suspend queue rollback failed: {:?}", resume));
+            }
             log(LOG_WARNING, format_args!("suspend failed: {:?}", error));
             error.to_errno()
         }
@@ -407,24 +410,21 @@ pub(crate) fn pm_resume(cookie: u64, from_s3: bool) -> i32 {
 }
 
 /// What amdgpu_pmops_runtime_checks needs from display and user queues, as the display
-/// (M10) and user-queue (M12) code last reported it through report_runtime_facts.
+/// (M10) and user-queue (M12) code last reported it through report_display and report_user_queues.
 pub(crate) fn runtime_facts(index: usize) -> RunpmFacts {
     let slot = &SLOTS[index];
+    let display = slot.display_state.load(Ordering::Acquire);
     RunpmFacts {
-        displays_connected: slot.displays_connected.load(Ordering::Acquire),
-        crtc_active: slot.crtc_active.load(Ordering::Acquire),
+        displays_connected: display & 1 != 0,
+        crtc_active: display & 2 != 0,
         user_queues: slot.user_queues.load(Ordering::Acquire),
     }
 }
 
-/// For display and user queues: connector status, active CRTCs and live user queues,
-/// which keep runtime PM from suspending (amdgpu_runtime_idle_check_display, _userq).
-pub fn report_runtime_facts(index: usize, facts: RunpmFacts) {
-    if let Some(slot) = SLOTS.get(index) {
-        slot.displays_connected.store(facts.displays_connected, Ordering::Release);
-        slot.crtc_active.store(facts.crtc_active, Ordering::Release);
-        slot.user_queues.store(facts.user_queues, Ordering::Release);
-    }
+/// Publish both display blockers together. A display refresh must never write
+/// back a stale copy of the independently updated user-queue blocker.
+pub fn report_display(index: usize, connected: bool, active: bool) {
+    SLOTS[index].display_state.store(u32::from(connected) | (u32::from(active) << 1), Ordering::Release);
 }
 
 /// The user-queue part of the runtime PM facts alone (M12): a mapped user queue keeps

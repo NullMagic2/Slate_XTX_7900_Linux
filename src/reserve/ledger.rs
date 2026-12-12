@@ -376,6 +376,13 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
         free.saturating_sub(self.unused_protection(None, false).0)
     }
 
+    /// Maximum single allocation under the same limits enforced by may_place.
+    /// Own protection is only the still-unused portion of this client's grant.
+    pub(crate) fn available_pages(&self, id: Option<ClientId>, free: u64) -> u64 {
+        let (unused, own) = self.unused_protection(id, false);
+        if free < unused { 0 } else { free - unused + own }
+    }
+
     /// May a buffer of client id take pages of VRAM when free_pages are free? Other
     /// clients' unused protection is off limits; the client's own is not.
     pub fn may_place(&self, id: Option<ClientId>, shared: bool, pages: u64, free_pages: u64) -> bool {

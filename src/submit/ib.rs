@@ -41,6 +41,7 @@ struct PoolEntry {
     size: u64,
     ring: u32,
     seq: u32,
+    submitted: bool,
     freed: bool,
 }
 
@@ -71,7 +72,7 @@ impl IbPool {
         gpu: 0,
         head: 0,
         tail: 0,
-        entries: [PoolEntry { offset: 0, size: 0, ring: 0, seq: 0, freed: false }; POOL_ENTRIES],
+        entries: [PoolEntry { offset: 0, size: 0, ring: 0, seq: 0, submitted: false, freed: false }; POOL_ENTRIES],
         first: 0,
         count: 0,
     };
@@ -90,7 +91,7 @@ impl IbPool {
     fn reclaim(&mut self, last_seq: &impl Fn(u32) -> u32) {
         while self.count > 0 {
             let entry = self.entries[self.first];
-            if !entry.freed && (entry.seq == 0 || !seq_passed(last_seq(entry.ring), entry.seq)) {
+            if !entry.freed && (!entry.submitted || !seq_passed(last_seq(entry.ring), entry.seq)) {
                 break;
             }
 
@@ -110,7 +111,12 @@ impl IbPool {
         self.reclaim(&last_seq);
         let size = (size_dw as u64 * 4).next_multiple_of(IB_ALIGN);
 
-        if size > IB_POOL_BYTES || self.count == POOL_ENTRIES {
+        if size == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        // After wrapping, tail == head with live entries means full. Treating
+        // the high region as free would overwrite the oldest in-flight IB.
+        if size > IB_POOL_BYTES || self.count == POOL_ENTRIES || (self.count != 0 && self.tail == self.head) {
             return Err(Error::Busy);
         }
 
@@ -127,7 +133,7 @@ impl IbPool {
         }
 
         let slot = (self.first + self.count) % POOL_ENTRIES;
-        self.entries[slot] = PoolEntry { offset, size, ring: 0, seq: 0, freed: false };
+        self.entries[slot] = PoolEntry { offset, size, ring: 0, seq: 0, submitted: false, freed: false };
         self.count += 1;
         self.tail = offset + size;
 
@@ -138,6 +144,8 @@ impl IbPool {
     pub fn retire(&mut self, ib: &IbAlloc, ring: u32, seq: u32) {
         self.entries[ib.slot].ring = ring;
         self.entries[ib.slot].seq = seq;
+        // Hardware sequences wrap through zero.
+        self.entries[ib.slot].submitted = true;
     }
 
     /// amdgpu_ib_free without a fence: a piece whose job never ran (cancelled, or a

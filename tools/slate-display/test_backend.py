@@ -81,6 +81,55 @@ class DisplayTests(unittest.TestCase):
         restarted.confirm()
         self.assertEqual(self.display.rgb, BASE)
 
+    def test_live_edits_are_absolute_and_reset_is_immediate(self):
+        self.b.apply("one", WARM)
+        cooler = dict(WARM, blue=99)
+        self.b.apply("one", cooler)
+        self.assertEqual(self.display.rgb, curves(BASE, cooler))
+        self.b.confirm()
+        self.b.apply("one", WARM)
+        self.b.revert()
+        self.assertEqual(self.display.rgb, curves(BASE, cooler))
+        self.b.request({"op": "reset", "id": "one"})
+        self.assertEqual(self.display.rgb, BASE)
+        self.assertIsNone(self.b.pending)
+
+    def test_external_takeover_is_reported_to_ui(self):
+        self.display.changed = lambda: False
+        self.b.apply("one", WARM)
+        self.assertFalse(self.b.request({"op": "changed"}))
+        self.display.rgb = BASE
+        self.assertTrue(self.b.request({"op": "changed"}))
+        self.b.revert()
+        self.assertEqual(self.display.rgb, BASE)
+
+    def test_icc_preview_removes_only_its_own_assignments(self):
+        from icc import Profiles
+        profiles = Profiles.__new__(Profiles)
+        profiles.active = profiles.original = "factory"
+        profiles.titles = {"factory", "existing", "added"}
+        profiles.added = set()
+        paths = ["factory", "existing"]
+        profiles.attached = lambda: paths
+        def change(method, signature, *args):
+            path = args[-1]
+            if method == "AddProfile":
+                paths.append(path)
+            else:
+                paths.remove(path)
+                if method == "MakeProfileDefault":
+                    paths.insert(0, path)
+        profiles.change = change
+        profiles.select("added")
+        profiles.finish(False)
+        self.assertEqual(paths, ["factory", "existing"])
+        profiles.select("added")
+        profiles.finish(True)
+        self.assertEqual(paths, ["added", "factory", "existing"])
+        paths.reverse()
+        with self.assertRaises(RuntimeError):
+            profiles.finish(False)
+
     def test_external_change_wins(self):
         self.b.apply("one", WARM)
         other = curves(BASE, dict(DEFAULTS, contrast=115))

@@ -134,6 +134,7 @@ pub struct Caller {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Context {
     in_use: bool,
+    generation: u64,
     file: FileId,
     id: u32,
     init_priority: i32,
@@ -148,8 +149,12 @@ struct Context {
     stable_pstate: u32,
     /// A preamble IB was seen in an earlier submit (ctx->preamble_presented).
     preamble_presented: bool,
-    /// True once this context caused a GPU hang (RC12); new submissions are rejected.
-    guilty: bool,
+    /// Whether to reject new work. Hang history survives a successful GFX recovery.
+    blocked: bool,
+    /// Earliest time another isolated GFX stall may recover on this context.
+    gfx_retry_after_ms: u64,
+    /// One short burst may recover before a full interval of healthy work.
+    gfx_burst_used: bool,
     /// Number of hangs attributed to this context, reported by QUERY_STATE.
     hangs: u32,
     /// Most recent reset classification for this context (GUILTY/INNOCENT/UNKNOWN).
@@ -160,6 +165,7 @@ struct Context {
 
 const EMPTY_CONTEXT: Context = Context {
     in_use: false,
+    generation: 0,
     file: 0,
     id: 0,
     init_priority: 0,
@@ -172,7 +178,9 @@ const EMPTY_CONTEXT: Context = Context {
     ras_ue: 0,
     stable_pstate: 0,
     preamble_presented: false,
-    guilty: false,
+    blocked: false,
+    gfx_retry_after_ms: 0,
+    gfx_burst_used: false,
     hangs: 0,
     last_reset_status: NO_RESET,
     owner_pid: 0,
@@ -192,12 +200,14 @@ impl StablePstate for NoPstate {}
 /// Every context of a device.
 #[derive(Debug)]
 pub struct ContextManager {
+    generation: u64,
     contexts: [Context; MAX_CONTEXTS],
     pub counters: DeviceCounters,
 }
 
 impl ContextManager {
     pub const EMPTY: ContextManager = ContextManager {
+        generation: 0,
         contexts: [EMPTY_CONTEXT; MAX_CONTEXTS],
         counters: DeviceCounters { gpu_reset: 0, vram_lost: 0, in_reset: false, ras_ce: 0, ras_ue: 0 },
     };
@@ -216,6 +226,11 @@ impl ContextManager {
 
     /// amdgpu_ctx_alloc: ids per file start at 1 (XA_FLAGS_ALLOC1).
     pub fn alloc(&mut self, caller: &Caller, priority: i32) -> Result<u32> {
+        // The reset can start after the ioctl entry check. Do not hand out
+        // a post-reset context before its mappings are ready.
+        if self.counters.in_reset {
+            return Err(Error::Again);
+        }
         if priority > PRIORITY_NORMAL && !caller.may_raise_priority {
             return Err(Error::PermissionDenied);
         }
@@ -223,7 +238,9 @@ impl ContextManager {
         let slot = self.contexts.iter().position(|ctx| !ctx.in_use).ok_or(Error::OutOfMemory)?;
         let id = (1..=u32::MAX).find(|id| self.find(caller.file, *id).is_none()).ok_or(Error::OutOfMemory)?;
 
+        self.generation = self.generation.wrapping_add(1);
         self.contexts[slot] = Context {
+            generation: self.generation,
             in_use: true,
             file: caller.file,
             id,
@@ -352,7 +369,7 @@ impl ContextManager {
             ctx.ras_ue = counters.ras_ue;
         }
         let ctx = &self.contexts[slot];
-        let guilty = ctx.guilty
+        let guilty = ctx.hangs != 0
             || ctx
                 .entities
                 .iter()
@@ -394,12 +411,16 @@ impl ContextManager {
         }
     }
 
-    /// amdgpu_cs_parser_init and pass1: the context exists, is not guilty of a hang,
-    /// and lived through no VRAM loss (ECANCELED otherwise, so Mesa recreates it).
+    /// Numeric context IDs and scheduler slots can both be recycled during a CPU wait.
+    pub(super) fn generation(&self, file: FileId, id: u32) -> Option<u64> {
+        self.find(file, id).map(|slot| self.contexts[slot].generation)
+    }
+
+    /// Reject blocked contexts and contexts from before a VRAM loss.
     pub fn check_submit(&self, file: FileId, id: u32) -> Result<()> {
         let slot = self.find(file, id).ok_or(Error::InvalidArgument)?;
 
-        if self.contexts[slot].guilty || self.contexts[slot].vram_lost != self.counters.vram_lost {
+        if self.contexts[slot].blocked || self.contexts[slot].vram_lost != self.counters.vram_lost {
             return Err(Error::Canceled);
         }
         Ok(())
@@ -419,6 +440,39 @@ impl ContextManager {
             .find(|ctx| ctx.in_use && ctx.entities.iter().flatten().flatten().any(|owned| *owned as usize == entity))
             .map(|ctx| ctx.owner_pid)
             .unwrap_or(0)
+    }
+
+    fn gfx_owner(&self, entity: usize) -> Option<usize> {
+        self.contexts.iter().position(|ctx| {
+            ctx.in_use && ctx.entities[HW_IP_GFX as usize].iter().flatten().any(|&id| id as usize == entity)
+        })
+    }
+
+    /// Check before record_reset blocks the owner. A previous fatal reset must
+    /// stay fatal, even if a different engine on that context was at fault.
+    pub(crate) fn can_resume_gfx(&self, sched: &Scheduler, entity: usize, now_ms: u64) -> bool {
+        self.gfx_owner(entity).is_some_and(|index| {
+            let ctx = &self.contexts[index];
+            let (progress, sustained) = sched.gfx_progress(entity);
+            !ctx.blocked
+                && ctx.vram_lost == self.counters.vram_lost
+                && (now_ms >= ctx.gfx_retry_after_ms || sustained || (progress && !ctx.gfx_burst_used))
+        })
+    }
+
+    /// Permit fresh work after the reset and ring test. Keep failed fences and
+    /// reset reports intact. Bound retries without a lifetime ban for rare stalls.
+    pub(crate) fn resume_gfx_context(&mut self, sched: &mut Scheduler, entity: usize, now_ms: u64) {
+        const RETRY_INTERVAL_MS: u64 = 60_000;
+        let Some(index) = self.gfx_owner(entity) else { return };
+        let (_, sustained) = sched.gfx_progress(entity);
+        if sched.reopen_gfx_entity(entity) {
+            let ctx = &mut self.contexts[index];
+            ctx.gfx_burst_used = now_ms < ctx.gfx_retry_after_ms && !sustained;
+            ctx.blocked = false;
+            ctx.preamble_presented = false;
+            ctx.gfx_retry_after_ms = now_ms.saturating_add(RETRY_INTERVAL_MS);
+        }
     }
 
     /// Records a completed reset: bumps counters and marks the guilty context vs
@@ -441,7 +495,7 @@ impl ContextManager {
             });
 
             if owns_guilty {
-                ctx.guilty = true;
+                ctx.blocked = true;
                 ctx.hangs = ctx.hangs.saturating_add(1);
                 ctx.last_reset_status = GUILTY_RESET;
             } else if guilty_entity.is_some() {

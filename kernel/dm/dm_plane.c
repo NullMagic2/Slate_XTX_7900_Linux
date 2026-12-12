@@ -333,7 +333,13 @@ static int slate_dm_prepare_fb(struct drm_plane *plane, struct drm_plane_state *
     state->address = dm->setup.fb_start + offset;
     state->pinned = true;
 
-    return drm_gem_plane_helper_prepare_fb(plane, new_state);
+    error = drm_gem_plane_helper_prepare_fb(plane, new_state);
+    if (error) {
+        /* DRM cleans up earlier planes only when prepare_fb fails here. */
+        slate_xtx_scanout_unpin(object);
+        state->pinned = false;
+    }
+    return error;
 }
 
 static void slate_dm_cleanup_fb(struct drm_plane *plane, struct drm_plane_state *old_state)

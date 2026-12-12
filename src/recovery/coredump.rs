@@ -21,13 +21,15 @@ pub fn compute_ib_registers(
 ) -> crate::error::Result<[u32; 5]> {
     let previous = hw.read(gc::GRBM_GFX_CNTL)?;
     crate::ip::soc21::grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
-    let snapshot = (|| Ok([
-        hw.read(gc::CP_HQD_IB_BASE_ADDR)?,
-        hw.read(gc::CP_HQD_IB_BASE_ADDR_HI)?,
-        hw.read(gc::CP_HQD_IB_RPTR)?,
-        hw.read(gc::CP_HQD_IB_CONTROL)?,
-        hw.read(gc::CP_HQD_VMID)?,
-    ]))();
+    let snapshot = (|| {
+        Ok([
+            hw.read(gc::CP_HQD_IB_BASE_ADDR)?,
+            hw.read(gc::CP_HQD_IB_BASE_ADDR_HI)?,
+            hw.read(gc::CP_HQD_IB_RPTR)?,
+            hw.read(gc::CP_HQD_IB_CONTROL)?,
+            hw.read(gc::CP_HQD_VMID)?,
+        ])
+    })();
     hw.write(gc::GRBM_GFX_CNTL, previous)?;
     snapshot
 }
@@ -72,7 +74,7 @@ pub fn gfx_ib_registers(
 pub const COREDUMP_MAX_BYTES: usize = super::budget::COREDUMP_BUDGET_PAGES * 4096;
 
 /// Ring buffer dwords sampled around rptr/wptr per snapshot.
-const RING_DUMP_DWORDS: u32 = 32;
+const RING_DUMP_DWORDS: u32 = 128;
 
 /// Tracks duplicate suppression and telemetry for devcoredump captures (RC02).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -162,11 +164,7 @@ pub fn capture_snapshot<H: Hardware + GpuMemory + ?Sized>(
     let _ = writeln!(writer, "trigger: {}", header.trigger);
     let _ = writeln!(writer, "timestamp_ms: {}", header.timestamp_ms);
     let _ = writeln!(writer, "guilty_pid: {}", header.guilty_pid);
-    let _ = writeln!(
-        writer,
-        "counters: gpu_reset={} vram_lost={}",
-        header.gpu_reset_count, header.vram_lost_count
-    );
+    let _ = writeln!(writer, "counters: gpu_reset={} vram_lost={}", header.gpu_reset_count, header.vram_lost_count);
 
     if let Some(ring_id) = header.ring_id {
         write_ring_section(&mut writer, hw, s, ring_id);
@@ -205,14 +203,8 @@ fn write_ring_section<H: Hardware + GpuMemory + ?Sized>(
     let wptr = ring.wptr;
     let _ = writeln!(out, "\n[ring]");
     let _ = writeln!(out, "id: {} name: {} type: {:?}", ring_id, ring.name, ring.funcs.ring_type);
-    let _ = writeln!(
-        out,
-        "wptr: {:#x} rptr: {:#x} size: {} ready: {}",
-        wptr,
-        rptr,
-        ring.ring_size,
-        s.is_ready(ring_id)
-    );
+    let _ =
+        writeln!(out, "wptr: {:#x} rptr: {:#x} size: {} ready: {}", wptr, rptr, ring.ring_size, s.is_ready(ring_id));
     let _ = writeln!(
         out,
         "fence: sync_seq={} last_seq={} observed_seq={} pending={}",
@@ -227,8 +219,10 @@ fn write_ring_section<H: Hardware + GpuMemory + ?Sized>(
     }
 
     let _ = writeln!(out, "dwords:");
+    // A stopped consumer may be waiting for the previous frame's fence.
+    // Include the producer side of the read pointer, including across wrap.
     let count = RING_DUMP_DWORDS.min(ring.buf_mask + 1);
-    let start = rptr & ring.buf_mask;
+    let start = rptr.wrapping_sub(count / 2) & ring.buf_mask;
     for step in 0..count {
         let index = (start + step) & ring.buf_mask;
         let word = read_vram32(hw, ring.vram_offset + index as u64 * 4).unwrap_or(0);
@@ -255,6 +249,10 @@ fn write_registers_section<H: Hardware + ?Sized>(out: &mut BoundedWriter<'_>, hw
 
     let _ = writeln!(out, "\n[registers]");
     for (name, reg) in regs {
+        // Match the GFXHUB interrupt handler's fast-GRBM dummy read.
+        if reg == gc::GCVM_L2_PROTECTION_FAULT_STATUS {
+            let _ = hw.read(reg);
+        }
         match hw.read(reg) {
             Ok(value) => {
                 let _ = writeln!(out, "{}: {:#010x}", name, value);
@@ -264,4 +262,38 @@ fn write_registers_section<H: Hardware + ?Sized>(out: &mut BoundedWriter<'_>, hw
             }
         }
     }
+}
+
+/// Inspect only PM4 packet boundaries, never payloads or nested pointers.
+/// Limit CPU reads even for a corrupt or very large indirect buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PacketWalk {
+    Complete(u32),
+    Limit(u32),
+    UnexpectedType { dw: u32, kind: u32 },
+    Truncated { dw: u32, opcode: u32, words: u32 },
+}
+
+pub fn inspect_pm4(
+    length_dw: u32,
+    mut read: impl FnMut(u32) -> crate::error::Result<u32>,
+) -> crate::error::Result<PacketWalk> {
+    let mut offset = 0;
+    for count in 0..256 {
+        if offset == length_dw {
+            return Ok(PacketWalk::Complete(count));
+        }
+        let header = read(offset)?;
+        let words = match header >> 30 {
+            2 => 1,
+            3 if header == crate::ip::pm4::RING_NOP => 1,
+            3 => 2 + ((header >> 16) & 0x3fff),
+            kind => return Ok(PacketWalk::UnexpectedType { dw: offset, kind }),
+        };
+        if words > length_dw - offset {
+            return Ok(PacketWalk::Truncated { dw: offset, opcode: (header >> 8) & 255, words });
+        }
+        offset += words;
+    }
+    Ok(if offset == length_dw { PacketWalk::Complete(256) } else { PacketWalk::Limit(offset) })
 }

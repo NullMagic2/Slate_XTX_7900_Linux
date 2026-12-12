@@ -193,6 +193,8 @@ pub enum ResetOutcome {
 
 /// Hardware, bridge and IP lifecycle operations the recovery ladder drives.
 pub trait RecoveryOps: Mode1Bridge {
+    /// Emit live breadcrumbs before a potentially blocking recovery step.
+    fn trace(&mut self, _message: core::fmt::Arguments<'_>) {}
     /// Monotonic clock in milliseconds, used for the RC14 hard recovery deadline.
     fn now_ms(&mut self) -> u64;
     /// Firmware gate inputs (ME/PFP/MEC/MES versions) for FW06 per-queue reset checks.
@@ -455,6 +457,17 @@ where
     // RC02: capture devcoredump before any reset mutates hardware state.
     capture_coredump_from_reserve(recovery, hw, s, contexts, ops, &source, start_ms, guilty_pid);
 
+    // Capture eligibility before the reset consumes the job. CP faults, VM
+    // faults and non-graphics resets retain their normal cancellation policy.
+    let resume_gfx = match source {
+        ResetSource::JobTimeout { ring: RING_GFX0, slot, entity, hw_seq, is_kernel: false }
+            if sched.clean_gfx_timeout(slot, entity, hw_seq) && contexts.can_resume_gfx(sched, entity, start_ms) =>
+        {
+            Some(entity)
+        }
+        _ => None,
+    };
+
     // Attempt per-queue reset for job timeouts, CP faults with a known ring, or video.
     let queue_attempt = match source {
         ResetSource::JobTimeout { ring, slot, entity, is_kernel, .. } => try_queue_reset(
@@ -500,6 +513,9 @@ where
     };
 
     if let Some(Ok(outcome)) = queue_attempt {
+        if let Some(entity) = resume_gfx {
+            contexts.resume_gfx_context(sched, entity, ops.now_ms());
+        }
         recovery.in_progress = false;
         recovery.state = ResetState::Idle;
         recovery.mes_health_cached = None;
@@ -593,6 +609,7 @@ where
 
     let ring_type = s.ring(ring_id)?.funcs.ring_type;
 
+    ops.trace(format_args!("ring {} queue reset candidate {:?}", ring_id, ring_type));
     // VCN and JPEG reset their own ring without MES (RC06).
     if let Some((kind, instance)) = video_ring_kind(ring_id) {
         sched.pause_ring(ring_id);
@@ -617,6 +634,7 @@ where
     if matches!(ring_type, RingType::Gfx | RingType::Compute)
         && !gates::is_open(GateId::PerQueueReset, &ops.gate_inputs())
     {
+        ops.trace(format_args!("queue reset unavailable: firmware gate"));
         return None;
     }
 
@@ -627,6 +645,7 @@ where
 
     // RC07: probe MES with a short deadline first; an unresponsive MES skips straight to Mode1.
     if !recovery.check_mes_health(hw, s) {
+        ops.trace(format_args!("queue reset unavailable: MES health check failed"));
         return None;
     }
 
@@ -684,6 +703,7 @@ where
     B: ObjectBridge,
     O: RecoveryOps,
 {
+    ops.trace(format_args!("ring {} queue reset result {:?}", ring_id, reset_res));
     if reset_res.is_err() {
         sched.resume_ring(ring_id);
         return None;
@@ -692,7 +712,8 @@ where
     let now_ms = ops.now_ms();
     let reemitted = match sched.recover_ring_after_queue_reset(hw, s, objects, ring_id, guilty_slot, now_ms, done) {
         Ok(count) => count,
-        Err(_) => {
+        Err(error) => {
+            ops.trace(format_args!("ring {} job replay failed {:?}", ring_id, error));
             sched.resume_ring(ring_id);
             return None;
         }
@@ -795,6 +816,7 @@ where
         return Some(Err(Error::NotSupported));
     }
     if !recovery.check_mes_health(hw, s) {
+        ops.trace(format_args!("queue reset unavailable: MES health check failed"));
         return None;
     }
 
@@ -950,6 +972,7 @@ where
     O: RecoveryOps,
 {
     let check_deadline = |ops: &mut O, state: ResetState| -> core::result::Result<(), (ResetState, Error)> {
+        ops.trace(format_args!("Mode1 stage {:?}", state));
         if ops.now_ms() >= deadline {
             Err((state, Error::TimedOut))
         } else {

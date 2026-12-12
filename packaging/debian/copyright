@@ -10,3 +10,9 @@ Copyright: Advanced Micro Devices, Inc. and the Linux kernel contributors
 License: MIT
  Vendored from the Linux kernel's amdgpu display core and UAPI headers; see the
  notice at the top of each file.
+
+Files: tools/slate-display/*
+Copyright: 2026 Slate XTX 7900 contributors
+License: GPL-2.0-only
+ See /usr/share/doc/slate-display/copyright for attribution, flag artwork
+ and HexTk notices. The same directory contains source and dependency licenses.

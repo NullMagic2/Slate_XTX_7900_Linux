@@ -12,6 +12,7 @@ pub enum Action {
     Compare,
     Split,
     Profiles,
+    Icc,
     Save,
     Slider(usize),
     Reset,
@@ -27,13 +28,14 @@ pub enum Action {
 pub enum Dialog {
     Project,
     ProjectConfirm(Instant, usize),
+    MonitorConfirm(Instant, usize),
     Languages,
     Main,
     Displays,
     Profiles,
+    Icc,
     Save,
     Delete(usize),
-    Confirm(Instant),
 }
 pub struct App {
     pub standalone: bool,
@@ -44,6 +46,10 @@ pub struct App {
     pub selected: usize,
     pub values: Settings,
     pub current: Settings,
+    pub icc: Vec<(String, String)>,
+    pub icc_index: usize,
+    original_icc: usize,
+    live: Option<(Settings, usize)>,
     pub compare: bool,
     pub split: i32,
     pub profiles: Profiles,
@@ -70,6 +76,10 @@ impl App {
             selected: 0,
             values: DEFAULTS,
             current: DEFAULTS,
+            icc: vec![],
+            icc_index: 0,
+            original_icc: 0,
+            live: None,
             compare: false,
             split: 227,
             profile_issue: profiles.is_err(),
@@ -106,6 +116,7 @@ impl App {
         self.select(index)
     }
     fn project_menu(&mut self) -> Result<(), Failure> {
+        self.rollback()?;
         self.show(Dialog::Project);
         self.layout = Default::default();
         self.layout = crate::project::Layout::parse(self.bridge.request(json!({"op":"layout"}))?)?;
@@ -122,15 +133,44 @@ impl App {
         Ok(())
     }
 
-    fn refresh_preserving_edits(&mut self) -> Result<(), Failure> {
-        let old = self.display().map(|d| d.id.clone());
-        let draft = self.values;
-        let dirty = draft != self.current;
-        self.refresh()?;
-        if dirty && self.display().map(|d| &d.id) == old.as_ref() {
-            self.values = draft;
+    fn rollback(&mut self) -> Result<(), Failure> {
+        self.drag = None;
+        self.values = self.current;
+        self.icc_index = self.original_icc;
+        if self.live.take().is_some() {
+            self.bridge.request(json!({"op":"revert"}))?;
         }
         Ok(())
+    }
+
+    fn update_colors(&mut self) -> Result<(), Failure> {
+        let draft = (self.values, self.icc_index);
+        if self.live.unwrap_or((self.current, self.original_icc)) == draft {
+            return Ok(());
+        }
+        if draft == (self.current, self.original_icc) {
+            let drag = self.drag;
+            self.rollback()?;
+            self.drag = drag;
+            return Ok(());
+        }
+        let device = self.display().ok_or("No display selected")?;
+        if !device.reason.is_empty() {
+            return Err(device.reason.clone().into());
+        }
+        self.bridge
+            .request(json!({"op":"apply","settings":settings_json(self.values),
+            "profile":self.icc.get(self.icc_index).map(|entry| &entry.0),"id":device.id}))?;
+        self.live = Some(draft);
+        Ok(())
+    }
+
+    pub fn flush_colors(&mut self) {
+        if let Err(e) = self.update_colors() {
+            let _ = self.rollback();
+            let _ = self.refresh();
+            self.warning = e.to_string();
+        }
     }
 
     pub fn refresh_monitors(&mut self) -> bool {
@@ -144,7 +184,11 @@ impl App {
             self.activate(Action::Detect);
             return true;
         }
-        if let Err(e) = self.refresh_preserving_edits() {
+        let _ = self.rollback();
+        if self.dialog == Dialog::Icc {
+            self.show(Dialog::Main);
+        }
+        if let Err(e) = self.refresh() {
             self.warning = e.to_string();
         } else {
             self.warning.clear();
@@ -157,6 +201,10 @@ impl App {
         true
     }
     fn select(&mut self, index: usize) -> Result<(), Failure> {
+        self.rollback()?;
+        self.icc.clear();
+        self.icc_index = 0;
+        self.original_icc = 0;
         self.selected = index;
         self.current = DEFAULTS;
         self.values = DEFAULTS;
@@ -168,6 +216,16 @@ impl App {
         if device.reason.is_empty() {
             match self.bridge.current(&device.id) {
                 Ok(s) => {
+                    if let Ok(data) = self.bridge.request(json!({"op":"icc","id":device.id})) {
+                        self.icc =
+                            serde_json::from_value(data["items"].clone()).unwrap_or_default();
+                        self.icc_index = self
+                            .icc
+                            .iter()
+                            .position(|entry| data["active"] == entry.0)
+                            .unwrap_or(0);
+                        self.original_icc = self.icc_index;
+                    }
                     self.current = s;
                     self.values = s;
                 }
@@ -209,7 +267,7 @@ impl App {
         self.note.clear();
     }
     pub fn remaining(&self) -> Option<u64> {
-        if let Dialog::Confirm(deadline) | Dialog::ProjectConfirm(deadline, _) = self.dialog {
+        if let Dialog::ProjectConfirm(deadline, _) | Dialog::MonitorConfirm(deadline, _) = self.dialog {
             Some(
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -242,7 +300,7 @@ impl App {
                 }
                 self.bridge.request(self.layout.choices[i].request())?;
                 self.show(Dialog::ProjectConfirm(
-                    Instant::now() + Duration::from_secs(15),
+                    Instant::now() + Duration::from_secs(crate::project::CONFIRM_SECONDS),
                     i,
                 ));
                 self.focus = Some(Cancel);
@@ -258,7 +316,7 @@ impl App {
                 }
                 self.show(Dialog::Main);
                 if !self.standalone {
-                    self.refresh_preserving_edits()?;
+                    self.refresh()?;
                     self.note = if keep {
                         "Display settings applied"
                     } else {
@@ -270,23 +328,17 @@ impl App {
             (Dialog::Project, Cancel) => {
                 self.show(Dialog::Main);
                 if !self.standalone {
-                    self.refresh_preserving_edits()?;
+                    self.refresh()?;
                 }
             }
-            (Dialog::Confirm(_), Commit | Cancel) => {
+            (Dialog::MonitorConfirm(_, previous), Commit | Cancel) => {
                 let keep = a == Commit && self.remaining() != Some(0);
-                let result = self
-                    .bridge
-                    .request(json!({"op":if keep{"confirm"}else{"revert"}}));
                 self.show(Dialog::Main);
-                if keep && result.is_ok() {
-                    self.current = self.values;
-                    self.note = "Display settings applied".into()
-                } else {
-                    self.values = self.current;
-                    self.note = "Previous settings restored".into()
+                // Resolve by the old device ID in refresh, even after a hotplug.
+                if !keep {
+                    self.selected = previous;
                 }
-                result?;
+                self.refresh()?;
             }
             (_, Cancel) => {
                 self.show(Dialog::Main);
@@ -308,18 +360,33 @@ impl App {
                 self.ui.save()?;
             }
             (Dialog::Main, Display) | (Dialog::Displays, Detect) => {
-                self.refresh_preserving_edits()?;
+                if self.live.is_none() || a == Detect {
+                    self.rollback()?;
+                    self.refresh()?;
+                }
                 self.show(Dialog::Displays)
             }
             (Dialog::Main, Compare) => self.compare = !self.compare,
             (Dialog::Main, Profiles) => self.show(Dialog::Profiles),
+            (Dialog::Main, Icc) if !self.icc.is_empty() => {
+                self.show(Dialog::Icc);
+                self.page = self.icc_index / 6;
+            }
+            (Dialog::Icc, Choose(i)) if i < self.icc.len() => {
+                self.icc_index = i;
+                self.show(Dialog::Main);
+            }
             (Dialog::Main, Reset) => {
-                self.values = DEFAULTS;
-                self.active_profile = None
+                let id = self.display().ok_or("No display selected")?.id.clone();
+                let result = self.bridge.request(json!({"op":"reset","id":id}));
+                self.live = None;
+                self.refresh()?;
+                result?;
+                self.note = "System defaults restored".into();
             }
             (Dialog::Main, Save) => {
                 if self.profile_issue {
-                    return Err("Cannot read saved profiles. Check profiles.json.".into());
+                    return Err("Cannot read saved presets. Check profiles.json.".into());
                 }
                 self.name.clear();
                 self.show(Dialog::Save)
@@ -331,15 +398,18 @@ impl App {
                 if !device.reason.is_empty() {
                     return Err(device.reason.clone().into());
                 }
-                if self.current == self.values {
+                self.update_colors()?;
+                if self.live.take().is_some() {
+                    if let Err(e) = self.bridge.request(json!({"op":"confirm"})) {
+                        self.refresh()?;
+                        return Err(e);
+                    }
+                    self.current = self.values;
+                    self.original_icc = self.icc_index;
+                    self.note = "Display settings applied".into();
+                } else {
                     self.note = "These settings are already active".into();
-                    return Ok(());
                 }
-                self.bridge.request(
-                    json!({"op":"apply","settings":settings_json(self.values),"id":device.id}),
-                )?;
-                self.show(Dialog::Confirm(Instant::now() + Duration::from_secs(15)));
-                self.focus = Some(Cancel);
             }
             (Dialog::Profiles, Choose(i)) => {
                 self.values = self.profiles[i].1;
@@ -349,7 +419,14 @@ impl App {
             (Dialog::Displays, Choose(i)) => {
                 self.show(Dialog::Main);
                 if i != self.selected && i < self.displays.len() {
-                    self.select(i)?
+                    let previous = self.selected;
+                    if let Err(error) = self.select(i) {
+                        self.selected = previous;
+                        self.refresh()?;
+                        return Err(error);
+                    }
+                    self.show(Dialog::MonitorConfirm(Instant::now() + Duration::from_secs(crate::project::CONFIRM_SECONDS), previous));
+                    self.focus = Some(Cancel);
                 }
             }
             (Dialog::Profiles, Remove(i)) => {
@@ -367,7 +444,7 @@ impl App {
             (Dialog::Save, Commit) => {
                 let name = self.name.trim();
                 if name.is_empty() {
-                    return Err("Enter a name for your profile.".into());
+                    return Err("Enter a name for your preset.".into());
                 }
                 if self.profiles.iter().any(|(n, _)| {
                     n.to_lowercase() == name.to_lowercase()
@@ -381,7 +458,7 @@ impl App {
                 self.profiles = names;
                 self.active_profile = Some(self.profiles.len() - 1);
                 self.show(Dialog::Main);
-                self.note = "Profile saved".into()
+                self.note = "Preset saved".into()
             }
             (_, Previous) => {
                 self.page = self.page.saturating_sub(1);
@@ -439,7 +516,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.dialog, Dialog::ProjectConfirm(..)) && matches!(sym, 0xff51..=0xff54) {
+        if self.remaining().is_some() && matches!(sym, 0xff51..=0xff54) {
             self.focus = Some(if self.focus == Some(Cancel) {
                 Commit
             } else {
@@ -473,7 +550,7 @@ impl App {
             }
             0xff1b => {
                 if self.dialog == Dialog::Main {
-                    self.values = self.current;
+                    let _ = self.rollback();
                     self.compare = false;
                     self.note.clear();
                     self.warning.clear()

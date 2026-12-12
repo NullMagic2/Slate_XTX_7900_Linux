@@ -499,42 +499,70 @@ static u64 slate_xtx_pm_cookie(struct device *dev)
 /* prepare: VRAM is evicted to RAM, or the suspend is refused when RAM is short (MM10). */
 static int slate_xtx_pm_prepare(struct device *dev)
 {
+    int error;
+
+    /* The PCI core holds a runtime usage reference across system sleep.
+     * Wake a GPU already in BACO before eviction touches VRAM. */
+    if (pm_runtime_suspended(dev)) {
+        error = pm_runtime_resume(dev);
+        if (error < 0)
+            return error;
+    }
     return slate_xtx_rust_pm_prepare(slate_xtx_pm_cookie(dev));
 }
 
-/* freeze (hibernation): pinned VRAM is saved to RAM so it lands in the image, then the
- * blocks stop as for S3 (amdgpu_pmops_freeze). */
-static int slate_xtx_pm_freeze(struct device *dev)
+static int slate_xtx_sleep(struct device *dev, const char *phase)
 {
-    int error = slate_xtx_rust_pm_freeze(slate_xtx_pm_cookie(dev));
+    u64 cookie = slate_xtx_pm_cookie(dev);
+    int error;
 
-    return error ? error : slate_xtx_rust_pm_suspend(slate_xtx_pm_cookie(dev));
-}
-
-/* thaw: the blocks come back to write the image; VRAM never lost power. */
-static int slate_xtx_pm_thaw(struct device *dev)
-{
-    int error = slate_xtx_rust_pm_resume(slate_xtx_pm_cookie(dev), 0);
-
-    slate_xtx_rust_pm_thaw(slate_xtx_pm_cookie(dev));
+    dev_info(dev, "%s: saving pinned VRAM\n", phase);
+    error = slate_xtx_rust_pm_freeze(cookie);
+    if (!error)
+        error = slate_xtx_rust_pm_suspend(cookie);
+    /* PM does not call resume on the device whose suspend failed. A later
+     * attempt must take fresh copies, including after a partial allocation. */
+    if (error)
+        slate_xtx_rust_pm_thaw(cookie);
+    dev_info(dev, "%s: suspend result %d\n", phase, error);
     return error;
 }
 
-/* suspend (S3) and poweroff (S4): the IP blocks stop in their two phases (PM06). */
-static int slate_xtx_pm_suspend(struct device *dev)
+static int slate_xtx_pm_freeze(struct device *dev)
 {
-    return slate_xtx_rust_pm_suspend(slate_xtx_pm_cookie(dev));
+    return slate_xtx_sleep(dev, "hibernate freeze");
 }
 
-/* resume from S3, and restore from S4: post if needed, blocks, IB tests, then memory. */
+static int slate_xtx_pm_suspend(struct device *dev)
+{
+    return slate_xtx_sleep(dev, "system sleep");
+}
+
+static int slate_xtx_wake(struct device *dev, const char *phase, bool from_s3)
+{
+    int error;
+
+    dev_info(dev, "%s: resuming IP blocks, memory and queues\n", phase);
+    error = slate_xtx_rust_pm_resume(slate_xtx_pm_cookie(dev), from_s3);
+    dev_info(dev, "%s: resume result %d\n", phase, error);
+    return error;
+}
+
+static int slate_xtx_pm_thaw(struct device *dev)
+{
+    /* Thaw runs before image write. The snapshot retains its own copy. */
+    slate_xtx_rust_pm_thaw(slate_xtx_pm_cookie(dev));
+    return slate_xtx_wake(dev, "hibernate thaw", false);
+}
+
 static int slate_xtx_pm_resume(struct device *dev)
 {
-    return slate_xtx_rust_pm_resume(slate_xtx_pm_cookie(dev), 1);
+    return slate_xtx_wake(dev, "system wake", true);
 }
 
 static int slate_xtx_pm_restore(struct device *dev)
 {
-    return slate_xtx_rust_pm_resume(slate_xtx_pm_cookie(dev), 0);
+    return slate_xtx_wake(dev, "hibernate restore", false);
 }
 
 /* As in amdgpu_pci_shutdown, prepare memory and suspend before firmware

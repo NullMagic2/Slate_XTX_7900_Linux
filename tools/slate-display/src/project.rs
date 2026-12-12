@@ -3,6 +3,7 @@ use crate::{Action, App, Canvas, Failure, HEIGHT, Hit, WIDTH, button, card};
 use serde_json::{Value, json};
 
 pub const SIZE: [i32; 2] = [552, 530];
+pub const CONFIRM_SECONDS: u64 = 30;
 pub const PER_PAGE: usize = 4;
 
 #[derive(Debug, PartialEq)]
@@ -144,15 +145,30 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     }
     let left = x + 24;
     let right = x + w - 24;
-    p.text_fit(left, y + 38, t("Project"), 23, true, c.text, 0, w - 80);
-    if let crate::Dialog::ProjectConfirm(_, i) = app.dialog {
-        let sec = app.remaining().unwrap();
-        let mode = &app.layout.choices[i];
+    if let Some(sec) = app.remaining() {
+        let target;
+        let (mode, title, question) = match app.dialog {
+            crate::Dialog::ProjectConfirm(_, i) => {
+                let mode = &app.layout.choices[i];
+                (mode, mode.title(app), "Are these display settings correct?")
+            }
+            crate::Dialog::MonitorConfirm(..) => {
+                let device = &app.displays[app.selected];
+                target = Mode::Single {
+                    id: device.id.clone(),
+                    number: app.selected as u64 + 1,
+                    details: device.details.clone(),
+                };
+                (&target, device.name.clone(), "Is this the correct monitor?")
+            }
+            _ => unreachable!(),
+        };
+        p.text_fit(x + w / 2, y + 50, t(question), 22, true, c.text, 1, w - 48);
         screens(p, x + w / 2 - 26, y + 107, mode, c.accent, c.panel);
         p.text_fit(
             x + w / 2,
             y + 180,
-            &mode.title(app),
+            &title,
             19,
             true,
             c.accent,
@@ -172,8 +188,8 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         p.text_fit(
             x + w / 2,
             y + 298,
-            t("Keep this display layout?"),
-            22,
+            t("Keep changes to confirm. Otherwise the previous settings will return."),
+            15,
             true,
             c.text,
             1,
@@ -181,11 +197,11 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         );
         p.text_fit(
             x + w / 2,
-            y + 334,
+            y + 345,
             &t("Reverting in {} s").replace("{}", &sec.to_string()),
-            15,
-            false,
-            c.muted,
+            20,
+            true,
+            c.text,
             1,
             w - 60,
         );
@@ -193,7 +209,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         p.round(
             left,
             y + 382,
-            ((w - 48) as u64 * sec / 15) as i32,
+            ((w - 48) as u64 * sec / CONFIRM_SECONDS) as i32,
             6,
             3,
             c.accent,
@@ -207,6 +223,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         }
         return;
     }
+    p.text_fit(left, y + 38, t("Project"), 23, true, c.text, 0, w - 80);
     let n = app.layout.choices.len();
     let subtitle = if n == 0 {
         "No display detected"

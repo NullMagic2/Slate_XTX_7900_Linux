@@ -384,9 +384,13 @@ extern "C" {
     fn slate_xtx_bridge_pci_clear_master(pdev: u64);
     fn slate_xtx_bridge_pci_restore_state(pdev: u64);
     fn slate_xtx_bridge_drm_unmap_cpu(drm: u64);
+    fn slate_xtx_bridge_log_timeout_owner(pid: u64);
     fn slate_xtx_bridge_drm_wedged(drm: u64, needs_rebind: u32, pid: u64) -> i32;
     fn slate_xtx_bridge_coredump_write_page(page: u64, offset: u64, source: *const u8, length: u64) -> i32;
     fn slate_xtx_bridge_coredump_submit(pdev: u64, cookie: u64, pages: *const u64, page_count: u64, bytes: u64) -> i32;
+    fn slate_xtx_bridge_pending_lock() -> u64;
+    fn slate_xtx_bridge_pending_unlock(flags: u64);
+    fn slate_xtx_bridge_memory_trylock(index: u32) -> i32;
     fn slate_xtx_bridge_param_lockup_timeout(buffer: *mut u8, capacity: u64) -> u64;
     fn slate_xtx_bridge_param_user_queue() -> i32;
     fn slate_xtx_bridge_recovery_work_queue(index: u32);
@@ -784,6 +788,11 @@ impl ProbeBridge for KernelProbe {
 
     fn buffer(&self, handle: u64) -> &[u8] {
         buffer_slice(handle)
+    }
+
+    fn with_atom_access<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, Error> {
+        let index = scope_of_pdev(self.pdev).ok_or(Error::NoDevice)?;
+        display::with_post_access(index, || run(self))
     }
 
     fn post_buffers(&mut self, vbios: u64, scratch: u64, workspace: u64) -> (&[u8], &mut [u32], &mut [u32]) {
@@ -1463,9 +1472,10 @@ fn ioctl_awake(cookie: u64, file: u32, drm_file: u64, number: u32, argument: *mu
         None => return Error::NoDevice.to_errno(),
     };
 
-    // RC14: once recovery marks the device lost, every ioctl returns ENODEV immediately.
-    if recovery::is_device_lost(index) {
-        return Error::NoDevice.to_errno();
+    // Wait before taking any driver locks. Mode1 has to restore the GART
+    // and page tables before clients can create contexts and submit again.
+    if let Err(error) = recovery::wait_cpu_access(index) {
+        return error.to_errno();
     }
 
     let buffer: &mut [u8] = if argument.is_null() || size == 0 {

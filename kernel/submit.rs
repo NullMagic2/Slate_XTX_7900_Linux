@@ -19,7 +19,7 @@ use slate_xtx::submit::bo_list::{self, BoListEntry, BoLists, ListHeader, BO_LIST
 use slate_xtx::submit::cs::{self, BoSource, CsBuffers, CsDep, CsIb, FOREIGN_KEEP, MAX_CS_DEPS, MAX_CS_IBS};
 use slate_xtx::submit::ctx::{self, Caller, NoPstate, HW_IP_COMPUTE, HW_IP_GFX};
 use slate_xtx::submit::fence::FenceRef;
-use slate_xtx::submit::sched::Dependency;
+use slate_xtx::submit::sched::{Dependency, Scheduler, FIRST_CONTEXT_ENTITY};
 use slate_xtx::submit::sync::{self as syncobj, FenceHold, PostDep, SyncBridge};
 use slate_xtx::uapi::file::FileId;
 use slate_xtx::uapi::AmdgpuIoctl;
@@ -196,20 +196,27 @@ impl FenceOps for JobFences {
             ms => Some(sync.now_ns().saturating_add(ms.saturating_mul(NS_PER_MS))),
         };
         let index = self.index;
-        let outcome = cs::wait_holds(&mut sync, &[hold], true, deadline, &mut || poll_device(index))?;
+        let holds = [hold];
+        let outcome = cs::wait_holds(&mut sync, &holds, true, deadline, &mut || poll_device(index))?;
 
-        if outcome.signaled {
-            Ok(())
-        } else {
-            Err(Error::TimedOut)
+        if !outcome.signaled {
+            return Err(Error::TimedOut);
         }
+        // Failed memory-manager copies cannot count as completed moves. A
+        // wait for another client's buffer only needs that client to be done.
+        if Scheduler::fence_entity(fence).is_some_and(|entity| entity < FIRST_CONTEXT_ENTITY) {
+            cs::fence_status(&mut sync, &holds[0])?;
+        }
+        Ok(())
     }
 }
 
 /// True when the device's SDMA0 ring takes memory moves and clears (CS08).
 pub fn engine_ready(cookie: u64) -> bool {
     device_index(cookie)
-        .and_then(|index| with_device(index, |_, device| slate_xtx::submit::copy::engine_ready(&device.submit)))
+        .and_then(|index| with_device(index, |_, device| {
+            !crate::recovery::is_cpu_revoked(index) && slate_xtx::submit::copy::engine_ready(&device.submit)
+        }))
         .unwrap_or(false)
 }
 

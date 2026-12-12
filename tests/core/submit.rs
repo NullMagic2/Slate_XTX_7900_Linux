@@ -708,3 +708,47 @@ fn fence_refs_name_an_entity_timeline() {
     assert_eq!(Scheduler::fence_entity(&fence), Some(20));
     assert_eq!(Scheduler::fence_entity(&FenceRef::new(0, 1)), None);
 }
+
+#[test]
+fn graphics_context_recreation_waits_for_memory_restore() {
+    let mut mgr = Box::new(ContextManager::EMPTY);
+    let sched = Box::new(Scheduler::EMPTY);
+    let old = mgr.alloc(&caller(1), ctx::PRIORITY_NORMAL).unwrap();
+    mgr.counters.in_reset = true;
+    mgr.record_reset(None, true, false);
+    let lost = ctx::QUERY2_FLAGS_RESET | ctx::QUERY2_FLAGS_VRAMLOST;
+    assert_eq!(mgr.query2(&sched, 1, old), Ok(lost | ctx::QUERY2_FLAGS_RESET_IN_PROGRESS));
+    assert_eq!(mgr.alloc(&caller(1), ctx::PRIORITY_NORMAL), Err(Error::Again));
+    mgr.counters.in_reset = false;
+    assert_eq!(mgr.query2(&sched, 1, old), Ok(lost));
+    assert_eq!(mgr.check_submit(1, old), Err(Error::Canceled));
+    let new = mgr.alloc(&caller(1), ctx::PRIORITY_NORMAL).unwrap();
+    assert_eq!(mgr.query2(&sched, 1, new), Ok(0));
+    assert_eq!(mgr.check_submit(1, new), Ok(()));
+}
+
+#[test]
+fn wrapped_full_pool_must_not_overwrite_a_live_ib() {
+    use slate_xtx::submit::ib::{IbPool, IB_POOL_BYTES};
+    let mut pool = IbPool::EMPTY;
+    let half = (IB_POOL_BYTES / 8) as u32;
+    let first = pool.alloc(half, |_| 0).unwrap();
+    let second = pool.alloc(half, |_| 0).unwrap();
+    pool.release(&first);
+    let wrapped = pool.alloc(half, |_| 0).unwrap();
+    assert_eq!(wrapped.gpu, first.gpu);
+    assert_eq!(pool.alloc(1, |_| 0), Err(Error::Busy));
+    pool.release(&second);
+    assert_eq!(pool.alloc(half, |_| 0).unwrap().gpu, second.gpu);
+}
+
+#[test]
+fn pool_reclaims_fence_zero_after_sequence_wrap() {
+    use slate_xtx::submit::ib::{IbPool, IB_POOL_BYTES};
+    let mut pool = IbPool::EMPTY;
+    let full = (IB_POOL_BYTES / 4) as u32;
+    let ib = pool.alloc(full, |_| u32::MAX).unwrap();
+    pool.retire(&ib, 0, 0);
+    assert_eq!(pool.alloc(1, |_| u32::MAX), Err(Error::Busy));
+    assert!(pool.alloc(full, |_| 0).is_ok());
+}

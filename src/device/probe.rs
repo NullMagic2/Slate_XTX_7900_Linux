@@ -101,6 +101,7 @@ pub enum ProbeStage {
     RegistersMapped,
     VbiosLoaded,
     AtomScratch,
+    AtomWorkspace,
     DoorbellsMapped,
     VramMapped,
     DrmRegistered,
@@ -116,7 +117,7 @@ impl ProbeStage {
             ProbeStage::PciEnabled => OwnerKind::PciEnable,
             ProbeStage::RegistersMapped => OwnerKind::BarMapping,
             ProbeStage::VbiosLoaded => OwnerKind::KernelBuffer,
-            ProbeStage::AtomScratch => OwnerKind::KernelBuffer,
+            ProbeStage::AtomScratch | ProbeStage::AtomWorkspace => OwnerKind::KernelBuffer,
             ProbeStage::DoorbellsMapped => OwnerKind::BarMapping,
             ProbeStage::VramMapped => OwnerKind::BarMapping,
             ProbeStage::DrmRegistered => OwnerKind::DrmDevice,
@@ -151,6 +152,10 @@ pub trait ProbeBridge {
     /// The bytes of a kernel buffer this probe owns.
     fn buffer(&self, handle: u64) -> &[u8];
     fn buffer_mut(&mut self, handle: u64) -> &mut [u8];
+    /// Serialize POST against display firmware commands sharing the ATOM scratch area.
+    fn with_atom_access<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, Error> {
+        Ok(run(self))
+    }
     /// The VBIOS bytes with the ATOM scratch and workspace buffers as dwords; the three
     /// handles name distinct buffers, so the views never alias.
     fn post_buffers(&mut self, vbios: u64, scratch: u64, workspace: u64) -> (&[u8], &mut [u32], &mut [u32]);
@@ -948,32 +953,40 @@ fn post_if_needed<B: ProbeBridge>(
     let scratch = bridge.alloc_buffer(scratch_bytes);
     run_stage(&mut device.objects, ProbeStage::AtomScratch, scratch, bridge)?;
 
-    let mut card = bridge.atom_card(bar);
+    // Mode1 recovery cannot allocate, even if firmware had already posted at boot.
+    let workspace = bridge.alloc_buffer(WS_POOL_DWORDS * DWORD_BYTES);
+    run_stage(&mut device.objects, ProbeStage::AtomWorkspace, workspace, bridge)?;
 
-    if !force && !vbios_post::need_post(&mut card, &info).map_err(ProbeFailure::Post)? {
-        return Ok(());
+    if force || vbios_post::need_post(&mut bridge.atom_card(bar), &info).map_err(ProbeFailure::Post)? {
+        post_card(bridge, &device.objects, image, &device.ip_map, bar)?;
+        device.posted = true;
     }
-
-    let workspace = bridge
-        .alloc_buffer(WS_POOL_DWORDS * DWORD_BYTES)
-        .map_err(|error| ProbeFailure::Bridge(ProbeStage::AtomScratch, error))?;
-    let workspace_owner = BridgeObject::adopt(OwnerKind::KernelBuffer, workspace, bridge.release_fn());
-    let scratch_handle =
-        device.objects.handle(ProbeStage::AtomScratch).ok_or(ProbeFailure::Post(PostError::NoAsicInitTable))?;
-
-    let result = {
-        let (bytes, scratch, ws_pool) = bridge.post_buffers(vbios_handle, scratch_handle, workspace);
-        let bytes = &bytes[image.offset..image.offset + image.length];
-        let bios = AtomBios::parse(bytes).map_err(|_| ProbeFailure::Vbios(VbiosError::NotAtom))?;
-
-        vbios_post::post(&bios, &device.ip_map, &mut card, scratch, ws_pool)
-    };
-
-    drop(workspace_owner);
-    result.map_err(ProbeFailure::Post)?;
-    device.posted = true;
-
     Ok(())
+}
+
+/// The same firmware sequence for probe, power loss and a full GPU reset.
+#[inline(never)]
+fn post_card<B: ProbeBridge>(
+    bridge: &mut B,
+    objects: &DeviceObjects,
+    image: VbiosImage,
+    map: &IpMap,
+    bar: u64,
+) -> Result<(), ProbeFailure> {
+    let handle = |stage| objects.handle(stage).ok_or(ProbeFailure::Bridge(stage, Error::NoDevice));
+    let vbios = handle(ProbeStage::VbiosLoaded)?;
+    let scratch = handle(ProbeStage::AtomScratch)?;
+    let workspace = handle(ProbeStage::AtomWorkspace)?;
+    bridge
+        .with_atom_access(|bridge| {
+            let mut card = bridge.atom_card(bar);
+            let (bytes, scratch, ws_pool) = bridge.post_buffers(vbios, scratch, workspace);
+            let bytes = &bytes[image.offset..image.offset + image.length];
+            let bios = AtomBios::parse(bytes).map_err(|_| ProbeFailure::Vbios(VbiosError::NotAtom))?;
+            ws_pool.fill(0);
+            vbios_post::post(&bios, map, &mut card, scratch, ws_pool).map_err(ProbeFailure::Post)
+        })
+        .map_err(|error| ProbeFailure::Bridge(ProbeStage::AtomScratch, error))?
 }
 
 /// The SMU's VBIOS inputs: boot clocks, the smc_dpm_info BoardTable and the scratch
@@ -1686,8 +1699,10 @@ pub fn service_interrupts<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDev
 
     // Associate each kernel queue fault with the work present when IH was drained,
     // before polling fences and dispatching new jobs on the same hardware slot.
-    for ring in device.irq_stats.pending_cp_faults.iter().flatten().filter_map(|fault| fault.ring) {
-        device.sched.fault_ring(&device.submit, ring);
+    for fault in device.irq_stats.pending_cp_faults.iter().flatten() {
+        if let Some(ring) = fault.ring {
+            device.sched.fault_ring(&device.submit, ring, fault.vmid);
+        }
     }
 
     service_jobs(bridge, device, &mut |_| {})?;
@@ -1851,6 +1866,8 @@ pub fn service_jobs_at<B: ProbeBridge>(
 /// apart from the submission state, scheduler and recovery state, so the recovery
 /// ladder's halt and re-init steps can run the blocks while the ladder holds the rest.
 pub struct ResetBlocks<'a> {
+    objects: &'a DeviceObjects,
+    vbios: Option<VbiosImage>,
     pub common: &'a mut Soc21Common,
     pub gmc: &'a mut Gmc11,
     pub ih: &'a mut Ih6,
@@ -2088,6 +2105,14 @@ impl ResetBlocks<'_> {
     pub fn reinit<B: ProbeBridge>(&mut self, bridge: &mut B, s: &mut SubmitState) -> Result<(), Error> {
         s.mes.sched_ready = false;
         s.ready = 0;
+        // amdgpu_device_gpu_recover posts unconditionally after Mode1, before
+        // phase 1. BIOS scratch 7 can still claim the previous boot completed.
+        let image = self.vbios.ok_or(Error::NoDevice)?;
+        post_card(bridge, self.objects, image, self.map, self.registers).map_err(|failure| {
+            bridge.log_info(format_args!("Mode1 ASIC_INIT failed: {:?}", failure));
+            Error::from_errno(failure.to_errno() as i64)
+        })?;
+        bridge.log_info(format_args!("Mode1 ASIC_INIT complete, resuming IP blocks"));
         self.run(bridge, s, BlockStep::Resume)
     }
 
@@ -2097,9 +2122,11 @@ impl ResetBlocks<'_> {
         self.run(bridge, s, BlockStep::SystemSuspend)
     }
 
-    /// System resume: the same phases as a post-reset re-init, with queues restarting.
+    /// Normal resume already checked scratch 7. Do not reset a retained framebuffer.
     pub fn system_resume<B: ProbeBridge>(&mut self, bridge: &mut B, s: &mut SubmitState) -> Result<(), Error> {
-        self.reinit(bridge, s)
+        s.mes.sched_ready = false;
+        s.ready = 0;
+        self.run(bridge, s, BlockStep::Resume)
     }
 
     /// RC14: the device is lost; the display keeps its last frame and stops touching DCN.
@@ -2187,6 +2214,8 @@ pub fn recovery_parts(device: &mut ProbedDevice) -> Option<RecoveryParts<'_>> {
         sched: &mut device.sched,
         contexts: &mut device.contexts,
         blocks: ResetBlocks {
+            objects: &device.objects,
+            vbios: device.vbios,
             common: &mut device.common,
             gmc: &mut device.gmc,
             ih: &mut device.ih,
@@ -2534,8 +2563,6 @@ pub fn resume_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) 
 fn repost_if_needed<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice, bar: u64) -> Result<(), Error> {
     let image = device.vbios.ok_or(Error::NoDevice)?;
     let vbios_handle = device.objects.handle(ProbeStage::VbiosLoaded).ok_or(Error::NoDevice)?;
-    let scratch_handle = device.objects.handle(ProbeStage::AtomScratch).ok_or(Error::NoDevice)?;
-
     let info = {
         let bytes = &bridge.buffer(vbios_handle)[image.offset..image.offset + image.length];
         let bios = AtomBios::parse(bytes).map_err(|_| Error::NoDevice)?;
@@ -2547,16 +2574,8 @@ fn repost_if_needed<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice, b
         return Ok(());
     }
 
-    let workspace = bridge.alloc_buffer(WS_POOL_DWORDS * DWORD_BYTES)?;
-    let workspace_owner = BridgeObject::adopt(OwnerKind::KernelBuffer, workspace, bridge.release_fn());
-    let result = {
-        let (bytes, scratch, ws_pool) = bridge.post_buffers(vbios_handle, scratch_handle, workspace);
-        let bytes = &bytes[image.offset..image.offset + image.length];
-        let bios = AtomBios::parse(bytes).map_err(|_| Error::NoDevice)?;
-        vbios_post::post(&bios, &device.ip_map, &mut card, scratch, ws_pool)
-    };
-    drop(workspace_owner);
-    result.map_err(|_| Error::NoDevice)
+    post_card(bridge, &device.objects, image, &device.ip_map, bar)
+        .map_err(|failure| Error::from_errno(failure.to_errno() as i64))
 }
 
 /// Runtime PM's BACO entry (amdgpu_device_baco_enter) after the device suspended.

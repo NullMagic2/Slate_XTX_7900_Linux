@@ -22,7 +22,6 @@ use slate_xtx::display::DisplaySetup;
 use slate_xtx::error::Error;
 use slate_xtx::owners::{BridgeObject, OwnerKind};
 use slate_xtx::power::idle_mclk::{DisplayConfig, DisplayTiming};
-use slate_xtx::power::runpm::RunpmFacts;
 use slate_xtx::vbios::atom::{AtomBios, AtomExecutor, WS_POOL_DWORDS};
 
 use crate::{
@@ -231,6 +230,18 @@ pub(crate) fn deliver_irqs(index: usize) {
         // remove cancels this work before the manager is released.
         unsafe { slate_xtx_bridge_display_irq(manager, irq.src_id, irq.context) };
     }
+}
+
+/// Display firmware calls and ASIC_INIT share the same ATOM scratch memory.
+/// Never spin on a display callback while holding the recovery lock.
+pub(crate) fn with_post_access<T>(index: usize, run: impl FnOnce() -> T) -> Result<T, Error> {
+    let slot = SLOTS.get(index).ok_or(Error::NoDevice)?;
+    if slot.atom_busy.swap(true, Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    let result = run();
+    slot.atom_busy.store(false, Ordering::Release);
+    Ok(result)
 }
 
 /// amdgpu_atom_execute_table for DC's BIOS parser, on Rust's interpreter.
@@ -500,9 +511,10 @@ pub(crate) fn display_timings(cookie: u64, outputs: *const OutputTimingC, count:
     }
 
     with_data(slot, |data| {
-        data.snapshot.update(snapshot);
+        let changed = data.snapshot.update(snapshot);
         data.connected = connected;
-        data.power_pending = true;
+        crate::power::report_display(cookie as usize - 1, connected != 0, data.snapshot.active_count() != 0);
+        data.power_pending |= changed;
     });
 }
 
@@ -514,21 +526,14 @@ pub(crate) fn display_apply_power(cookie: u64) -> i32 {
         (Some(slot), Some(index)) => (slot, index),
         _ => return Error::NoDevice.to_errno(),
     };
-    let (snapshot, connected, pending) = with_data(slot, |data| {
+    let (snapshot, pending) = with_data(slot, |data| {
         let pending = core::mem::replace(&mut data.power_pending, false);
-        (data.snapshot, data.connected, pending)
+        (data.snapshot, pending)
     });
 
     if !pending {
         return 0;
     }
-
-    let facts = RunpmFacts {
-        displays_connected: connected != 0,
-        crtc_active: snapshot.active_count() != 0,
-        user_queues: crate::power::runtime_facts(index).user_queues,
-    };
-    crate::power::report_runtime_facts(index, facts);
 
     let config = power_config(&snapshot);
     let applied = crate::try_with_device(index, |bridge, device| {

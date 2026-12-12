@@ -27,9 +27,9 @@ boot entry available for recovery while testing Slate.
 
 Choose a distribution for installation instructions and checksums.
 
-- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-1)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-1)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-1)
+- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-10)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-10)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-10)
 
 The packages use DKMS to build the module locally. Automatic boot setup
 requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and
@@ -54,14 +54,16 @@ verification commands.
 
 ## Slate Display for GNOME
 
-[Slate Display](tools/slate-display/) is an optional HexTk application. It
-detects monitors, previews brightness, contrast, gamma and RGB adjustments,
-and saves named color presets. Its Super+P picker can mirror or extend
-the desktop, or use a single screen. Unconfirmed changes revert after
-15 seconds.
+Starting with packaging revision 9, the driver package also installs
+[Slate Display](tools/slate-display/) and replaces the earlier standalone
+package. Open **Slate Display** from the GNOME app menu or run `slate-display`.
+Use the panel to adjust brightness, contrast, gamma and RGB balance live,
+save presets and choose monitor ICC profiles. Its Super+P picker can switch,
+mirror or extend displays with a 30-second confirmation timer.
 
-The panel builds separately from the driver. See the [panel guide](tools/slate-display/README.md)
-for dependencies and instructions to enable or restore the keyboard shortcut.
+See the [panel guide](tools/slate-display/README.md) for build requirements
+and keyboard shortcuts. The panel uses GNOME Mutter. A different desktop
+can run the driver but may lack the display service needed by the panel.
 
 ## Adjust protected VRAM
 

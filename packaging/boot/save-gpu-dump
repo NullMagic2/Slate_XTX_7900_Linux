@@ -1,0 +1,43 @@
+#!/usr/bin/python3 -I
+"""Preserve the last six Slate devcoredumps locally, before they expire."""
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+
+
+def save(device, folder):
+    if not re.fullmatch(r"devcd[0-9]+", device.name):
+        return
+    try:
+        if (device / "failing_device/driver").resolve(strict=True).name != "slate_xtx_7900":
+            return
+        with (device / "data").open("rb") as stream:
+            data = stream.read(65536)
+    except FileNotFoundError:
+        return
+    if not data.startswith(b"**** SLATE XTX 7900 Device Coredump ****"):
+        return
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            path = folder / f"gpu-{time.time_ns()}-{device.name}.txt"
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+    for old in sorted(folder.glob("gpu-*-devcd*.txt"), key=lambda p: p.stat().st_mtime_ns)[:-6]:
+        old.unlink(missing_ok=True)
+    fd = os.open(folder, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print(f"Saved {len(data)} bytes to {path}")
+
+
+if __name__ == "__main__" and re.fullmatch(r"devcd[0-9]+", sys.argv[1]):
+    save(Path("/sys/class/devcoredump") / sys.argv[1], Path("/var/log/slate-xtx-7900"))

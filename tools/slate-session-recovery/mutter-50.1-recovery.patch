@@ -1,0 +1,848 @@
+--- a/cogl/cogl/cogl-context-private.h
++++ b/cogl/cogl/cogl-context-private.h
+@@ -29,6 +29,8 @@
+  */
+ 
+ #pragma once
++
++#define COGL_RECOVERY_SHADOW_LIMIT (128u * 1024u * 1024u)
+ 
+ #include "cogl/cogl-context.h"
+ #include "cogl/cogl-flags.h"
+@@ -204,6 +206,16 @@
+   int n_uniform_names;
+ 
+   GHashTable *named_pipelines;
++
++  /* Weak keys. Resources unregister themselves on disposal. */
++  GHashTable *reset_pipelines;
++  GHashTable *reset_buffers;
++  GHashTable *reset_textures;
++  gsize shadow_bytes;
++  gint64 last_reset;
++  guint consecutive_resets;
++  guint reset_generation;
++  gboolean swap_lost;
+ };
+ 
+ 
+@@ -219,3 +231,13 @@
+ _cogl_context_update_sync (CoglContext *context);
+ 
+ void cogl_context_clear_onscreen_dirty_queue (CoglContext *context);
++
++void _cogl_rebuild_samplers (CoglContext *ctx);
++void _cogl_rebuild_buffers (CoglContext *ctx);
++void _cogl_rebuild_textures (CoglContext *ctx);
++void _cogl_forget_framebuffer (CoglFramebuffer *fb);
++gboolean _cogl_rebuild_framebuffer (CoglFramebuffer *fb);
++gboolean _cogl_recover_gl (CoglContext *ctx);
++void _cogl_shadow_upload (CoglTexture2D *tex, CoglBitmap *bmp,
++                          int sx, int sy, int dx, int dy, int w, int h,
++                          GLenum format, GLenum type);
+--- a/cogl/cogl/cogl-context.c
++++ b/cogl/cogl/cogl-context.c
+@@ -120,6 +120,14 @@
+   g_clear_pointer (&context->pipeline_cache, _cogl_pipeline_cache_free);
+   g_clear_pointer (&context->sampler_cache, _cogl_sampler_cache_free);
+ 
++  if (context->reset_pipelines)
++    {
++      g_object_set_data (G_OBJECT (cogl_context_get_driver (context)),
++                         "slate-context", NULL);
++      g_clear_pointer (&context->reset_pipelines, g_hash_table_unref);
++      g_clear_pointer (&context->reset_buffers, g_hash_table_unref);
++      g_clear_pointer (&context->reset_textures, g_hash_table_unref);
++    }
+   g_clear_object (&context->display);
+ 
+   G_OBJECT_CLASS (cogl_context_parent_class)->dispose (object);
+@@ -412,3 +420,9 @@
+ 
+   return cogl_renderer_get_driver (renderer);
+ }
++
++unsigned int
++cogl_context_get_reset_generation (CoglContext *context)
++{
++  return context->reset_generation;
++}
+--- a/cogl/cogl/cogl-context.h
++++ b/cogl/cogl/cogl-context.h
+@@ -262,4 +262,9 @@
+ COGL_EXPORT
+ CoglDriver * cogl_context_get_driver (CoglContext *context);
+ 
++/* The generation changes whenever the underlying GL object namespace
++ * is replaced. Cached EGL imports must be recreated on next attachment. */
++COGL_EXPORT
++unsigned int cogl_context_get_reset_generation (CoglContext *context);
++
+ G_END_DECLS
+--- a/cogl/cogl/cogl-framebuffer.c
++++ b/cogl/cogl/cogl-framebuffer.c
+@@ -2413,3 +2413,25 @@
+ 
+   return priv->driver;
+ }
++
++void
++_cogl_forget_framebuffer (CoglFramebuffer *fb)
++{
++  CoglFramebufferPrivate *priv = cogl_framebuffer_get_instance_private (fb);
++
++  if (priv->allocated && COGL_IS_OFFSCREEN (fb))
++    g_clear_object (&priv->driver);
++}
++
++gboolean
++_cogl_rebuild_framebuffer (CoglFramebuffer *fb)
++{
++  CoglFramebufferPrivate *priv = cogl_framebuffer_get_instance_private (fb);
++
++  if (!priv->allocated || priv->driver || cogl_framebuffer_init_driver (fb, NULL))
++    return TRUE;
++
++  /* Leave it eligible for lazy allocation if memory is still scarce. */
++  priv->allocated = FALSE;
++  return FALSE;
++}
+--- a/cogl/cogl/cogl-pipeline.c
++++ b/cogl/cogl/cogl-pipeline.c
+@@ -154,6 +154,9 @@
+ {
+   CoglPipeline *pipeline = COGL_PIPELINE (object);
+ 
++  if (pipeline->context->reset_pipelines)
++    g_hash_table_remove (pipeline->context->reset_pipelines, pipeline);
++
+   if (!pipeline->is_weak)
+     _cogl_pipeline_revert_weak_ancestors (pipeline);
+ 
+@@ -269,6 +272,8 @@
+   /* Create new - blank - pipeline */
+   CoglPipeline *pipeline = g_object_new (COGL_TYPE_PIPELINE, NULL);
+   pipeline->context = context;
++  if (pipeline->context->reset_pipelines)
++    g_hash_table_add (pipeline->context->reset_pipelines, pipeline);
+ 
+   pipeline->differences = COGL_PIPELINE_STATE_ALL_SPARSE;
+ 
+@@ -393,6 +398,8 @@
+   CoglPipeline *pipeline = g_object_new (COGL_TYPE_PIPELINE, NULL);
+ 
+   pipeline->context = src->context;
++  if (pipeline->context->reset_pipelines)
++    g_hash_table_add (pipeline->context->reset_pipelines, pipeline);
+ 
+   /* NB: real_blend_enable isn't a sparse property, it's valid for
+    * every pipeline node so we have fast access to it. */
+--- a/cogl/cogl/cogl-sampler-cache.c
++++ b/cogl/cogl/cogl-sampler-cache.c
+@@ -305,3 +305,24 @@
+ 
+   g_free (cache);
+ }
++
++void
++_cogl_rebuild_samplers (CoglContext *ctx)
++{
++  CoglDriver *driver = cogl_context_get_driver (ctx);
++  CoglSamplerCache *cache = ctx->sampler_cache;
++  GHashTableIter iter;
++  gpointer key;
++
++  g_hash_table_iter_init (&iter, cache->hash_table_gl);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    COGL_DRIVER_GET_CLASS (driver)->sampler_init (driver, key);
++
++  g_hash_table_iter_init (&iter, cache->hash_table_cogl);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    {
++      CoglSamplerCacheEntry *entry = key;
++      entry->sampler_object =
++        _cogl_sampler_cache_get_entry_gl (cache, entry)->sampler_object;
++    }
++}
+--- a/cogl/cogl/cogl-texture-2d-private.h
++++ b/cogl/cogl/cogl-texture-2d-private.h
+@@ -45,6 +45,11 @@
+   gboolean auto_mipmap;
+   gboolean mipmaps_dirty;
+   gboolean is_get_data_supported;
++
++  uint8_t *shadow;
++  gsize shadow_size;
++  GLenum shadow_format;
++  GLenum shadow_type;
+ 
+   /* TODO: factor out these OpenGL specific members into some form
+    * of driver private state. */
+--- a/cogl/cogl/cogl-texture-2d.c
++++ b/cogl/cogl/cogl-texture-2d.c
+@@ -59,6 +59,14 @@
+   CoglTextureDriverClass *tex_driver_class =
+     COGL_TEXTURE_DRIVER_GET_CLASS (texture_driver);
+ 
++  CoglContext *ctx = cogl_texture_get_context (tex);
++  if (ctx->reset_textures)
++    {
++      g_hash_table_remove (ctx->reset_textures, tex_2d);
++      ctx->shadow_bytes -= tex_2d->shadow_size;
++      g_clear_pointer (&tex_2d->shadow, g_free);
++      tex_2d->shadow_size = 0;
++    }
+   tex_driver_class->texture_2d_free (texture_driver, tex_2d);
+ 
+   G_OBJECT_CLASS (cogl_texture_2d_parent_class)->dispose (object);
+@@ -95,6 +103,8 @@
+   tex_2d->is_get_data_supported = TRUE;
+ 
+   tex_2d->gl_target = GL_TEXTURE_2D;
++  if (ctx->reset_textures)
++    g_hash_table_add (ctx->reset_textures, tex_2d);
+ 
+   return COGL_TEXTURE (tex_2d);
+ }
+--- a/cogl/cogl/deprecated/cogl-shader-private.h
++++ b/cogl/cogl/deprecated/cogl-shader-private.h
+@@ -40,6 +40,7 @@
+   GObject parent_instance;
+ 
+   GLuint gl_handle;
++  guint generation;
+   CoglPipeline *compilation_pipeline;
+   CoglShaderType type;
+   char *source;
+--- a/cogl/cogl/deprecated/cogl-shader.c
++++ b/cogl/cogl/deprecated/cogl-shader.c
+@@ -45,12 +45,12 @@
+ cogl_shader_dispose (GObject *object)
+ {
+   CoglShader *shader = COGL_SHADER (object);
+-  CoglContext *ctx = shader->compilation_pipeline->context;
++  CoglContext *ctx = shader->compilation_pipeline ? shader->compilation_pipeline->context : NULL;
+ 
+   /* Frees shader resources but its handle is not
+      released! Do that separately before this! */
+ 
+-  if (shader->gl_handle)
++  if (shader->gl_handle && ctx && shader->generation == cogl_context_get_reset_generation (ctx))
+     {
+       CoglDriver *driver = cogl_context_get_driver (ctx);
+ 
+--- a/cogl/cogl/driver/gl/cogl-buffer-impl-gl.c
++++ b/cogl/cogl/driver/gl/cogl-buffer-impl-gl.c
+@@ -43,6 +43,7 @@
+   CoglBufferImpl parent_instance;
+ 
+   GLuint gl_handle; /* OpenGL handle */
++  uint8_t *shadow;
+ };
+ 
+ G_DEFINE_FINAL_TYPE (CoglBufferImplGL, cogl_buffer_impl_gl, COGL_TYPE_BUFFER_IMPL)
+@@ -93,6 +94,8 @@
+   CoglDriver *driver = cogl_context_get_driver (buffer->context);
+ 
+   GE (driver, glGenBuffers (1, &gl_impl->gl_handle));
++  if (buffer->context->reset_buffers)
++    g_hash_table_add (buffer->context->reset_buffers, buffer);
+ }
+ 
+ static void
+@@ -103,6 +106,13 @@
+   CoglDriver *driver = cogl_context_get_driver (buffer->context);
+ 
+   GE (driver, glDeleteBuffers (1, &gl_impl->gl_handle));
++  if (buffer->context->reset_buffers)
++    g_hash_table_remove (buffer->context->reset_buffers, buffer);
++  if (gl_impl->shadow)
++    {
++      buffer->context->shadow_bytes -= buffer->size;
++      g_clear_pointer (&gl_impl->shadow, g_free);
++    }
+ }
+ 
+ static GLenum
+@@ -344,6 +354,19 @@
+   if (data)
+     buffer->flags |= COGL_BUFFER_FLAG_MAPPED;
+ 
++  /* A write-only mapping cannot be read back on unmap. Drop any
++   * obsolete shadow and let the journal refill the buffer next frame. */
++  if (data && ctx->reset_buffers && (access & COGL_BUFFER_ACCESS_WRITE))
++    {
++      CoglBufferImplGL *gl_impl = COGL_BUFFER_IMPL_GL (impl);
++
++      if (gl_impl->shadow)
++        {
++          ctx->shadow_bytes -= buffer->size;
++          g_clear_pointer (&gl_impl->shadow, g_free);
++        }
++    }
++
+   _cogl_buffer_gl_unbind (buffer);
+ 
+   return data;
+@@ -403,6 +426,20 @@
+ 
+   GE (driver, glBufferSubData (gl_target, offset, size, data));
+ 
++  if (ctx->reset_buffers && offset <= buffer->size && size <= buffer->size - offset)
++    {
++      CoglBufferImplGL *gl_impl = COGL_BUFFER_IMPL_GL (impl);
++
++      if (!gl_impl->shadow && buffer->size <= COGL_RECOVERY_SHADOW_LIMIT - ctx->shadow_bytes)
++        {
++          gl_impl->shadow = g_try_malloc0 (buffer->size);
++          if (gl_impl->shadow)
++            ctx->shadow_bytes += buffer->size;
++        }
++      if (gl_impl->shadow)
++        memcpy (gl_impl->shadow + offset, data, size);
++    }
++
+   if (cogl_driver_gl_catch_out_of_memory (COGL_DRIVER_GL (driver), error))
+     status = FALSE;
+ 
+@@ -476,3 +513,35 @@
+ cogl_buffer_impl_gl_init (CoglBufferImplGL *impl)
+ {
+ }
++
++void
++_cogl_rebuild_buffers (CoglContext *ctx)
++{
++  CoglDriver *driver = cogl_context_get_driver (ctx);
++  GHashTableIter iter;
++  gpointer key;
++
++  g_hash_table_iter_init (&iter, ctx->reset_buffers);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    {
++      CoglBuffer *buffer = key;
++      CoglBufferImplGL *impl = COGL_BUFFER_IMPL_GL (buffer->impl);
++
++      GE (driver, glGenBuffers (1, &impl->gl_handle));
++      if (buffer->store_created)
++        {
++          GE (driver, glBindBuffer (GL_ARRAY_BUFFER, impl->gl_handle));
++          GE (driver, glBufferData (GL_ARRAY_BUFFER, buffer->size,
++                                    impl->shadow, update_hints_to_gl_enum (buffer)));
++          if (!impl->shadow)
++            {
++              static const uint8_t zeros[16384];
++
++              for (gsize offset = 0; offset < buffer->size; offset += sizeof zeros)
++                GE (driver, glBufferSubData (GL_ARRAY_BUFFER, offset,
++                                             MIN (sizeof zeros, buffer->size - offset), zeros));
++            }
++        }
++    }
++  GE (driver, glBindBuffer (GL_ARRAY_BUFFER, 0));
++}
+--- a/cogl/cogl/driver/gl/cogl-driver-gl.c
++++ b/cogl/cogl/driver/gl/cogl-driver-gl.c
+@@ -132,12 +132,29 @@
+ static CoglGraphicsResetStatus
+ cogl_driver_gl_get_graphics_reset_status (CoglDriver *driver)
+ {
+-  int status;
+-
+-  if (!GE_HAS (driver, glGetGraphicsResetStatus))
+-    return COGL_GRAPHICS_RESET_STATUS_NO_ERROR;
+-
+-  GE_RET (status, driver, glGetGraphicsResetStatus ());
++  CoglContext *ctx = g_object_get_data (G_OBJECT (driver), "slate-context");
++  int status = GL_NO_ERROR;
++
++  if (GE_HAS (driver, glGetGraphicsResetStatus))
++    {
++      GE_RET (status, driver, glGetGraphicsResetStatus ());
++    }
++  if (ctx && ctx->swap_lost)
++    {
++      ctx->swap_lost = FALSE;
++      status = GL_UNKNOWN_CONTEXT_RESET_ARB;
++    }
++  if (status == GL_GUILTY_CONTEXT_RESET_ARB ||
++      status == GL_INNOCENT_CONTEXT_RESET_ARB ||
++      status == GL_UNKNOWN_CONTEXT_RESET_ARB)
++    {
++      if (ctx)
++        {
++          if (_cogl_recover_gl (ctx))
++            return COGL_GRAPHICS_RESET_STATUS_PURGED_CONTEXT_RESET;
++          g_warning ("Slate could not rebuild the GL context");
++        }
++    }
+   switch (status)
+     {
+     case GL_GUILTY_CONTEXT_RESET_ARB:
+--- a/cogl/cogl/driver/gl/cogl-pipeline-progend-glsl.c
++++ b/cogl/cogl/driver/gl/cogl-pipeline-progend-glsl.c
+@@ -791,6 +791,12 @@
+   CoglContext *ctx = pipeline->context;
+   CoglDriver *driver = cogl_context_get_driver (ctx);
+ 
++  if (shader->gl_handle && shader->generation != ctx->reset_generation)
++    {
++      shader->gl_handle = 0;
++      g_clear_object (&shader->compilation_pipeline);
++    }
++
+   if (shader->gl_handle)
+     {
+       if (!needs_recompile (shader, pipeline, shader->compilation_pipeline))
+@@ -836,6 +842,7 @@
+                       "void main () { cogl_hooks(); }\n";
+ 
+   GE_RET (shader->gl_handle, driver, glCreateShader (gl_type));
++  shader->generation = ctx->reset_generation;
+ 
+   _cogl_glsl_shader_set_source_with_boilerplate (ctx,
+                                                  shader->gl_handle,
+--- a/cogl/cogl/driver/gl/cogl-texture-driver-gl.c
++++ b/cogl/cogl/driver/gl/cogl-texture-driver-gl.c
+@@ -34,6 +34,7 @@
+ #include "cogl/driver/gl/cogl-texture-2d-gl-private.h"
+ #include "cogl/driver/gl/cogl-texture-gl-private.h"
+ #include "cogl/cogl-texture-2d-private.h"
++#include "cogl/cogl-bitmap-private.h"
+ 
+ #if defined (HAVE_EGL)
+ /* We need this define from GLES2, but can't include the header
+@@ -251,6 +252,9 @@
+     }
+ 
+   tex_2d->gl_internal_format = gl_intformat;
++  if (ctx->reset_textures)
++    _cogl_shadow_upload (tex_2d, upload_bmp, 0, 0, 0, 0, width, height,
++                         gl_format, gl_type);
+ 
+   g_object_unref (upload_bmp);
+ 
+@@ -562,3 +566,99 @@
+ cogl_texture_driver_gl_init (CoglTextureDriverGL *driver)
+ {
+ }
++
++/* Mirror only CPU uploads. A PBO offset is never a CPU pointer. */
++void
++_cogl_shadow_upload (CoglTexture2D *tex, CoglBitmap *bmp,
++                     int sx, int sy, int dx, int dy, int w, int h,
++                     GLenum format, GLenum type)
++{
++  CoglContext *ctx = cogl_texture_get_context (COGL_TEXTURE (tex));
++  int width = cogl_texture_get_width (COGL_TEXTURE (tex));
++  int height = cogl_texture_get_height (COGL_TEXTURE (tex));
++  int bpp = cogl_pixel_format_get_bytes_per_pixel (bmp->format, 0);
++  int stride = bmp->rowstride;
++  gsize size;
++  CoglBitmap *base = bmp;
++
++  while (base->shared_bmp)
++    base = base->shared_bmp;
++  if (base->buffer || !base->data || bpp <= 0 || w <= 0 || h <= 0 ||
++      sx < 0 || sy < 0 || dx < 0 || dy < 0 ||
++      sx > bmp->width - w || sy > bmp->height - h ||
++      dx > width - w || dy > height - h || stride < (gint64) bmp->width * bpp ||
++      !g_size_checked_mul (&size, (gsize) width * bpp, height))
++    return;
++
++  if (tex->shadow && (tex->shadow_format != format || tex->shadow_type != type ||
++                      tex->shadow_size != size))
++    {
++      ctx->shadow_bytes -= tex->shadow_size;
++      g_clear_pointer (&tex->shadow, g_free);
++      tex->shadow_size = 0;
++    }
++  if (!tex->shadow)
++    {
++      if (size > COGL_RECOVERY_SHADOW_LIMIT - ctx->shadow_bytes)
++        return;
++      tex->shadow = g_try_malloc0 (size);
++      if (!tex->shadow)
++        return;
++      ctx->shadow_bytes += size;
++      tex->shadow_size = size;
++      tex->shadow_format = format;
++      tex->shadow_type = type;
++    }
++  for (int row = 0; row < h; row++)
++    memcpy (tex->shadow + ((gsize) (dy + row) * width + dx) * bpp,
++            base->data + (gsize) (sy + row) * stride + (gsize) sx * bpp,
++            (gsize) w * bpp);
++}
++
++void
++_cogl_rebuild_textures (CoglContext *ctx)
++{
++  CoglDriver *driver = cogl_context_get_driver (ctx);
++  CoglDriverGLClass *klass = COGL_DRIVER_GL_GET_CLASS (driver);
++  GHashTableIter iter;
++  gpointer key;
++
++  GE (driver, glPixelStorei (GL_UNPACK_ALIGNMENT, 1));
++  g_hash_table_iter_init (&iter, ctx->reset_textures);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    {
++      CoglTexture2D *tex = key;
++      CoglTexture *texture = COGL_TEXTURE (tex);
++      CoglTextureDriverGL *td = COGL_TEXTURE_DRIVER_GL (cogl_texture_get_driver (texture));
++      GLenum internal, format, type;
++      int w = cogl_texture_get_width (texture);
++      int h = cogl_texture_get_height (texture);
++
++      if (!tex->gl_texture)
++        continue;
++      klass->pixel_format_to_gl (COGL_DRIVER_GL (driver), tex->internal_format,
++                                 &internal, &format, &type);
++      tex->gl_texture = COGL_TEXTURE_DRIVER_GL_GET_CLASS (td)->gen (
++        td, ctx, GL_TEXTURE_2D, tex->internal_format);
++      tex->gl_internal_format = internal;
++      tex->mipmaps_dirty = TRUE;
++      tex->gl_legacy_texobj_min_filter = tex->gl_legacy_texobj_mag_filter = GL_LINEAR;
++      tex->gl_legacy_texobj_wrap_mode_s = tex->gl_legacy_texobj_wrap_mode_t = GL_FALSE;
++      if (tex->shadow)
++        {
++          GE (driver, glTexImage2D (GL_TEXTURE_2D, 0, internal, w, h, 0,
++                                    tex->shadow_format, tex->shadow_type, tex->shadow));
++        }
++      else
++        {
++          /* Never sample uninitialized memory or resurrect a stale EGLImage. */
++          int rows = MIN (h, MAX (1, 65536 / w));
++          g_autofree uint8_t *zero = g_malloc0_n (w, 4 * rows);
++          GE (driver, glTexImage2D (GL_TEXTURE_2D, 0, internal, w, h, 0,
++                                    GL_RGBA, GL_UNSIGNED_BYTE, NULL));
++          for (int y = 0; y < h; y += rows)
++            GE (driver, glTexSubImage2D (GL_TEXTURE_2D, 0, 0, y, w, MIN (rows, h - y),
++                                         GL_RGBA, GL_UNSIGNED_BYTE, zero));
++        }
++    }
++}
+--- a/cogl/cogl/driver/gl/gl3/cogl-texture-driver-gl3.c
++++ b/cogl/cogl/driver/gl/gl3/cogl-texture-driver-gl3.c
+@@ -257,6 +257,11 @@
+ 
+   _cogl_bitmap_gl_unbind (source_bmp);
+ 
++  if (status && ctx->reset_textures && !level && COGL_IS_TEXTURE_2D (texture))
++    _cogl_shadow_upload (COGL_TEXTURE_2D (texture), source_bmp,
++                         src_x, src_y, dst_x, dst_y, width, height,
++                         source_gl_format, source_gl_type);
++
+   return status;
+ }
+ 
+--- a/cogl/cogl/winsys/cogl-onscreen-egl.c
++++ b/cogl/cogl/winsys/cogl-onscreen-egl.c
+@@ -36,6 +36,7 @@
+ typedef struct _CoglOnscreenEglPrivate
+ {
+   EGLSurface egl_surface;
++  unsigned int generation;
+ 
+   /* Can use PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC (or the EXT variant) */
+   EGLBoolean (*pf_eglSwapBuffersWithDamage) (EGLDisplay, EGLSurface, const EGLint *, EGLint);
+@@ -145,6 +146,13 @@
+   static gboolean warned = FALSE;
+   int age = 0;
+ 
++  /* Do not reuse pre-reset damage history. */
++  if (priv->generation != context->reset_generation)
++    {
++      priv->generation = context->reset_generation;
++      return 0;
++    }
++
+   if (!(egl_renderer->private_features & COGL_EGL_WINSYS_FEATURE_BUFFER_AGE))
+     return 0;
+ 
+@@ -202,7 +210,11 @@
+                                              priv->egl_surface,
+                                              n_rectangles,
+                                              egl_rectangles) == EGL_FALSE)
+-    g_warning ("Error reported by eglSwapBuffersRegion");
++      {
++        if (context->reset_textures && eglGetError () == EGL_CONTEXT_LOST)
++          context->swap_lost = TRUE;
++        g_warning ("Error reported by eglSwapBuffersRegion");
++      }
+ 
+   /* Update latest sync object after buffer swap */
+   cogl_framebuffer_flush (framebuffer);
+@@ -284,10 +296,18 @@
+                                              priv->egl_surface,
+                                              egl_rectangles,
+                                              n_rectangles) == EGL_FALSE)
+-        g_warning ("Error reported by eglSwapBuffersWithDamage");
++          {
++            if (context->reset_textures && eglGetError () == EGL_CONTEXT_LOST)
++              context->swap_lost = TRUE;
++            g_warning ("Error reported by eglSwapBuffersWithDamage");
++          }
+     }
+   else
+-    eglSwapBuffers (egl_renderer->edpy, priv->egl_surface);
++    {
++      if (!eglSwapBuffers (egl_renderer->edpy, priv->egl_surface) &&
++          context->reset_textures && eglGetError () == EGL_CONTEXT_LOST)
++        context->swap_lost = TRUE;
++    }
+ 
+   /* Update latest sync object after buffer swap */
+   cogl_framebuffer_flush (framebuffer);
+--- a/cogl/cogl/winsys/cogl-winsys-egl.c
++++ b/cogl/cogl/winsys/cogl-winsys-egl.c
+@@ -45,6 +45,10 @@
+ #include "cogl/winsys/cogl-winsys-egl.h"
+ #include "cogl/winsys/cogl-onscreen-egl.h"
+ 
++#include "cogl/driver/gl/cogl-driver-gl-private.h"
++#include "cogl/cogl-texture-2d-private.h"
++#include "cogl/driver/gl/cogl-pipeline-gl-private.h"
++
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <sys/types.h>
+@@ -296,8 +300,8 @@
+   CoglRendererEGL *egl_renderer = cogl_renderer_get_winsys_data (renderer);
+   CoglWinsysEGLClass *egl_class = COGL_WINSYS_EGL_GET_CLASS (winsys);
+   EGLDisplay edpy;
+-  EGLConfig config;
+-  EGLint attribs[11];
++  EGLConfig config = EGL_NO_CONFIG_KHR;
++  EGLint attribs[13];
+   EGLint cfg_attribs[COGL_MAX_EGL_CONFIG_ATTRIBS];
+   GError *config_error = NULL;
+   const char *error_message;
+@@ -364,7 +368,23 @@
+       attribs[i++] = EGL_CONTEXT_PRIORITY_HIGH_IMG;
+     }
+ 
++  gboolean robust =
++    cogl_renderer_get_driver_id (renderer) == COGL_DRIVER_ID_GL3 &&
++    g_strcmp0 (g_getenv ("MUTTER_SLATE_RECOVERY"), "1") == 0;
++  if (robust)
++    {
++      attribs[i++] = EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_KHR;
++      attribs[i++] = EGL_LOSE_CONTEXT_ON_RESET_KHR;
++    }
+   attribs[i++] = EGL_NONE;
++
++  if (robust)
++    {
++      egl_display->reset_config =
++        (egl_renderer->private_features & COGL_EGL_WINSYS_FEATURE_NO_CONFIG_CONTEXT)
++          ? EGL_NO_CONFIG_KHR : config;
++      memcpy (egl_display->reset_attribs, attribs, i * sizeof (EGLint));
++    }
+ 
+   if (egl_renderer->private_features &
+       COGL_EGL_WINSYS_FEATURE_NO_CONFIG_CONTEXT)
+@@ -382,6 +402,16 @@
+                                                    attribs);
+     }
+ 
++  if (robust && egl_display->egl_context == EGL_NO_CONTEXT)
++    {
++      g_warning ("Reset notification unavailable (EGL 0x%x), using normal context",
++                 eglGetError ());
++      egl_display->reset_attribs[0] = 0;
++      attribs[i - 3] = EGL_NONE;
++      egl_display->egl_context = eglCreateContext (edpy, egl_display->reset_config,
++                                                   EGL_NO_CONTEXT, attribs);
++    }
++
+   if (egl_display->egl_context == EGL_NO_CONTEXT)
+     {
+       error_message = "Unable to create a suitable EGL context";
+@@ -472,6 +502,14 @@
+   CoglDriver *driver = cogl_context_get_driver (context);
+ 
+   g_return_val_if_fail (egl_display->egl_context, FALSE);
++
++  if (egl_display->reset_attribs[0])
++    {
++      context->reset_pipelines = g_hash_table_new (NULL, NULL);
++      context->reset_buffers = g_hash_table_new (NULL, NULL);
++      context->reset_textures = g_hash_table_new (NULL, NULL);
++      g_object_set_data (G_OBJECT (driver), "slate-context", context);
++    }
+ 
+   memset (context->winsys_features, 0, sizeof (context->winsys_features));
+ 
+@@ -571,3 +609,114 @@
+ 
+   return egl_renderer->edpy;
+ }
++
++/* Called at the compositor's after-paint boundary with no draws in flight
++ * on this thread. The Cogl objects stay alive across EGL replacements. */
++gboolean
++_cogl_recover_gl (CoglContext *ctx)
++{
++  CoglDisplay *display = ctx->display;
++  CoglDisplayEGL *egl = display->winsys;
++  CoglRendererEGL *renderer = cogl_renderer_get_winsys_data (display->renderer);
++  CoglDriver *driver = cogl_context_get_driver (ctx);
++  CoglDriverGLPrivate *gl = cogl_driver_gl_get_private (COGL_DRIVER_GL (driver));
++  EGLContext old = egl->egl_context;
++  EGLContext next;
++  GHashTableIter iter;
++  gpointer key;
++  gint64 now = g_get_monotonic_time ();
++  gboolean complete = TRUE;
++
++  if (now - ctx->last_reset > 10 * G_USEC_PER_SEC)
++    ctx->consecutive_resets = 0;
++  ctx->last_reset = now;
++  if (++ctx->consecutive_resets > 3 || eglGetCurrentContext () != old)
++    return FALSE;
++
++  g_hash_table_iter_init (&iter, ctx->reset_buffers);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    if (((CoglBuffer *) key)->flags & COGL_BUFFER_FLAG_MAPPED)
++      return FALSE;
++  g_hash_table_iter_init (&iter, ctx->reset_textures);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    if (((CoglTexture2D *) key)->gl_target != GL_TEXTURE_2D)
++      return FALSE;
++
++  cogl_renderer_bind_api (display->renderer);
++  next = eglCreateContext (renderer->edpy, egl->reset_config,
++                           EGL_NO_CONTEXT, egl->reset_attribs);
++  if (next == EGL_NO_CONTEXT)
++    {
++      g_warning ("Unable to replace EGL context (0x%x)", eglGetError ());
++      return FALSE;
++    }
++
++  /* Invalidate compiled programs while their names still belong to the
++   * old context. The next draw recompiles from Cogl's pipeline state. */
++  g_clear_object (&ctx->current_pipeline);
++  for (guint i = 0; i < gl->texture_units->len; i++)
++    {
++      CoglTextureUnit *unit = &g_array_index (gl->texture_units, CoglTextureUnit, i);
++      g_clear_object (&unit->layer);
++      g_clear_object (&unit->matrix_stack);
++    }
++  g_array_set_size (gl->texture_units, 0);
++  gl->active_texture_unit = 1;
++  g_hash_table_iter_init (&iter, ctx->reset_pipelines);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    {
++      g_object_set_data (key, "program-state-progend-key", NULL);
++      g_object_set_data (key, "shader-state-key", NULL);
++      g_object_set_data (key, "shader-vertend-state-key", NULL);
++    }
++  for (GList *l = ctx->framebuffers; l; l = l->next)
++    _cogl_forget_framebuffer (l->data);
++  if (renderer->sync != EGL_NO_SYNC_KHR)
++    {
++      renderer->pf_eglDestroySync (renderer->edpy, renderer->sync);
++      renderer->sync = EGL_NO_SYNC_KHR;
++    }
++
++  if (!eglMakeCurrent (renderer->edpy, egl->current_draw_surface,
++                       egl->current_read_surface, next))
++    {
++      eglDestroyContext (renderer->edpy, next);
++      for (GList *l = ctx->framebuffers; l; l = l->next)
++        _cogl_rebuild_framebuffer (l->data);
++      return FALSE;
++    }
++  egl->current_context = egl->egl_context = next;
++  ctx->reset_generation++;
++  eglDestroyContext (renderer->edpy, old);
++
++  ctx->current_gl_program = 0;
++  ctx->current_draw_buffer = ctx->current_read_buffer = NULL;
++  ctx->current_draw_buffer_state_flushed = 0;
++  ctx->current_draw_buffer_changes = COGL_FRAMEBUFFER_STATE_ALL;
++  ctx->was_bound_to_onscreen = FALSE;
++  ctx->gl_blend_enable_cache = FALSE;
++  ctx->depth_test_enabled_cache = FALSE;
++  ctx->depth_test_function_cache = COGL_DEPTH_TEST_FUNCTION_LESS;
++  ctx->depth_writing_enabled_cache = TRUE;
++  ctx->depth_range_near_cache = 0;
++  ctx->depth_range_far_cache = 1;
++  ctx->current_gl_dither_enabled = TRUE;
++  if (ctx->current_clip_stack_valid)
++    g_clear_pointer (&ctx->current_clip_stack, _cogl_clip_stack_unref);
++  ctx->current_clip_stack_valid = FALSE;
++  _cogl_bitmask_clear_all (&ctx->enabled_custom_attributes);
++
++  COGL_DRIVER_GET_CLASS (driver)->context_init (driver, ctx);
++  _cogl_rebuild_samplers (ctx);
++  _cogl_rebuild_buffers (ctx);
++  _cogl_rebuild_textures (ctx);
++  for (GList *l = ctx->framebuffers; l; l = l->next)
++    if (!_cogl_rebuild_framebuffer (l->data))
++      complete = FALSE;
++  if (gl->glGetError () != GL_NO_ERROR || !complete)
++    return FALSE;
++  g_message ("Slate rebuilt GL context with %u textures, %u buffers, %zu shadow bytes",
++             g_hash_table_size (ctx->reset_textures),
++             g_hash_table_size (ctx->reset_buffers), ctx->shadow_bytes);
++  return TRUE;
++}
+--- a/cogl/cogl/winsys/cogl-winsys-egl.h
++++ b/cogl/cogl/winsys/cogl-winsys-egl.h
+@@ -150,7 +150,10 @@
+ 
+   /* Platform specific display data */
+   void *platform;
++  EGLint reset_attribs[13];
++  EGLConfig reset_config;
+ } CoglDisplayEGL;
++
+ 
+ 
+ COGL_EXPORT EGLBoolean
+--- a/src/wayland/meta-wayland-buffer.c
++++ b/src/wayland/meta-wayland-buffer.c
+@@ -490,6 +490,14 @@
+   EGLImageKHR egl_image;
+   CoglEglImageFlags flags;
+   CoglTexture *texture_2d;
++
++  /* Only reimport on a new client attachment. Keep a placeholder for
++   * pre-reset content until the client supplies its buffer again. */
++  if (buffer->import_generation != cogl_context_get_reset_generation (cogl_context))
++    {
++      g_clear_object (&buffer->egl_image.texture);
++      buffer->import_generation = cogl_context_get_reset_generation (cogl_context);
++    }
+ 
+   if (buffer->egl_image.texture)
+     {
+--- a/src/wayland/meta-wayland-buffer.h
++++ b/src/wayland/meta-wayland-buffer.h
+@@ -52,6 +52,7 @@
+   struct wl_listener destroy_listener;
+ 
+   unsigned int use_count;
++  unsigned int import_generation;
+ 
+   gboolean is_y_inverted;
+ 
+--- a/src/wayland/meta-wayland-dma-buf.c
++++ b/src/wayland/meta-wayland-dma-buf.c
+@@ -382,6 +382,14 @@
+   const MetaFormatInfo *format_info;
+   MetaDrmFormatBuf format_buf;
+ 
++  /* Only reimport on a new client attachment. Keep a placeholder for
++   * pre-reset content until the client supplies its buffer again. */
++  if (buffer->import_generation != cogl_context_get_reset_generation (cogl_context))
++    {
++      g_clear_object (&buffer->dma_buf.texture);
++      buffer->import_generation = cogl_context_get_reset_generation (cogl_context);
++    }
++
+   if (buffer->dma_buf.texture)
+     return TRUE;
+ 

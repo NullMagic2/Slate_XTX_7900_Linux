@@ -208,6 +208,8 @@ struct slate_dm {
 
     /* Power gets each commit's outputs from deferred work, retried while busy. */
     struct delayed_work power_work;
+    /* Committed values only. No borrowed DRM state survives commit_hw_done. */
+    struct slate_display_output_timing timings[SLATE_DM_MAX_CRTCS];
 
     /* Hotplug work: bits are link indices whose HPD or HPD RX fired. */
     struct work_struct hotplug_work;

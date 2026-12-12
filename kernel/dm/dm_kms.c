@@ -29,6 +29,8 @@
 
 #include "dm.h"
 #include "inc/core_types.h"
+#include "dc_dmub_srv.h"
+#include "inc/link_enc_cfg.h"
 #include "modules/inc/mod_freesync.h"
 #include "modules/inc/mod_info_packet.h"
 
@@ -193,19 +195,15 @@ int slate_dm_freeze(struct slate_dm *dm, u64 *copy)
         return 0;
     }
 
-    state = dc_state_create_copy(dm->dc->current_state);
-    if (!state) {
-        mutex_unlock(&dm->dc_lock);
-        return -ENOMEM;
-    }
-
     dc_allow_idle_optimizations(dm->dc, false);
+    state = dc_state_create_copy(dm->dc->current_state);
+    /* Even without a copy, quiesce the hardware before Mode1. */
     slate_dm_commit_zero_streams(dm);
     slate_dm_irq_suspend(dm);
     mutex_unlock(&dm->dc_lock);
 
     *copy = (u64)(uintptr_t)state;
-    return 0;
+    return state ? 0 : -ENOMEM;
 }
 
 /* dm_resume after a reset: restart DMUB and DC, commit the frozen streams again with
@@ -222,12 +220,24 @@ int slate_dm_replay(struct slate_dm *dm, u64 copy)
     if (!dm->dc || dm->lost)
         goto thaw;
 
+    /* Zero-stream commit cleared encoder assignments on the live state only. */
+    if (state)
+        link_enc_cfg_copy(dm->dc->current_state, state);
+
     error = slate_dm_dmub_hw_init(dm);
     if (error)
         goto thaw;
 
+    /* dc_resume only resumes links. Like amdgpu_dm, reinitialize DCN and
+     * synchronize clocks after the ASIC reset before programming any stream. */
+    drm_info(dm->drm, "Mode1 display: restoring D0, streams=%u\n",
+             state ? state->stream_count : 0);
+    dc_dmub_srv_set_power_state(dm->dc->ctx->dmub_srv, DC_ACPI_CM_POWER_STATE_D0);
+    dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D0);
     dc_resume(dm->dc);
-    slate_dm_irq_resume(dm);
+    if (dc_is_dmub_outbox_supported(dm->dc))
+        dc_enable_dmub_outbox(dm->dc);
+    drm_info(dm->drm, "Mode1 display: DCN ready, restoring streams\n");
 
     if (state && state->stream_count) {
         struct dc_commit_streams_params params = { 0 };
@@ -245,12 +255,14 @@ int slate_dm_replay(struct slate_dm *dm, u64 copy)
         params.stream_count = state->stream_count;
         params.power_source = DC_POWER_SOURCE_AC;
 
+        dc_exit_ips_for_hw_access(dm->dc);
         if (dc_commit_streams(dm->dc, &params) != DC_OK)
             error = -EIO;
 
         for (index = 0; !error && index < state->stream_count; index++) {
             struct dc_surface_update updates[MAX_SURFACES] = { 0 };
             struct dc_stream_status *status = &state->stream_status[index];
+            struct dc_stream_update stream_update = { .stream = state->streams[index] };
             int plane;
 
             for (plane = 0; plane < status->plane_count && plane < MAX_SURFACES; plane++) {
@@ -258,11 +270,17 @@ int slate_dm_replay(struct slate_dm *dm, u64 copy)
                 updates[plane].surface->force_full_update = true;
             }
 
-            dc_update_planes_and_stream(dm->dc, updates, status->plane_count, state->streams[index], NULL);
+            if (status->plane_count > MAX_SURFACES ||
+                !dc_update_planes_and_stream(dm->dc, updates, status->plane_count,
+                                             state->streams[index], &stream_update))
+                error = -EIO;
         }
     }
 
+    if (!error)
+        slate_dm_irq_resume(dm);
 thaw:
+    drm_info(dm->drm, "Mode1 display: replay status=%d\n", error);
     dm->frozen = false;
     mutex_unlock(&dm->dc_lock);
     wake_up_all(&dm->thaw);
@@ -301,11 +319,16 @@ int slate_dm_suspend(struct slate_dm *dm, u64 *saved)
         slate_dm_mst_suspend(dm);
     }
 
+    /* The disable commit can queue a memory clock update. Drain it before
+     * powering down. Hotplug and suspend share the ordered display queue. */
+    cancel_delayed_work_sync(&dm->power_work);
     mutex_lock(&dm->dc_lock);
 
     if (dm->dc && dm->hw_ready) {
         slate_dm_irq_suspend(dm);
+        WRITE_ONCE(dm->hw_ready, false);
         dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D3);
+        dc_dmub_srv_set_power_state(dm->dc->ctx->dmub_srv, DC_ACPI_CM_POWER_STATE_D3);
     }
 
     mutex_unlock(&dm->dc_lock);
@@ -326,8 +349,12 @@ int slate_dm_resume(struct slate_dm *dm, u64 saved)
     error = slate_dm_dmub_hw_init(dm);
 
     if (!error) {
+        if (dc_is_dmub_outbox_supported(dm->dc))
+            dc_enable_dmub_outbox(dm->dc);
+        dc_dmub_srv_set_power_state(dm->dc->ctx->dmub_srv, DC_ACPI_CM_POWER_STATE_D0);
         dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D0);
         dc_resume(dm->dc);
+        WRITE_ONCE(dm->hw_ready, true);
         slate_dm_irq_resume(dm);
 
         for (index = 0; index < dm->dc->link_count && index < SLATE_DM_MAX_LINKS; index++) {
@@ -344,6 +371,9 @@ int slate_dm_resume(struct slate_dm *dm, u64 saved)
         return error;
 
     slate_dm_connector_detect_all(dm);
+    mutex_lock(&dm->dc_lock);
+    slate_dm_report_timings(dm);
+    mutex_unlock(&dm->dc_lock);
     slate_dm_cec_suspend(dm, false);
     /* Hub topologies come back before the saved state needs their payloads. */
     slate_dm_mst_resume(dm);
@@ -538,7 +568,9 @@ static int slate_dm_check_streams(struct slate_dm *dm, struct drm_atomic_state *
 
             new_state->stream = NULL;
 
-            if (new_base->enable) {
+            /* DPMS off leaves the mode enabled. Like modereset_required()
+             * in amdgpu_dm, remove the stream until ACTIVE returns. */
+            if (new_base->enable && new_base->active) {
                 if (!connector)
                     return -EINVAL;
 
@@ -599,7 +631,7 @@ static int slate_dm_check_planes(struct slate_dm *dm, struct drm_atomic_state *s
 
         new_state->dc_state = NULL;
 
-        if (!new_base->fb || !new_base->visible || !crtc_state || !crtc_state->enable)
+        if (!new_base->fb || !new_base->visible || !crtc_state || !crtc_state->active)
             continue;
 
         dc_plane = dc_create_plane_state(dm->dc);
@@ -956,6 +988,9 @@ static void slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, s
     kfree(surfaces);
 }
 
+static void slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
+                                  struct drm_crtc_state *new_base);
+
 /* amdgpu_dm_atomic_commit_tail, reduced: wait out a reset, commit the validated
  * streams, program planes with their flip events armed, cursors, send the remaining
  * events, then the helpers' bookkeeping. */
@@ -969,6 +1004,8 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     struct drm_plane *plane;
     struct drm_crtc *crtc;
     int index;
+
+    bool committed = true;
 
     /* As amdgpu_dm_atomic_commit_tail: the vblank code times each CRTC from the mode set here. */
     drm_atomic_helper_update_legacy_modeset_state(drm, state);
@@ -992,7 +1029,13 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
             params.stream_count = dm_state->context->stream_count;
             params.power_source = DC_POWER_SOURCE_AC;
 
-            if (dc_commit_streams(dm->dc, &params) != DC_OK)
+            for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
+                if (old_base->active != new_base->active)
+                    drm_info(drm, "display CRTC %u active %d -> %d, streams=%u\n",
+                             crtc->base.id, old_base->active, new_base->active, params.stream_count);
+            }
+            committed = dc_commit_streams(dm->dc, &params) == DC_OK;
+            if (!committed)
                 drm_err(drm, "DC refused the commit's streams\n");
         }
 
@@ -1008,6 +1051,12 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
 
             slate_dm_commit_planes(dm, crtc, crtc_state, dm_state->context != NULL || new_base->color_mgmt_changed);
             slate_dm_update_vrr(dm, to_slate_crtc(crtc), crtc_state);
+        }
+
+        if (committed) {
+            for_each_new_crtc_in_state(state, crtc, new_base, index)
+                slate_dm_cache_timing(dm, crtc, new_base);
+            slate_dm_report_timings(dm);
         }
     }
 
@@ -1030,7 +1079,6 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     drm_atomic_helper_commit_hw_done(state);
     drm_atomic_helper_wait_for_flip_done(drm, state);
     drm_atomic_helper_cleanup_planes(drm, state);
-    slate_dm_report_timings(dm);
 }
 
 static const struct drm_mode_config_funcs slate_dm_mode_funcs = {
@@ -1182,7 +1230,33 @@ u32 slate_dm_bpc(enum dc_color_depth depth)
     }
 }
 
-/* Every enabled CRTC's timing goes to Rust for the idle memory clock policy (PM10). */
+/* The commit owns new_base until commit_hw_done. Hotplug must never chase
+ * crtc->state, which a nonblocking commit can replace and free concurrently. */
+static void slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
+                                  struct drm_crtc_state *new_base)
+{
+    struct slate_dm_crtc_state *state = to_slate_crtc_state(new_base);
+    struct slate_display_output_timing *output = &dm->timings[drm_crtc_index(crtc)];
+    struct dc_stream_state *stream = state->stream;
+    struct slate_dm_connector *connector;
+
+    memset(output, 0, sizeof(*output));
+    if (!new_base->active || !stream)
+        return;
+
+    connector = stream->dm_stream_context;
+    output->active = 1;
+    output->h_active = stream->timing.h_addressable;
+    output->v_active = stream->timing.v_addressable;
+    output->h_total = stream->timing.h_total;
+    output->v_total = stream->timing.v_total;
+    output->pixel_clock_khz = stream->timing.pix_clk_100hz / 10;
+    output->bpc = slate_dm_bpc(stream->timing.display_color_depth);
+    output->vrr_state = state->freesync_config.state;
+    output->vrr_min_hz = connector ? connector->min_vfreq : 0;
+    output->vrr_max_hz = connector ? connector->max_vfreq : 0;
+}
+
 void slate_dm_report_timings(struct slate_dm *dm)
 {
     struct slate_display_output_timing outputs[SLATE_XTX_DISPLAY_MAX_OUTPUTS] = { 0 };
@@ -1190,27 +1264,10 @@ void slate_dm_report_timings(struct slate_dm *dm)
     int count = 0;
     int index;
 
+    lockdep_assert_held(&dm->dc_lock);
     for (index = 0; index < dm->num_crtcs && count < SLATE_XTX_DISPLAY_MAX_OUTPUTS; index++) {
-        struct slate_dm_crtc *crtc = dm->crtcs[index];
-        struct slate_dm_crtc_state *state = to_slate_crtc_state(crtc->base.state);
-        struct slate_dm_connector *connector;
-        struct dc_stream_state *stream = state->stream;
-
-        if (!stream || !state->base.active)
-            continue;
-
-        connector = stream->dm_stream_context;
-        outputs[count].active = 1;
-        outputs[count].h_active = stream->timing.h_addressable;
-        outputs[count].v_active = stream->timing.v_addressable;
-        outputs[count].h_total = stream->timing.h_total;
-        outputs[count].v_total = stream->timing.v_total;
-        outputs[count].pixel_clock_khz = stream->timing.pix_clk_100hz / 10;
-        outputs[count].bpc = slate_dm_bpc(stream->timing.display_color_depth);
-        outputs[count].vrr_state = state->freesync_config.state;
-        outputs[count].vrr_min_hz = connector ? connector->min_vfreq : 0;
-        outputs[count].vrr_max_hz = connector ? connector->max_vfreq : 0;
-        count++;
+        if (dm->timings[index].active)
+            outputs[count++] = dm->timings[index];
     }
 
     for (index = 0; index < dm->num_connectors; index++) {

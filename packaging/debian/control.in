@@ -4,13 +4,17 @@ Architecture: amd64
 Section: kernel
 Priority: optional
 Maintainer: Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>
-Depends: dkms (>= 3), @HEADERS@, build-essential, make, binutils, kmod, python3, udev, util-linux, cargo (>= 1.93), rustc (>= 1.93), rust-src (>= 1.93), @FIRMWARE@
-Recommends: initramfs-tools
-Suggests: rocminfo, mesa-utils
+Provides: slate-display (= @DEBVERSION@)
+Conflicts: slate-display
+Replaces: slate-display
+Depends: dkms (>= 3), @HEADERS@, build-essential, make, binutils, kmod, python3, python3-gi, gir1.2-glib-2.0, fonts-dejavu-core, libc6 (>= 2.39), libgcc-s1 (>= 4.2), udev, util-linux, cargo (>= 1.93), rustc (>= 1.93), rust-src (>= 1.93), @FIRMWARE@
+Recommends: initramfs-tools, xwayland, colord
+Suggests: rocminfo, mesa-utils, gnome-shell
 Installed-Size: @SIZE@
-Description: Slate XTX 7900, experimental Navi 31 DKMS driver for @TARGET@
- DKMS builds slate_xtx_7900.ko for the running kernel and future kernel updates.
+Description: Slate XTX 7900, Navi 31 driver and Slate Display for @TARGET@
+ The experimental DKMS driver builds slate_xtx_7900.ko for the running kernel and future kernel updates.
  On compatible GRUB and initramfs-tools systems, the default boot entry
  starts Slate on a single detected 24 GB RX 7900 XTX with automatic runtime
  power management. Standard Linux entries retain amdgpu for recovery.
- Includes the manual bind, VRAM reserve and ROCm tools.
+ Slate Display provides monitor color controls, ICC profile selection and a
+ display layout picker for GNOME. Includes bind, VRAM reserve and ROCm tools.

@@ -2028,3 +2028,35 @@ fn cs_maps_the_user_fence_once_and_applies_the_byte_offset() {
     drop(manager);
     assert_no_live_owners();
 }
+
+#[test]
+fn sleep_snapshot_waits_for_writers_and_abort_discards_old_pixels() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (bo, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    let pin = manager.pin_for_job(&manager.bo_ref(bo).unwrap()).unwrap();
+    let offset = manager.bo_ref(bo).unwrap().placement().offset as usize;
+    let entries = [ReserveEntry { bo: manager.bo_ref(bo).unwrap(), usage: Usage::Write }];
+    let reservation = manager.reserve(&entries).unwrap();
+    manager.attach_fence(&mut fences, &reservation, &entries, file, &FenceRef::new(2, 7)).unwrap();
+    manager.release(reservation);
+    fences.hung.push(2);
+    assert_eq!(manager.backup_pinned(&mut bridge, &mut fences), Err(Error::TimedOut));
+    assert_eq!(manager.drop_pinned_backups(), 0);
+    fences.hung.clear();
+    for value in [11, 22, 33] {
+        bridge.vram[offset] = value;
+        assert_eq!(manager.backup_pinned(&mut bridge, &mut fences).unwrap(), 1);
+        if value == 11 {
+            assert_eq!(manager.drop_pinned_backups(), 1);
+            continue;
+        }
+        bridge.vram[offset] = 0;
+        manager.rebuild_after_vram_loss(&mut bridge).unwrap();
+        assert_eq!(manager.restore_pinned(&mut bridge, &mut fences).unwrap(), 1);
+        assert_eq!(bridge.vram[offset], value);
+        assert_eq!(manager.drop_pinned_backups(), 0);
+    }
+    manager.unpin_job(&mut bridge, &mut fences, pin);
+    manager.file_close(&mut bridge, &mut fences, file);
+}

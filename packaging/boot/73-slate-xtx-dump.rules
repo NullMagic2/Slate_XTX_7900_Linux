@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="devcoredump", KERNEL=="devcd[0-9]*", DRIVERS=="slate_xtx_7900", TAG+="systemd", ENV{SYSTEMD_WANTS}+="slate-xtx-dump@%k.service"

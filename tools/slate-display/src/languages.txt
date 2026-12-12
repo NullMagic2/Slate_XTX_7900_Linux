@@ -3,8 +3,6 @@ Display color|Χρώμα οθόνης|Color de pantalla|Cores da tela|Cores do e
 Preview|Προεπισκόπηση|Vista previa|Prévia|Pré-visualização
 Compare|Σύγκριση|Comparar|Comparar|Comparar
 Current|Τώρα|Actual|Atual|Atual
-Color profile|Προφίλ χρώματος|Perfil de color|Perfil de cor|Perfil de cor
-+  Save profile|+  Αποθήκευση|+  Guardar perfil|+  Salvar perfil|+  Guardar perfil
 Tone|Τόνος|Tono|Tom|Tom
 Brightness|Φωτεινότητα|Brillo|Brilho|Brilho
 Contrast|Αντίθεση|Contraste|Contraste|Contraste
@@ -13,7 +11,6 @@ Color balance|Ισορροπία χρωμάτων|Balance de color|Equilíbrio d
 Red|Κόκκινο|Rojo|Vermelho|Vermelho
 Green|Πράσινο|Verde|Verde|Verde
 Blue|Μπλε|Azul|Azul|Azul
-Preview only until applied   ·   Digital brightness|Μόνο προεπισκόπηση   ·   Ψηφιακή φωτεινότητα|Solo vista previa   ·   Brillo digital|Apenas prévia   ·   Brilho digital|Apenas pré-visualização   ·   Brilho digital
 Reset to defaults|Επαναφορά|Restablecer|Restaurar padrões|Repor predefinições
 Apply changes|Εφαρμογή|Aplicar cambios|Aplicar alterações|Aplicar alterações
 Natural|Φυσικό|Natural|Natural|Natural
@@ -21,24 +18,17 @@ Warm evening|Ζεστό βράδυ|Atardecer cálido|Entardecer quente|Entardece
 Cool daylight|Ψυχρό φως ημέρας|Luz diurna fría|Luz do dia fria|Luz do dia fria
 Cinema|Σινεμά|Cine|Cinema|Cinema
 Custom|Προσαρμοσμένο|Personalizado|Personalizado|Personalizado
-Save color profile|Αποθήκευση προφίλ χρώματος|Guardar perfil de color|Salvar perfil de cor|Guardar perfil de cor
 Reuse these adjustments on any display.|Χρησιμοποιήστε τις ρυθμίσεις σε κάθε οθόνη.|Usa estos ajustes en cualquier pantalla.|Use estes ajustes em qualquer tela.|Use estes ajustes em qualquer ecrã.
-Save profile|Αποθήκευση|Guardar perfil|Salvar perfil|Guardar perfil
-Delete profile?|Διαγραφή προφίλ;|¿Eliminar perfil?|Excluir perfil?|Eliminar perfil?
 The current display settings will remain unchanged.|Οι ρυθμίσεις της οθόνης δεν θα αλλάξουν.|Los ajustes de pantalla no cambiarán.|Os ajustes da tela serão mantidos.|As definições do ecrã serão mantidas.
 Delete|Διαγραφή|Eliminar|Excluir|Eliminar
-Keep these colors?|Διατήρηση χρωμάτων;|¿Conservar estos colores?|Manter estas cores?|Manter estas cores?
-Check your desktop before confirming.|Ελέγξτε την επιφάνεια εργασίας πριν επιβεβαιώσετε.|Comprueba el escritorio antes de confirmar.|Confira a área de trabalho antes de confirmar.|Verifique o ambiente de trabalho antes de confirmar.
 Keep changes|Διατήρηση|Conservar|Manter alterações|Manter alterações
 Choose a display|Επιλογή οθόνης|Elegir pantalla|Selecionar tela|Escolher ecrã
 Switching displays discards unapplied edits.|Η αλλαγή οθόνης ακυρώνει τις εκκρεμείς αλλαγές.|Cambiar de pantalla descarta los ajustes sin aplicar.|Trocar de tela descarta ajustes não aplicados.|Mudar de ecrã descarta alterações por aplicar.
-Color profiles|Προφίλ χρώματος|Perfiles de color|Perfis de cor|Perfis de cor
 Choose a preset or a saved adjustment.|Επιλέξτε ένα έτοιμο ή αποθηκευμένο προφίλ.|Elige un perfil predefinido o guardado.|Escolha um perfil predefinido ou salvo.|Escolha um perfil predefinido ou guardado.
 Revert|Αναίρεση|Revertir|Reverter|Reverter
 Done|Τέλος|Listo|Concluído|Concluído
 Cancel|Άκυρο|Cancelar|Cancelar|Cancelar
 Reverting in {} s|Αναίρεση σε {} δευτ.|Se revertirá en {} s|Revertendo em {} s|A reverter dentro de {} s
-Profile name|Όνομα προφίλ|Nombre del perfil|Nome do perfil|Nome do perfil
 Back|Πίσω|Atrás|Voltar|Voltar
 Next|Επόμενο|Siguiente|Avançar|Seguinte
 No display|Χωρίς οθόνη|Sin pantalla|Sem tela|Sem ecrã
@@ -48,9 +38,7 @@ No display found. Click the display selector to retry.|Δεν βρέθηκε ο�
 Display settings applied|Οι ρυθμίσεις εφαρμόστηκαν|Ajustes aplicados|Ajustes aplicados|Definições aplicadas
 Previous settings restored|Επαναφορά προηγούμενων ρυθμίσεων|Ajustes anteriores restaurados|Ajustes anteriores restaurados|Definições anteriores repostas
 These settings are already active|Οι ρυθμίσεις είναι ήδη ενεργές|Estos ajustes ya están activos|Estes ajustes já estão ativos|Estas definições já estão ativas
-Enter a name for your profile.|Εισαγάγετε όνομα προφίλ.|Escribe un nombre para tu perfil.|Digite um nome para o perfil.|Introduza um nome para o perfil.
 Choose a different name. This one is in use.|Αυτό το όνομα χρησιμοποιείται ήδη.|Ese nombre ya está en uso.|Esse nome já está em uso.|Este nome já está a ser utilizado.
-Profile saved|Το προφίλ αποθηκεύτηκε|Perfil guardado|Perfil salvo|Perfil guardado
 Dark theme|Σκούρο θέμα|Tema oscuro|Tema escuro|Tema escuro
 Light theme|Φωτεινό θέμα|Tema claro|Tema claro|Tema claro
 Detect|Ανίχνευση|Detectar|Detectar|Detetar
@@ -65,7 +53,6 @@ The preview expired. Apply your settings again.|Η προεπισκόπηση έ
 The desktop changed the colors during preview.|Η επιφάνεια εργασίας άλλαξε τα χρώματα.|El escritorio cambió los colores durante la vista previa.|As cores mudaram durante a prévia.|As cores mudaram durante a pré-visualização.
 Monitor layout changed. Reopen the panel.|Άλλαξε η διάταξη των οθονών. Ανοίξτε ξανά το πλαίσιο.|La disposición cambió. Vuelve a abrir el panel.|O layout mudou. Reabra o painel.|A disposição mudou. Reabra o painel.
 GNOME did not retain the adjustment. Check Night Light or HDR.|Το GNOME απέρριψε τη ρύθμιση. Ελέγξτε νυχτερινό φως και HDR.|GNOME descartó el ajuste. Revisa Luz nocturna o HDR.|O GNOME descartou o ajuste. Verifique a luz noturna ou HDR.|O GNOME rejeitou o ajuste. Verifique a luz noturna ou HDR.
-Cannot read saved profiles. Check profiles.json.|Σφάλμα ανάγνωσης του profiles.json.|No se pudo leer profiles.json.|Não foi possível ler profiles.json.|Não foi possível ler profiles.json.
 Cannot reach the desktop color service.|Η υπηρεσία χρωμάτων δεν αποκρίνεται.|El servicio de color no responde.|O serviço de cor não responde.|O serviço de cor não responde.
 No display selected|Δεν επιλέχθηκε οθόνη|Ninguna pantalla seleccionada|Nenhuma tela selecionada|Nenhum ecrã selecionado
 Project|Προβολή|Proyectar|Projetar|Projetar
@@ -86,3 +73,23 @@ The monitor layout changed. Try again.|Η διάταξη των οθονών ά�
 GNOME could not apply this layout.|Το GNOME δεν μπόρεσε να εφαρμόσει τη διάταξη.|GNOME no pudo aplicar esta disposición.|O GNOME não conseguiu aplicar esta disposição.|O GNOME não conseguiu aplicar esta disposição.
 Confirm or revert the other preview first.|Επιβεβαιώστε ή αναιρέστε την άλλη προεπισκόπηση.|Confirma o revierte primero la otra vista previa.|Confirme ou reverta a outra prévia primeiro.|Confirme ou reverta a outra pré-visualização primeiro.
 This layout is already active.|Η διάταξη είναι ήδη ενεργή.|Esta disposición ya está activa.|Esta disposição já está ativa.|Esta disposição já está ativa.
+Preset|Προρύθμιση|Ajuste|Ajuste|Predefinição
++  Save|+  Αποθήκευση|+  Guardar|+  Salvar|+  Guardar
+Save new preset|Νέα προρύθμιση|Guardar nuevo ajuste|Salvar novo ajuste|Guardar predefinição
+Save preset|Αποθήκευση|Guardar ajuste|Salvar ajuste|Guardar predefinição
+Delete preset?|Διαγραφή προρύθμισης;|¿Eliminar ajuste?|Excluir ajuste?|Eliminar predefinição?
+Presets|Προρυθμίσεις|Ajustes|Ajustes|Predefinições
+Preset name|Όνομα προρύθμισης|Nombre del ajuste|Nome do ajuste|Nome da predefinição
+Enter a name for your preset.|Δώστε όνομα στην προρύθμιση.|Escribe un nombre para el ajuste.|Digite um nome para o ajuste.|Introduza um nome para a predefinição.
+Preset saved|Η προρύθμιση αποθηκεύτηκε|Ajuste guardado|Ajuste salvo|Predefinição guardada
+Cannot read saved presets. Check profiles.json.|Σφάλμα ανάγνωσης του profiles.json.|No se pudo leer profiles.json.|Não foi possível ler profiles.json.|Não foi possível ler profiles.json.
+Monitor ICC|ICC οθόνης|ICC del monitor|ICC do monitor|ICC do monitor
+Monitor profile (ICC)|Προφίλ οθόνης (ICC)|Perfil del monitor (ICC)|Perfil do monitor (ICC)|Perfil do monitor (ICC)
+Applies across the desktop on this monitor.|Ισχύει για όλη την επιφάνεια εργασίας σε αυτή την οθόνη.|Se aplica a todo el escritorio de este monitor.|Aplica-se a toda a área de trabalho deste monitor.|Aplica-se a todo o ambiente de trabalho deste monitor.
+Unavailable|Μη διαθέσιμο|No disponible|Indisponível|Indisponível
+System defaults restored|Επαναφορά προεπιλογών συστήματος|Valores del sistema restaurados|Padrões do sistema restaurados|Predefinições do sistema repostas
+Monitor profiles unavailable.|Τα προφίλ οθόνης δεν είναι διαθέσιμα.|Perfiles del monitor no disponibles.|Perfis do monitor indisponíveis.|Perfis do monitor indisponíveis.
+Monitor profile change failed.|Αποτυχία αλλαγής προφίλ οθόνης.|Error al cambiar el perfil del monitor.|Falha ao alterar o perfil do monitor.|Falha ao alterar o perfil do monitor.
+Are these display settings correct?|Είναι σωστές οι ρυθμίσεις οθόνης;|¿Es correcta esta configuración de pantalla?|Estas configurações de tela estão corretas?|Estas definições do ecrã estão corretas?
+Is this the correct monitor?|Είναι αυτή η σωστή οθόνη;|¿Es este el monitor correcto?|Este é o monitor correto?|É este o monitor correto?
+Keep changes to confirm. Otherwise the previous settings will return.|Επιλέξτε «Διατήρηση» ή θα επανέλθουν οι προηγούμενες ρυθμίσεις.|Pulsa «Conservar» o se restaurará la configuración anterior.|Selecione “Manter alterações” ou os ajustes anteriores voltarão.|Escolha «Manter alterações» ou serão repostas as definições anteriores.

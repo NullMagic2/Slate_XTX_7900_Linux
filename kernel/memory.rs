@@ -582,6 +582,22 @@ fn record_faults(slot: &MemorySlot, state: &mut MemoryState) {
     }
 }
 
+/// Fault diagnostics must not wait for a client blocked on GPU completion.
+/// No processing of pending frees, fence waits or reserve work here.
+pub fn try_snapshot(index: usize, f: impl FnOnce(&mut MemoryState)) -> bool {
+    let Some(slot) = SLOTS.get(index) else { return false };
+    // SAFETY: index is valid. The caller has not yet acquired the device lock.
+    if unsafe { crate::slate_xtx_bridge_memory_trylock(index as u32) } < 0 {
+        return false;
+    }
+    // SAFETY: the memory mutex exclusively protects the attached state.
+    let state = unsafe { &mut *slot.inner.get() };
+    let result = state.as_mut().filter(|_| slot.state.load(Ordering::Acquire) == SLOT_ATTACHED).map(f);
+    // SAFETY: paired with successful trylock above.
+    unsafe { slate_xtx_bridge_memory_unlock(index as u32) };
+    result.is_some()
+}
+
 /// Runs f with the device's memory state under its lock; None when not attached.
 pub fn with_memory<R>(index: usize, f: impl FnOnce(&mut MemoryState) -> R) -> Option<R> {
     let slot = SLOTS.get(index)?;
@@ -618,11 +634,9 @@ pub fn with_memory<R>(index: usize, f: impl FnOnce(&mut MemoryState) -> R) -> Op
 /// stack check does not charge its depth to every indirect call.
 pub fn memory_work(cookie: u64) {
     if let Some((index, _)) = slot_of(cookie) {
-        if crate::recovery::take_memory_restore_pending(index) {
-            let _ = restore_after_reset(index);
+        if !crate::recovery::is_cpu_revoked(index) {
+            let _ = with_memory(index, crate::reserve::restore);
         }
-
-        let _ = with_memory(index, crate::reserve::restore);
 
         // Outside the memory lock: replace emergency pages a buffer kept.
         crate::reserve::refill(index);
@@ -959,7 +973,7 @@ pub fn restore_page_tables(index: usize) -> Result<()> {
     with_memory(index, |state| state.manager.rebuild_after_vram_loss(&mut state.bridge)).unwrap_or(Ok(()))
 }
 
-/// Hibernation freeze: saves pinned VRAM (scanout and other pinned buffers) to RAM
+/// System sleep: saves pinned VRAM (scanout and other pinned buffers) to RAM
 /// after prepare evicted the rest, refusing with ENOMEM when RAM cannot hold it.
 pub fn freeze_pinned(index: usize) -> Result<()> {
     // SAFETY: as in prepare_suspend.
@@ -985,7 +999,7 @@ pub fn resume_memory(index: usize) -> Result<()> {
 /// After a recovery reset that lost VRAM (RC11): the GART staging binding and every page
 /// table are rewritten by the CPU, outside the device lock (lock order memory, then device).
 pub fn restore_after_reset(index: usize) -> Result<()> {
-    with_memory(index, |state| state.manager.rebuild_after_vram_loss(&mut state.bridge)).unwrap_or(Ok(()))
+    with_memory(index, |state| state.manager.rebuild_after_vram_loss(&mut state.bridge)).ok_or(Error::NoDevice)?
 }
 
 /// dev_pm_ops prepare (S3 and S4): evicts unpinned VRAM to RAM, or refuses the suspend
@@ -1005,7 +1019,7 @@ pub fn pm_prepare(cookie: u64) -> i32 {
     }
 }
 
-/// dev_pm_ops freeze (S4 only): pinned VRAM goes into the hibernation image.
+/// System suspend and hibernation: preserve pinned scanout across VRAM loss.
 pub fn pm_freeze(cookie: u64) -> i32 {
     match slot_of(cookie) {
         Some((index, _)) => freeze_pinned(index).map_or_else(|error| error.to_errno(), |()| 0),

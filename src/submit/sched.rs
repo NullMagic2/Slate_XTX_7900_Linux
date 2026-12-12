@@ -11,7 +11,7 @@
 use super::fence::{seq_passed, FenceRef};
 use super::ib::{schedule, IbAlloc, JobDesc};
 use super::ring::RingType;
-use super::state::{SubmitState, NUM_RINGS, RING_SDMA0, VIDEO_RINGS};
+use super::state::{SubmitState, NUM_RINGS, RING_GFX0, RING_SDMA0, VIDEO_RINGS};
 use super::GpuMemory;
 use crate::error::{Error, Result};
 use crate::ip::Hardware;
@@ -20,6 +20,7 @@ use crate::owners::BridgeObject;
 
 /// Default job timeout on every ring class (RC01): 2,000 ms.
 pub const DEFAULT_LOCKUP_TIMEOUT_MS: u64 = 2_000;
+const GFX_RECOVERY_WINDOW: u8 = 60;
 
 /// Per-class job timeouts in milliseconds; None means infinite (negative lockup_timeout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +170,8 @@ struct Entity {
     len: usize,
     error: Option<Error>,
     fence_context: u64,
+    /// Successful retirements still required to rearm early GFX recovery.
+    recovery_jobs_left: u8,
     /// Destroyed while jobs still ran; the slot frees when the last one retires.
     closing: bool,
 }
@@ -238,6 +241,7 @@ const EMPTY_ENTITY: Entity = Entity {
     len: 0,
     error: None,
     fence_context: 0,
+    recovery_jobs_left: 0,
     closing: false,
 };
 
@@ -817,7 +821,8 @@ impl Scheduler {
         (vmid, flush): (u32, bool),
         now_ms: u64,
     ) -> Result<()> {
-        let slot = self.dequeue(entity);
+        // Keep the job reachable for retry or cancellation on ring errors.
+        let slot = self.entities[entity].queue[self.entities[entity].head] as usize;
 
         // Keep the hardware wait in the saved descriptor for queue-reset replay.
         self.jobs[slot].desc.explicit_sync = self.jobs[slot].deps.iter().any(|dep| dep.is_some());
@@ -831,6 +836,7 @@ impl Scheduler {
         let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
         let ring_type = ring.funcs.ring_type;
         let seq = schedule(hw, ring, &desc)?;
+        self.dequeue(entity);
         if let Some(ib) = self.jobs[slot].pool_ib.take() {
             s.ib_pool.retire(&ib, ring_id, seq);
         }
@@ -869,6 +875,12 @@ impl Scheduler {
 
                 self.inflight[ring][place] = None;
                 let fault = self.jobs[slot].fault.take();
+                // Canceled or failed fences also advance completed. Only a real
+                // hardware completion can establish progress after a timeout.
+                if fault.is_none() {
+                    let state = &mut self.entities[self.jobs[slot].entity as usize];
+                    state.recovery_jobs_left = state.recovery_jobs_left.saturating_sub(1);
+                }
                 self.finish(bridge, slot, fault, done);
                 retired += 1;
             }
@@ -878,6 +890,32 @@ impl Scheduler {
     }
 
     fn finish<B: ObjectBridge>(
+        &mut self,
+        bridge: &mut B,
+        slot: usize,
+        error: Option<Error>,
+        done: &mut dyn FnMut(Finished),
+    ) {
+        let index = self.jobs[slot].entity as usize;
+        self.finish_one(bridge, slot, error, done);
+        if self.entities[index].closing && !self.has_running(index) {
+            self.cancel_queued(bridge, index, done);
+            self.release_entity(index);
+        }
+    }
+
+    fn has_running(&self, entity: usize) -> bool {
+        self.jobs.iter().any(|job| job.in_use && job.entity as usize == entity && job.hw.is_some())
+    }
+
+    fn cancel_queued<B: ObjectBridge>(&mut self, bridge: &mut B, entity: usize, done: &mut dyn FnMut(Finished)) {
+        while self.entities[entity].len > 0 {
+            let slot = self.dequeue(entity);
+            self.finish_one(bridge, slot, Some(Error::Canceled), done);
+        }
+    }
+
+    fn finish_one<B: ObjectBridge>(
         &mut self,
         bridge: &mut B,
         slot: usize,
@@ -915,12 +953,6 @@ impl Scheduler {
         }
 
         done(Finished { fence: FenceRef::new(timeline(job.entity as usize), job.seq), cookie: job.cookie, error });
-
-        let index = job.entity as usize;
-        if self.entities[index].closing && !self.jobs.iter().any(|other| other.in_use && other.entity as usize == index)
-        {
-            self.release_entity(index);
-        }
     }
 
     /// A GPU page fault on vmid: every job running with that VMID will fail with EFAULT
@@ -950,12 +982,16 @@ impl Scheduler {
             return;
         }
 
-        while self.entities[entity].len > 0 {
-            let slot = self.dequeue(entity);
-            self.finish(bridge, slot, Some(Error::Canceled), done);
-        }
-
+        // A reservation keeps only the newest fence on each timeline. Signalling
+        // that cancellation before an older hardware job retires lets the VM
+        // or its buffers be reused while the GPU is still reading them.
         self.entities[entity].error = Some(Error::Canceled);
+        self.queued_entities &= !(1 << entity);
+        if self.has_running(entity) {
+            self.entities[entity].closing = true;
+        } else {
+            self.cancel_queued(bridge, entity, done);
+        }
     }
 
     /// drm_sched_entity_destroy: frees the slot now, or when its last running job
@@ -1106,7 +1142,12 @@ impl Scheduler {
                     is_kernel: entity < FIRST_CONTEXT_ENTITY,
                 };
 
-                if best.is_none_or(|cur| candidate.deadline_ms < cur.deadline_ms) {
+                // Deadlines have millisecond resolution. A newer job can
+                // occupy a lower credit slot after the previous head retired.
+                if best.is_none_or(|cur| {
+                    deadline < cur.deadline_ms
+                        || (deadline == cur.deadline_ms && ring_id == cur.ring && seq_passed(cur.hw_seq, seq))
+                }) {
                     best = Some(candidate);
                 }
             }
@@ -1117,9 +1158,15 @@ impl Scheduler {
 
     /// drm_sched_fault: trigger the timeout check for the job currently on this ring.
     /// If its fence signals before the worker runs, its successor keeps its own timeout.
-    pub fn fault_ring(&mut self, s: &SubmitState, ring: u32) {
+    pub fn fault_ring(&mut self, s: &SubmitState, ring: u32, vmid: u32) {
         if let Some(job) = self.oldest_inflight(s, ring) {
-            self.jobs[job.slot].deadline_ms = Some(0);
+            let head = &mut self.jobs[job.slot];
+            // Late CP interrupts must not expire another VM's work. An
+            // unmatched stall still has its normal watchdog deadline.
+            if head.desc.vmid == vmid {
+                head.guilty = true;
+                head.deadline_ms = Some(0);
+            }
         }
     }
 
@@ -1168,12 +1215,39 @@ impl Scheduler {
             return;
         }
 
-        while self.entities[entity].len > 0 {
-            let slot = self.dequeue(entity);
-            self.finish(bridge, slot, Some(Error::Canceled), done);
-        }
-
+        self.cancel_queued(bridge, entity, done);
         self.entities[entity].error = Some(Error::TimedOut);
+    }
+
+    /// Check before reset retires the jobs and consumes their fault records.
+    pub(crate) fn clean_gfx_timeout(&self, slot: usize, entity: usize, seq: u32) -> bool {
+        self.jobs.get(slot).is_some_and(|job| {
+            job.in_use && !job.guilty && job.entity as usize == entity && job.hw == Some((RING_GFX0, seq))
+        }) && self.entity_error(entity).is_none()
+            && !self.jobs.iter().any(|job| job.in_use && job.entity as usize == entity && job.fault.is_some())
+    }
+
+    /// Only successful hardware retirements on this exact entity count.
+    pub(crate) fn gfx_progress(&self, entity: usize) -> (bool, bool) {
+        let left = self.entities[entity].recovery_jobs_left;
+        (left < GFX_RECOVERY_WINDOW, left == 0)
+    }
+
+    /// Only the timeout latch may be lifted. Never resurrect a closing entity.
+    pub(crate) fn reopen_gfx_entity(&mut self, entity: usize) -> bool {
+        let Some(state) = self.entities.get_mut(entity) else { return false };
+        if !state.in_use || state.closing || state.ring != Some(RING_GFX0) || state.error != Some(Error::TimedOut) {
+            return false;
+        }
+        // Require sustained progress before relaxing the one-minute limit.
+        state.recovery_jobs_left = GFX_RECOVERY_WINDOW;
+        state.error = None;
+        true
+    }
+
+    /// Fault recorded by the interrupt handler for this particular job.
+    pub fn job_fault(&self, slot: usize) -> Option<Error> {
+        self.jobs.get(slot).filter(|job| job.in_use)?.fault
     }
 
     /// The VMID a running job holds (0 for kernel jobs), which a gfx queue reset names.
@@ -1217,6 +1291,8 @@ impl Scheduler {
         // Software job fences still follow the failure/replay paths below.
         let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
         ring.fence.realign_writeback(hw)?;
+        // MES discarded the hardware context even when the same client runs next.
+        ring.current_ctx = 0;
         // A discarded job may never have programmed its page directory.
         // Replay restores its own bindings. Other rings are still live.
         for id in self.vmids.iter_mut().skip(FIRST_VMID) {
@@ -1238,7 +1314,9 @@ impl Scheduler {
         let mut innocent_count = 0usize;
 
         for place in 0..HW_SUBMISSION {
-            let slot = match self.inflight[ring_id as usize][place].take() {
+            // Keep each replay candidate on the in-flight list. If submission
+            // fails partway, the full reset must still be able to fail its fence.
+            let slot = match self.inflight[ring_id as usize][place] {
                 Some(slot) => slot as usize,
                 None => continue,
             };
@@ -1247,8 +1325,14 @@ impl Scheduler {
                 || guilty_entity.is_some_and(|e| e >= FIRST_CONTEXT_ENTITY && self.jobs[slot].entity as usize == e);
 
             if is_guilty {
+                self.inflight[ring_id as usize][place] = None;
                 self.jobs[slot].guilty = true;
                 self.finish(bridge, slot, Some(Error::TimedOut), done);
+            } else if let Some(error) = self.jobs[slot].fault {
+                // A memory fault is independent of the timeout. Never issue
+                // those same accesses a second time on the recovered queue.
+                self.inflight[ring_id as usize][place] = None;
+                self.finish(bridge, slot, Some(error), done);
             } else if self.jobs[slot].in_use {
                 let (_, seq) = self.jobs[slot].hw.ok_or(Error::InvalidArgument)?;
                 innocent[innocent_count] = (slot, last_emitted.wrapping_sub(seq));
@@ -1275,7 +1359,6 @@ impl Scheduler {
             self.record_vmid(slot, desc.vmid, ring_id, seq);
             self.jobs[slot].hw = Some((ring_id, seq));
             self.jobs[slot].deadline_ms = self.timeouts.for_ring_type(ring_type).map(|ms| now_ms.saturating_add(ms));
-            self.inflight[ring_id as usize][reemitted as usize] = Some(slot as u16);
             reemitted += 1;
         }
 
@@ -1316,6 +1399,15 @@ impl Scheduler {
         }
 
         if vram_lost {
+            // Queued SDMA copies and page-table updates refer to the old
+            // contents and addresses too. Keep the kernel timelines reusable.
+            for entity in 0..FIRST_CONTEXT_ENTITY {
+                while self.entities[entity].len != 0 {
+                    let slot = self.dequeue(entity);
+                    self.finish(bridge, slot, Some(Error::Canceled), done);
+                    failed += 1;
+                }
+            }
             for entity in FIRST_CONTEXT_ENTITY..MAX_ENTITIES {
                 if self.entities[entity].in_use {
                     self.kill_entity(bridge, entity, done);

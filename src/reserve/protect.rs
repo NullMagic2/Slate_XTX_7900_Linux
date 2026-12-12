@@ -303,6 +303,24 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.vram.free_pages().saturating_sub(window_free)
     }
 
+    /// Upper bound even if every ordinary allocation were evictable. A model
+    /// larger than this must fail or fall back without displacing live clients.
+    pub(crate) fn fits_after_eviction(&self, id: BoId) -> bool {
+        let record = &self.bos[id.slot as usize];
+        if record.scanout && self.scanout_move {
+            return true;
+        }
+        let capacity = self.vram.total_pages()
+            .saturating_sub(self.vram.reserved_pages())
+            .saturating_sub((self.floor.window() + VM_RESERVED_VRAM) >> VRAM_PAGE_SHIFT);
+        self.ledger.may_place(
+            ClientId::from_raw(record.client),
+            self.desktop_held(id.slot as usize),
+            record.pages_count(),
+            capacity,
+        )
+    }
+
     /// The ledger's admission for a VRAM placement: other clients' unused protection
     /// is off limits (OutOfMemory, so placement evicts or falls back), then the dmem
     /// cgroup is charged (NoSpace at its dmem.max, so placement falls back).

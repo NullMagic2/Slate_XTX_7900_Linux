@@ -1011,3 +1011,41 @@ fn impossible_gtt_request_leaves_other_clients_resident() {
         manager.file_close(&mut bridge, &mut fences, file);
     }
 }
+
+#[test]
+fn compute_budget_leaves_page_tables_and_desktop_space_untouched() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 42);
+    let budget = manager.kfd_available_vram(app);
+    let free = manager.ordinary_free_pages() * 4096;
+    assert_eq!(budget, free - 20 * MIB - slate_xtx::memory::vram::VM_RESERVED_VRAM);
+    let (bo, _) = manager.create(&mut bridge, &mut fences, app, &request(budget, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, bo), Domain::Vram);
+    assert_eq!(manager.kfd_available_vram(app), 0);
+    manager.file_close(&mut bridge, &mut fences, app);
+}
+
+#[test]
+fn impossible_model_request_does_not_evict_every_other_buffer() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let model = open(&mut manager, &mut bridge, 2);
+    let other = open(&mut manager, &mut bridge, 3);
+    manager.set_master(desktop, true).unwrap();
+    let (texture, _) = manager.create(&mut bridge, &mut fences, other, &request(6 * MIB, DOMAIN_VRAM)).unwrap();
+    let moves = manager.move_counters();
+    for _ in 0..3 {
+        assert!(matches!(manager.kfd_create(&mut bridge, &mut fences, model, 40 * MIB, DOMAIN_VRAM, 0),
+                         Err(Error::OutOfMemory)));
+        assert_eq!(manager.move_counters(), moves);
+        assert_eq!(domain(&manager, texture), Domain::Vram);
+    }
+    let (frame, _) = manager.create(&mut bridge, &mut fences, desktop, &request(4 * MIB, DOMAIN_VRAM)).unwrap();
+    manager.pin_scanout(&mut bridge, &mut fences, frame).unwrap();
+    manager.unpin_scanout(frame).unwrap();
+    for file in [model, desktop, other] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
