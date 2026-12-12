@@ -15,7 +15,10 @@ def save(device, folder):
         if (device / "failing_device/driver").resolve(strict=True).name != "slate_xtx_7900":
             return
         with (device / "data").open("rb") as stream:
-            data = stream.read(65536)
+            identity = os.fstat(stream.fileno())
+            data = stream.read(65537)
+            if len(data) > 65536:
+                raise ValueError("Slate dump exceeds the 64 KiB capture limit")
     except FileNotFoundError:
         return
     if not data.startswith(b"**** SLATE XTX 7900 Device Coredump ****"):
@@ -37,6 +40,14 @@ def save(device, folder):
     finally:
         os.close(fd)
     print(f"Saved {len(data)} bytes to {path}")
+    # Acknowledge only after the complete private copy and its directory
+    # entry are durable. Never acknowledge a replacement under the same name.
+    try:
+        with (device / "data").open("r+b", buffering=0) as stream:
+            if os.path.samestat(identity, os.fstat(stream.fileno())):
+                stream.write(b"1")
+    except FileNotFoundError:
+        pass  # Expired during archival.
 
 
 if __name__ == "__main__" and re.fullmatch(r"devcd[0-9]+", sys.argv[1]):

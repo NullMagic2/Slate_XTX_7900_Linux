@@ -169,6 +169,9 @@ pub struct Vm {
     /// Job fences of this VM; page-table changes that remove translations wait here
     /// (amdgpu_vm_cpu_prepare syncs to the root reservation).
     pub fences: FenceSet,
+    /// VM_ALWAYS_VALID buffers may be absent from CS lists. Their initial
+    /// clears all run in order on the kernel SDMA0 timeline.
+    pub(crate) pending_clear: Option<crate::submit::fence::FenceRef>,
     /// Bumped when translations were removed or changed; a job must flush its VMID's TLB
     /// when this differs from the value it last flushed for (vm->tlb_seq).
     pub tlb_sequence: u64,

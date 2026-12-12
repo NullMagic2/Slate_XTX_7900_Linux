@@ -894,13 +894,23 @@ pub fn reset_queue_mmio<H: Hardware + GpuMemory>(
     ring_id: u32,
     vmid: u32,
 ) -> Result<()> {
+    reset_queue_mmio_traced(hw, s, ring_id, vmid, |_| {})
+}
+
+pub(super) fn reset_queue_mmio_traced<H: Hardware + GpuMemory>(
+    hw: &mut H,
+    s: &mut SubmitState,
+    ring_id: u32,
+    vmid: u32,
+    mut trace: impl FnMut(core::fmt::Arguments<'_>),
+) -> Result<()> {
     let ring = s.ring(ring_id).ok_or(Error::InvalidArgument)?;
     let (ring_type, place) = (ring.funcs.ring_type, ring.place);
 
     match ring_type {
         RingType::Gfx | RingType::Compute => {
             super::gfx11::Gfx11::set_safe_mode(hw)?;
-            let reset = reset_cp_queue_mmio(hw, ring_type, place, vmid);
+            let reset = reset_cp_queue_mmio(hw, ring_type, place, vmid, &mut trace);
             let deselect = grbm_select(hw, 0, 0, 0, 0);
             let exit = super::gfx11::Gfx11::unset_safe_mode(hw);
             reset.and(deselect).and(exit)
@@ -921,6 +931,7 @@ fn reset_cp_queue_mmio<H: Hardware + ?Sized>(
     ring_type: RingType,
     place: RingPlace,
     vmid: u32,
+    trace: &mut impl FnMut(core::fmt::Arguments<'_>),
 ) -> Result<()> {
     if ring_type == RingType::Compute {
         grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
@@ -934,11 +945,12 @@ fn reset_cp_queue_mmio<H: Hardware + ?Sized>(
         return Err(Error::InvalidArgument);
     }
     if gc::rlc_safe_mode::CMD.get(hw.read(gc::RLC_SAFE_MODE)?) != 0 {
+        trace(format_args!("graphics reset: RLC safe mode unconfirmed"));
         return Err(Error::TimedOut);
     }
     let queue = if place.pipe == 0 { gc::cp_vmid_reset::PIPE0_QUEUES } else { gc::cp_vmid_reset::PIPE1_QUEUES };
     let request = gc::cp_vmid_reset::RESET_REQUEST.set(0, 1 << vmid);
-    gfx_index_mutex(hw, true)?;
+    gfx_index_mutex(hw, true).inspect_err(|_| trace(format_args!("graphics reset: index mutex unavailable")))?;
     let reset = (|| {
         grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
         let saved = hw.read(gc::GRBM_GFX_INDEX)?;
@@ -947,12 +959,15 @@ fn reset_cp_queue_mmio<H: Hardware + ?Sized>(
         write.and(hw.write(gc::GRBM_GFX_INDEX, saved))
     })();
     let deselect = grbm_select(hw, 0, 0, 0, 0);
-    let unlock = gfx_index_mutex(hw, false);
+    let unlock = gfx_index_mutex(hw, false).inspect_err(|_| trace(format_args!("graphics reset: mutex release failed")));
     reset.and(deselect).and(unlock)?;
 
     grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
     let active = hw.reg_offset(gc::CP_GFX_HQD_ACTIVE, 0)?;
-    wait_clear(hw, active, HQD_ACTIVE)
+    wait_clear(hw, active, HQD_ACTIVE).inspect_err(|_| {
+        let pending = hw.read(gc::CP_VMID_RESET);
+        trace(format_args!("graphics reset: HQD release failed, CP_VMID_RESET={:x?}", pending));
+    })
 }
 
 /// Serialize indexed graphics writes with firmware (ME 2, pipe 0).

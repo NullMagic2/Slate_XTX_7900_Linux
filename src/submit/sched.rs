@@ -1241,9 +1241,8 @@ impl Scheduler {
     }
 
     /// Only successful hardware retirements on this exact entity count.
-    pub(crate) fn gfx_progress(&self, entity: usize) -> (bool, bool) {
-        let left = self.entities[entity].recovery_jobs_left;
-        (left < GFX_RECOVERY_WINDOW, left == 0)
+    pub(crate) fn gfx_progress(&self, entity: usize) -> bool {
+        self.entities[entity].recovery_jobs_left == 0
     }
 
     /// Only the timeout latch may be lifted. Never resurrect a closing entity.

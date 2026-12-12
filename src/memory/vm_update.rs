@@ -369,7 +369,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         let va_of = |bo: u64| mapping.start + bo - first_bo_page;
-        let run_start = va_of(run_offset).max(mapping.start);
+        let run_start = va_of(run_offset.max(first_bo_page));
         let run_end = va_of(run_offset + run_pages).min(mapping.last + 1);
         let flags = bo_mapping_flags(backing_flags(Backing::Vram, false), mapping.flags, record.flags);
 
@@ -566,8 +566,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
                     let count = ((run_offset + run_pages - offset) as usize).min(out.len() - filled);
 
                     // The physically contiguous run as VA pages of this mapping.
-                    let va_of = |bo: u64| mapping.start + bo - (mapping.offset >> GPU_PAGE_SHIFT);
-                    let run_start = va_of(run_offset).max(mapping.start);
+                    let first_bo_page = mapping.offset >> GPU_PAGE_SHIFT;
+                    let va_of = |bo: u64| mapping.start + bo - first_bo_page;
+                    let run_start = va_of(run_offset.max(first_bo_page));
                     let run_end = va_of(run_offset + run_pages).min(mapping.last + 1);
 
                     for step in 0..count {
@@ -958,34 +959,43 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             self.drop_mapping(&mut root, index);
 
+            let mut pieces = [None; 2];
             if mapping.start < start {
                 let before = mapping.piece(mapping.start, start - 1);
-                self.add_piece(&mut root, before)?;
+                pieces[0] = Some(self.add_piece(&mut root, before)?);
             }
 
             if mapping.last > last {
                 let after = mapping.piece(last + 1, mapping.last);
-                self.add_piece(&mut root, after)?;
+                pieces[1] = Some(self.add_piece(&mut root, after)?);
             }
 
             self.file_mut(file)?.vm.mappings = root;
             let cleared =
                 self.write_range(bridge, file, mapping.start.max(start), mapping.last.min(last), PteSource::Clear);
 
-            if result.is_ok() {
-                result = cleared;
+            result = result.and(cleared);
+            // A VRAM fragment can cover both sides of the cut, even across
+            // PDB0 entries. Recompute its bounds after installing both pieces.
+            if pieces != [None; 2] && mapping.bo.is_some_and(|id| self.bos[id.slot as usize].domain == Domain::Vram) {
+                for piece in pieces.into_iter().flatten() {
+                    result = result.and(self.rewrite_mapping(bridge, file, piece));
+                }
             }
         }
 
         self.file_mut(file)?.vm.mappings = root;
         self.file_mut(file)?.vm.tlb_sequence += 1;
-        self.pt_commit(bridge)?;
-
+        result = result.and(self.pt_commit(bridge));
+        if result.is_err() {
+            // Do not submit through a partially updated translation.
+            self.file_mut(file)?.vm.valid = false;
+        }
         result
     }
 
-    /// Inserts a split piece of a mapping; its PTEs are unchanged.
-    fn add_piece(&mut self, root: &mut u32, piece: Mapping) -> Result<()> {
+    /// Insert a surviving piece and return its index for fragment updates.
+    fn add_piece(&mut self, root: &mut u32, piece: Mapping) -> Result<u32> {
         let index = self.mappings.alloc(piece)?;
         self.mappings.insert(root, index);
 
@@ -995,7 +1005,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             self.bos[id.slot as usize].mappings = head;
         }
 
-        Ok(())
+        Ok(index)
     }
 
     /// The mappings of a buffer in a file's VM, for GEM_OP GET_MAPPING_INFO: calls visit

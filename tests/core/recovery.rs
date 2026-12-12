@@ -511,6 +511,7 @@ impl ObjectBridge for MockObjects {
 
 /// Recording RecoveryOps backed by a real RS01 EmergencyPool.
 struct MockOps {
+    display_owner: Option<u64>,
     clock_ms: u64,
     gates: GateInputs,
     pmfw_version: u32,
@@ -534,6 +535,7 @@ impl MockOps {
         pool.refill(&pages);
 
         MockOps {
+            display_owner: None,
             clock_ms: 10_000,
             gates: open_gates(),
             pmfw_version: MODE1_PARAM_MIN_PMFW,
@@ -576,6 +578,10 @@ impl Mode1Bridge for MockOps {
 }
 
 impl RecoveryOps for MockOps {
+    fn display_owner(&self) -> Option<u64> {
+        self.display_owner
+    }
+
     fn now_ms(&mut self) -> u64 {
         self.clock_ms
     }
@@ -604,8 +610,8 @@ impl RecoveryOps for MockOps {
         let _ = grant.release(&mut self.pool);
     }
 
-    fn consume_coredump_grant(&mut self, grant: CoredumpGrant) {
-        grant.consume(&mut self.pool);
+    fn consume_coredump_grant(&mut self, grant: CoredumpGrant, used: usize) {
+        grant.consume(&mut self.pool, used);
     }
 
     fn submit_coredump(
@@ -1011,6 +1017,7 @@ fn replay_failure_keeps_innocent_fences_reachable_for_full_reset() {
 fn successful_frames_let_a_desktop_recover_again_inside_a_minute() {
     let _guard = serial();
     let mut rig = TestRig::new();
+    rig.ops.display_owner = Some(203);
     let (file, ctx, entity) = rig.alloc_user_context(203, HW_IP_GFX);
     for pass in 0..2 {
         let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, rig.ops.clock_ms);
@@ -1308,7 +1315,11 @@ fn direct_reset_requires_both_hardware_release_and_mes_removal() {
         rig.hw.mes_auto_ack = false;
         rig.hw.write(gc::CP_GFX_HQD_ACTIVE, 1).unwrap();
         rig.hw.write(gc::GRBM_GFX_INDEX, 0xe000_0000).unwrap();
-        assert_eq!(Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 2, true, |_| {}), Err(Error::TimedOut));
+        let mut messages = Vec::new();
+        let reset = Gfx11::reset_kgq(&mut rig.hw, &mut rig.submit, 2, true, |msg| messages.push(msg.to_string()));
+        assert_eq!(reset, Err(Error::TimedOut));
+        let stage = if deactivates { "MES unmap failed" } else { "HQD release failed" };
+        assert!(messages.last().unwrap().contains(stage), "{messages:?}");
         assert_eq!(rig.hw.read(gc::CP_VMID_RESET).unwrap(), 0x0001_0004);
         assert_eq!(rig.hw.read(gc::GRBM_GFX_INDEX).unwrap(), 0xe000_0000);
         assert_eq!(rig.hw.read(gc::CP_GFX_INDEX_MUTEX).unwrap() & 1, 0);
@@ -2089,8 +2100,11 @@ fn rc17_reserve_only_pool_and_exhaustion_to_device_lost() {
     .unwrap();
     assert_eq!(outcome, ResetOutcome::FullReset { method: Mode1Method::Smu, vram_lost: true });
 
-    // Recovery scratch pages were returned; only the coredump grant was consumed.
-    assert_eq!(rig.ops.pool.available(), before_avail - COREDUMP_BUDGET_PAGES as u64);
+    // Only the pages actually passed to devcoredump leave the pool.
+    let used = rig.ops.coredump_bytes.len().div_ceil(4096);
+    assert!((1..COREDUMP_BUDGET_PAGES).contains(&used));
+    assert_eq!(rig.ops.pool.available(), before_avail - used as u64);
+    assert_eq!(rig.ops.pool.stats().budgets[ReserveUse::Coredump.index()].held, 0);
     assert_eq!(rig.ops.pool.stats().budgets[ReserveUse::Recovery.index()].held, 0);
 
     // Exhaust the Recovery sub-budget completely; recover transitions cleanly to DeviceLost.
@@ -2175,13 +2189,13 @@ fn pm4_fault_trace_skips_payload_and_bounds_reads() {
 }
 
 #[test]
-fn clean_graphics_stalls_after_a_short_burst_get_one_bounded_retry() {
+fn fast_clients_cannot_rearm_graphics_recovery_by_retiring_frames() {
     let _guard = serial();
     let mut rig = TestRig::new();
+    rig.ops.display_owner = Some(203);
     let (file, ctx, entity) = rig.alloc_user_context(204, HW_IP_GFX);
-    // Sustained progress, then two closely spaced timeouts with only one
-    // confirmed completion on this entity between them. No infinite retries.
-    for (pass, completions) in [0, 60, 1, 1].into_iter().enumerate() {
+    // More than the old 60-frame allowance can retire in under a second.
+    for (pass, completions) in [0, 175].into_iter().enumerate() {
         let wb = rig.fence_vram_offset(RING_GFX0);
         for _ in 0..completions {
             rig.ops.clock_ms += 1;
@@ -2194,6 +2208,17 @@ fn clean_graphics_stalls_after_a_short_burst_get_one_bounded_retry() {
         rig.ops.clock_ms += 2000;
         reset_gfx(&mut rig, ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity, is_kernel: false });
         assert_eq!(rig.contexts.query(file, ctx).unwrap().1, pass as u32 + 1);
-        assert_eq!(rig.contexts.check_submit(file, ctx), if pass < 3 { Ok(()) } else { Err(Error::Canceled) });
+        assert_eq!(rig.contexts.check_submit(file, ctx), if pass == 0 { Ok(()) } else { Err(Error::Canceled) });
     }
+}
+
+#[test]
+fn gfx_trace_only_accepts_a_bounded_indirect_buffer() {
+    use slate_xtx::recovery::coredump::leading_indirect_buffer;
+    let header = 0xc0023f00;
+    assert_eq!(leading_indirect_buffer([header, 0x00197000, 0xffff8001, 0x04000038]), Some((0x800100197000, 56)));
+    assert_eq!(leading_indirect_buffer([0xc0013f00, 0x1000, 0, 56]), None);
+    assert_eq!(leading_indirect_buffer([header, 0x1002, 0, 56]), None);
+    assert_eq!(leading_indirect_buffer([header, 0x1000, 0, 0x04000000]), None);
+    assert_eq!(leading_indirect_buffer([header, 0xfffffffc, 0xffff, 2]), None);
 }

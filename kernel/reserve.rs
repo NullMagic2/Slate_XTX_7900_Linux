@@ -561,6 +561,12 @@ pub fn ioctl(cookie: u64, file: u32, drm_file: u64, number: u32, argument: &mut 
 /// when the display changes hands; 0 for none.
 static DISPLAY_USER: [AtomicU64; MAX_DEVICES] = [const { AtomicU64::new(0) }; MAX_DEVICES];
 
+/// Recovery holds the device lock and cannot acquire the memory mutex.
+pub fn display_owner(index: usize) -> Option<u64> {
+    let pid = DISPLAY_USER[index].load(Ordering::Relaxed);
+    (pid != 0).then_some(pid)
+}
+
 /// A file closed or DRM master changed: the next commit registers its process again.
 pub fn forget_display_user(index: usize) {
     DISPLAY_USER[index].store(0, Ordering::Relaxed);
@@ -679,8 +685,8 @@ pub fn give_coredump_grant(index: usize, grant: slate_xtx::recovery::budget::Cor
 }
 
 /// Marks coredump pages as consumed by devcoredump and triggers background refill.
-pub fn consume_coredump_grant(index: usize, grant: slate_xtx::recovery::budget::CoredumpGrant) {
-    let _ = with_pool(index, |pool| grant.consume(pool));
+pub fn consume_coredump_grant(index: usize, grant: slate_xtx::recovery::budget::CoredumpGrant, used: usize) {
+    let _ = with_pool(index, |pool| grant.consume(pool, used));
     // SAFETY: index is a bound slot; refill runs on the memory work outside locks.
     unsafe { slate_xtx_bridge_memory_work_queue(index as u32) };
 }

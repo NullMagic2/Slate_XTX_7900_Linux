@@ -110,9 +110,10 @@ impl CoredumpGrant {
         pool.give(self.grant, &self.pages[..self.count])
     }
 
-    /// Marks the pages as consumed by devcoredump; the reserve refill replaces them.
-    pub fn consume<S: DerefMut<Target = [u64]>>(self, pool: &mut EmergencyPool<S>) {
-        pool.consume(self.grant);
+    /// Only the prefix passed to devcoredump will be freed by its callback.
+    /// Return every unused page immediately, without waiting for refill.
+    pub fn consume<S: DerefMut<Target = [u64]>>(self, pool: &mut EmergencyPool<S>, used: usize) {
+        let _ = pool.give(self.grant, &self.pages[used.min(self.count)..self.count]);
     }
 
     /// Splits out the underlying grant and pages for kernel/reserve.rs.

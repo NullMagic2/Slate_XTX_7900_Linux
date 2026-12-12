@@ -532,7 +532,7 @@ pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
     }
 
     let vm = match mm.vm(file) {
-        Ok(vm) if vm.valid => vm_binding(file, vm.root_physical, vm.tlb_sequence),
+        Ok(vm) if vm.valid => vm,
         Ok(_) => {
             mm.release(reservation);
             return Err(Error::InvalidArgument);
@@ -542,18 +542,29 @@ pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
             return Err(error);
         }
     };
-    prepared.vm = vm;
+    prepared.vm = vm_binding(file, vm.root_physical, vm.tlb_sequence);
 
-    // amdgpu_cs_sync_rings: every fence of a buffer that is not explicitly synced.
+    // Explicit sync replaces client dependencies only. The driver still owns
+    // the initial SDMA clear, including for unlisted VM_ALWAYS_VALID buffers.
     let mut implicit = 0;
+    if let Some(clear) = vm.pending_clear {
+        prepared.implicit[0] = Some(clear);
+        implicit = 1;
+    }
     for entry in entries {
-        if entry.bo.flags() & create::EXPLICIT_SYNC != 0 {
-            continue;
-        }
         let mut overflow = false;
-        let result = mm.for_each_fence(entry.bo.id, |fence, _write| {
-            overflow |= !add_fence(&mut prepared.implicit, &mut implicit, *fence);
-        });
+        let mut collect = |fence| {
+            overflow |= !add_fence(&mut prepared.implicit, &mut implicit, fence);
+        };
+        let result = if entry.bo.flags() & create::EXPLICIT_SYNC != 0 {
+            mm.record(entry.bo.id).map(|bo| {
+                if let Some(clear) = bo.kernel_fence {
+                    collect(clear);
+                }
+            })
+        } else {
+            mm.for_each_fence(entry.bo.id, |fence, _write| collect(*fence))
+        };
         if overflow || result.is_err() {
             mm.release(reservation);
             return Err(result.err().unwrap_or(Error::Busy));

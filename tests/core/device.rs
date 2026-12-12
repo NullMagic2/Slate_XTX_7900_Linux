@@ -1723,8 +1723,8 @@ impl slate_xtx::recovery::ladder::RecoveryOps for ModelOps {
     fn release_coredump_grant(&mut self, grant: slate_xtx::recovery::budget::CoredumpGrant) {
         let _ = grant.release(&mut self.pool);
     }
-    fn consume_coredump_grant(&mut self, grant: slate_xtx::recovery::budget::CoredumpGrant) {
-        grant.consume(&mut self.pool);
+    fn consume_coredump_grant(&mut self, grant: slate_xtx::recovery::budget::CoredumpGrant, used: usize) {
+        grant.consume(&mut self.pool, used);
     }
     fn submit_coredump(
         &mut self,

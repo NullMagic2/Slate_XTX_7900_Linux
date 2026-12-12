@@ -992,7 +992,7 @@ impl Gfx11 {
         s.set_ready(RING_GFX0, false);
         if cp_fault {
             trace(format_args!("graphics CP fault: direct queue reset vmid={}", vmid));
-            mes11::reset_queue_mmio(hw, s, RING_GFX0, vmid)?;
+            mes11::reset_queue_mmio_traced(hw, s, RING_GFX0, vmid, &mut trace)?;
         } else {
             if let Err(error) = mes11::reset_legacy_queue(hw, s, RING_GFX0, vmid) {
                 trace(format_args!("MES graphics reset failed: {:?}", error));
@@ -1012,7 +1012,8 @@ impl Gfx11 {
 
         // MES must give up the mapping and hardware must release the queue
         // before its ring or MQD can be overwritten.
-        mes11::unmap_legacy_queue(hw, s, RING_GFX0, mes11::RESET_QUEUES, (0, 0))?;
+        mes11::unmap_legacy_queue(hw, s, RING_GFX0, mes11::RESET_QUEUES, (0, 0))
+            .inspect_err(|_| trace(format_args!("graphics reset: MES unmap failed")))?;
         let place = s.gfx[0].place;
         grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
         let active = hw.read(gc::CP_GFX_HQD_ACTIVE);
@@ -1022,9 +1023,10 @@ impl Gfx11 {
             return Err(Error::Busy);
         }
         Self::init_gfx_queue(hw, &mut s.gfx[0], true)?;
-        Self::enable_kgq(hw, s)?;
+        Self::enable_kgq(hw, s).inspect_err(|_| trace(format_args!("graphics reset: MES remap failed")))?;
         // A delayed write from the first test cannot pass this one.
-        ring_test_pattern(hw, &mut s.gfx[0], 0xBEEF_CAFE)?;
+        ring_test_pattern(hw, &mut s.gfx[0], 0xBEEF_CAFE)
+            .inspect_err(|_| trace(format_args!("graphics reset: remapped queue failed scratch test")))?;
         s.set_ready(RING_GFX0, true);
         Ok(())
     }

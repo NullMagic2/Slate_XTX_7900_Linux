@@ -704,6 +704,12 @@ fn clear_splits_mappings_and_replace_remaps() {
     let pte = bridge.walk(root, (va >> 12) + 6).unwrap();
     assert_eq!(pte & PTE_ADDR_MASK, VRAM_BASE_OFFSET + base + 6 * PAGE, "the tail piece kept its offset");
 
+    // The old fragment spanned all eight pages. Neither surviving piece
+    // may advertise a contiguous translation across the replacement.
+    for page in 0..8 {
+        assert_eq!(manager.check_vm_entries(&mut bridge, file, va + page * PAGE), Ok(true), "page {page}");
+    }
+
     let clear = VaRequest { operation: VaOperation::Clear, bo: None, va, offset: 0, size: 8 * PAGE, flags: 0 };
     manager.gem_va(&mut bridge, &mut fences, file, &clear).unwrap();
     assert_eq!(manager.stats().mappings, 0);
@@ -1683,6 +1689,10 @@ fn aligned_2mib_vram_runs_use_huge_directory_entries_and_split_on_partial_unmap(
     assert_eq!(kept & PTE_ADDR_MASK, VRAM_BASE_OFFSET + base + 511 * PAGE);
     assert_eq!(bridge.walk(root, (va >> 12) + 600).unwrap() & PDE_PTE, PDE_PTE, "the other 2 MiB stays huge");
 
+    for page in [0, 2, 511, 512, 1023] {
+        assert_eq!(manager.check_vm_entries(&mut bridge, file, va + page * PAGE), Ok(true), "page {page}");
+    }
+
     // The rebuild after VRAM loss writes the huge entry again.
     bridge.vram.iter_mut().for_each(|byte| *byte = 0);
     manager.rebuild_page_tables(&mut bridge).unwrap();
@@ -2058,5 +2068,44 @@ fn sleep_snapshot_waits_for_writers_and_abort_discards_old_pixels() {
         assert_eq!(manager.drop_pinned_backups(), 0);
     }
     manager.unpin_job(&mut bridge, &mut fences, pin);
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn explicit_sync_and_unlisted_vm_buffers_still_depend_on_kernel_initialization() {
+    use slate_xtx::submit::cs::{prepare_resolved_buffers, CsParsed, Prepared};
+    let _guard = serial();
+    for flags in [create::EXPLICIT_SYNC, create::VM_ALWAYS_VALID, create::VM_ALWAYS_VALID | create::EXPLICIT_SYNC] {
+        let (mut manager, mut bridge, mut fences, file) = setup();
+        bridge.cpu_page_tables = true;
+        bridge.engine = true;
+        let (id, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, flags)).unwrap();
+        let clear = FenceRef::new(ENGINE_RING, bridge.engine_jobs);
+        map(&mut manager, &mut bridge, &mut fences, file, id, (0x40_0000, 0, PAGE)).unwrap();
+        let list = [ReserveEntry { bo: manager.bo_ref(id).unwrap(), usage: Usage::Read }];
+        let entries = if flags & create::VM_ALWAYS_VALID != 0 { &[][..] } else { &list[..] };
+        let mut prepared = Prepared::default();
+        let reservation = prepare_resolved_buffers(
+            &mut manager, &mut bridge, &mut fences, file, &CsParsed::default(), entries, &mut prepared,
+        ).unwrap();
+        manager.release(reservation);
+        assert!(prepared.implicit.contains(&Some(clear)), "missing kernel clear for flags {flags:#x}");
+        assert_eq!(fences.waits, 0, "the scheduler can enforce this without blocking the caller");
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn unsuccessful_cpu_fault_must_retain_the_clear_fence() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    bridge.engine = true;
+    let (id, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    fences.hung.push(ENGINE_RING);
+    for _ in 0..2 {
+        assert_eq!(manager.fault(&mut bridge, &mut fences, id, 0), Err(Error::TimedOut));
+    }
+    fences.hung.clear();
+    assert!(manager.fault(&mut bridge, &mut fences, id, 0).is_ok());
     manager.file_close(&mut bridge, &mut fences, file);
 }

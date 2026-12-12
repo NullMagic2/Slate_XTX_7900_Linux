@@ -99,7 +99,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         };
 
         if flags & create::VM_ALWAYS_VALID != 0 {
-            self.record_mut(id)?.vm_owner = Some(file);
+            let record = self.record_mut(id)?;
+            record.vm_owner = Some(file);
+            if let Some(clear) = record.kernel_fence {
+                self.file_mut(file)?.vm.pending_clear = Some(clear);
+            }
         }
 
         self.note_created(bridge, id);
@@ -843,7 +847,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         fences: &mut F,
         file: FileId,
     ) -> Result<()> {
-        if self.file(file)?.vm.always_valid_evicted == 0 {
+        let vm = &mut self.file_mut(file)?.vm;
+        if vm.pending_clear.is_some_and(|clear| fences.is_signaled(&clear)) {
+            vm.pending_clear = None;
+        }
+        if vm.always_valid_evicted == 0 {
             return Ok(());
         }
 
@@ -960,8 +968,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.touch(id);
 
         // The CPU may only see the backing once the engine finished writing it.
-        if let Some(fence) = self.record_mut(id)?.kernel_fence.take() {
+        if let Some(fence) = self.record(id)?.kernel_fence {
             fences.wait(&fence, MOVE_IDLE_WAIT_MS)?;
+            self.record_mut(id)?.kernel_fence = None;
         }
         let record = self.record(id)?;
 

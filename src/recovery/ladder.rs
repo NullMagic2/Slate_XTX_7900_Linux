@@ -203,6 +203,10 @@ pub enum ResetOutcome {
 pub trait RecoveryOps: Mode1Bridge {
     /// Emit live breadcrumbs before a potentially blocking recovery step.
     fn trace(&mut self, _message: core::fmt::Arguments<'_>) {}
+    /// Last process observed committing the display, if known.
+    fn display_owner(&self) -> Option<u64> {
+        None
+    }
     /// Monotonic clock in milliseconds, used for the RC14 hard recovery deadline.
     fn now_ms(&mut self) -> u64;
     /// Firmware gate inputs (ME/PFP/MEC/MES versions) for FW06 per-queue reset checks.
@@ -225,7 +229,7 @@ pub trait RecoveryOps: Mode1Bridge {
     /// Returns unused coredump pages to the pool.
     fn release_coredump_grant(&mut self, grant: CoredumpGrant);
     /// Marks coredump pages as consumed by devcoredump so refill replaces them.
-    fn consume_coredump_grant(&mut self, grant: CoredumpGrant);
+    fn consume_coredump_grant(&mut self, grant: CoredumpGrant, used: usize);
     /// Captures and hands off a devcoredump backed by grant (RC02).
     /// Returns true if the grant's pages were consumed by devcoredump.
     fn submit_coredump(
@@ -463,9 +467,11 @@ where
     // faults and non-graphics resets retain their normal cancellation policy.
     let resume_gfx = match source {
         ResetSource::JobTimeout { ring: RING_GFX0, slot, entity, hw_seq, is_kernel: false }
-            if sched.clean_gfx_timeout(slot, entity, hw_seq) && contexts.can_resume_gfx(sched, entity, start_ms) =>
+            if sched.clean_gfx_timeout(slot, entity, hw_seq) =>
         {
-            Some(entity)
+            // Only the compositor may earn an early retry through completed frames.
+            let desktop_progress = guilty_pid != 0 && ops.display_owner() == Some(guilty_pid) && sched.gfx_progress(entity);
+            contexts.can_resume_gfx(entity, start_ms, desktop_progress).then_some(entity)
         }
         _ => None,
     };
@@ -579,7 +585,7 @@ fn capture_coredump_from_reserve<H: Hardware + GpuMemory, O: RecoveryOps>(
 
     let consumed = ops.submit_coredump(hw, s, &mut recovery.coredump, &header, &grant);
     if consumed {
-        ops.consume_coredump_grant(grant);
+        ops.consume_coredump_grant(grant, recovery.coredump.last_bytes.div_ceil(4096));
     } else {
         ops.release_coredump_grant(grant);
     }

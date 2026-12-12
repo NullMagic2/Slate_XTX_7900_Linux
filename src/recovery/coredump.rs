@@ -79,7 +79,7 @@ const RING_DUMP_DWORDS: u32 = 128;
 /// Tracks duplicate suppression and telemetry for devcoredump captures (RC02).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CoredumpState {
-    /// First graphics bad-opcode snapshot attempted on this device.
+    /// Graphics header snapshot already attempted for this incident.
     pub gfx_headers_attempted: bool,
     /// True while a coredump has been captured and not yet freed/cleared.
     pub active: bool,
@@ -301,4 +301,17 @@ pub fn inspect_pm4(
         offset += words;
     }
     Ok(if offset == length_dw { PacketWalk::Complete(256) } else { PacketWalk::Limit(offset) })
+}
+
+/// Decode only a complete four-word INDIRECT_BUFFER at the start of a GFX IB.
+/// The caller must resolve the address in the submitting file's VM.
+pub fn leading_indirect_buffer(words: [u32; 4]) -> Option<(u64, u32)> {
+    use crate::ip::pm4::{packet3, INDIRECT_BUFFER};
+    let [header, lo, hi, control] = words;
+    let len = control & 0x000f_ffff;
+    if header & !0xff != packet3(INDIRECT_BUFFER, 2) || lo & 3 != 0 || len == 0 {
+        return None;
+    }
+    let va = (u64::from(hi & 0xffff) << 32) | u64::from(lo);
+    (va + u64::from(len) * 4 <= 1 << 48).then_some((va, len))
 }

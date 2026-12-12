@@ -68,6 +68,7 @@ struct RecoverySlot {
     injected_slot: AtomicU32,
     /// Result of the last recovery the work ran: 0 or a negative errno (reset_res).
     last_result: AtomicI32,
+    dump_released: AtomicBool,
     coredump_staging: UnsafeCell<[u8; COREDUMP_MAX_BYTES]>,
 }
 
@@ -113,6 +114,7 @@ static RECOVERY_SLOTS: [RecoverySlot; MAX_DEVICES] = [const {
         pending: UnsafeCell::new(None),
         injected_slot: AtomicU32::new(NO_INJECTED_SLOT),
         last_result: AtomicI32::new(0),
+        dump_released: AtomicBool::new(false),
         coredump_staging: UnsafeCell::new([0u8; COREDUMP_MAX_BYTES]),
     }
 }; MAX_DEVICES];
@@ -372,7 +374,9 @@ pub fn detach(index: usize) {
 /// Called by recovery_bridge.c when devcoredump frees a snapshot so new ones can capture.
 pub fn coredump_freed(cookie: u64) {
     if let Some(index) = index_of(cookie) {
-        let _ = with_device(index, |_, device| device.recovery.coredump.mark_freed());
+        // dev_coredumpm can call free synchronously on failure, while the
+        // submitting worker already holds the device lock.
+        RECOVERY_SLOTS[index].dump_released.store(true, Ordering::Release);
     }
 }
 
@@ -423,6 +427,10 @@ impl Mode1Bridge for KernelRecoveryOps<'_> {
 }
 
 impl RecoveryOps for KernelRecoveryOps<'_> {
+    fn display_owner(&self) -> Option<u64> {
+        crate::reserve::display_owner(self.index)
+    }
+
     fn trace(&mut self, message: core::fmt::Arguments<'_>) {
         log(LOG_WARNING, format_args!("recovery: {}", message));
     }
@@ -456,8 +464,8 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
         crate::reserve::give_coredump_grant(self.index, grant);
     }
 
-    fn consume_coredump_grant(&mut self, grant: CoredumpGrant) {
-        crate::reserve::consume_coredump_grant(self.index, grant);
+    fn consume_coredump_grant(&mut self, grant: CoredumpGrant, used: usize) {
+        crate::reserve::consume_coredump_grant(self.index, grant, used);
     }
 
     #[inline(never)]
@@ -654,11 +662,34 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
     }
 }
 
+/// Inspect one leading indirect target in the same VM. Do not follow chains
+/// or print payload words. The hardware may have fetched different contents.
+#[inline(never)]
+fn trace_nested(memory: &mut crate::memory::MemoryState, file: FileId, parent: u64) -> Result<()> {
+    let mut raw = [0; 16];
+    memory.manager.read_va(&mut memory.bridge, file, parent, &mut raw)?;
+    let words = core::array::from_fn(|i| u32::from_le_bytes(core::array::from_fn(|j| raw[i * 4 + j])));
+    let (va, len) = coredump::leading_indirect_buffer(words).ok_or(Error::InvalidArgument)?;
+    let end = va + u64::from(len) * 4 - 1;
+    let first = memory.manager.check_vm_entries(&mut memory.bridge, file, va);
+    let last = if (end ^ va) < 4096 { first } else { memory.manager.check_vm_entries(&mut memory.bridge, file, end) };
+    let walk = coredump::inspect_pm4(len, |dw| {
+        let mut bytes = [0; 4];
+        memory.manager.read_va(&mut memory.bridge, file, va + u64::from(dw) * 4, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    });
+    log(LOG_WARNING, format_args!(
+        "CP trace nested parent={:#x} dw={} pte_first={:?} pte_last={:?} pm4={:?}",
+        parent, len, first, last, walk
+    ));
+    Ok(())
+}
+
 /// Snapshot before reset. Use normal memory -> device lock order and never
 /// wait for the memory mutex: the current client may be waiting on our fence.
 #[inline(never)]
-fn trace_ibs(index: usize, event: Pending) {
-    if !crate::memory::try_snapshot(index, |memory| {
+fn trace_ibs(index: usize, event: Pending) -> bool {
+    crate::memory::try_snapshot(index, |memory| {
         with_device(index, |_, device| {
             if device.recovery.device_lost {
                 return;
@@ -728,11 +759,16 @@ fn trace_ibs(index: usize, event: Pending) {
                 log(LOG_WARNING, format_args!(
                     "CP trace seq={} ib[{}] va={:#x} dw={} domain={:?} pte_first={:?} pte_last={:?} first_opcode={:x?} pm4={:?}",
                     job.hw_seq, i, va, ib.length_dw, domain, first, last, first_opcode, walk));
+                if job.ring == slate_xtx::submit::state::RING_GFX0 && ib.length_dw >= 4
+                    && first_opcode == Some(slate_xtx::ip::pm4::INDIRECT_BUFFER)
+                {
+                    if let Err(error) = trace_nested(memory, file, va) {
+                        log(LOG_WARNING, format_args!("CP trace nested unavailable: {:?}", error));
+                    }
+                }
             }
         });
-    }) {
-        log(LOG_WARNING, format_args!("CP trace skipped: memory busy or detached"));
-    }
+    })
 }
 
 /// Workqueue entry point called directly by recovery_bridge.c (not address-taken).
@@ -749,14 +785,14 @@ pub fn work_run(cookie: u64) {
     }
 
     let Some(event) = slot.take() else { return };
-    if matches!(event, Pending::Watchdog | Pending::Fault(ResetSource::CpFault { .. })) {
-        trace_ibs(index, event);
-    }
+    let trace_busy = matches!(event, Pending::Watchdog | Pending::Fault(ResetSource::CpFault { .. }))
+        && !trace_ibs(index, event);
 
     // SAFETY: reads the current task's tgid.
     RECOVERY_WORKER[index].store(unsafe { crate::slate_xtx_bridge_current_tgid() }, Ordering::Relaxed);
-    let need_restore =
-        with_device(index, |bridge, device| run_recovery_locked(index, cookie, bridge, device, event)).unwrap_or(false);
+    let need_restore = with_device(index, |bridge, device| {
+        run_recovery_locked(index, cookie, bridge, device, event, trace_busy)
+    }).unwrap_or(false);
     RECOVERY_WORKER[index].store(0, Ordering::Relaxed);
 
     if need_restore {
@@ -864,6 +900,7 @@ fn run_recovery_locked(
     bridge: &mut KernelProbe,
     device: &mut ProbedDevice,
     event: Pending,
+    trace_busy: bool,
 ) -> bool {
     if device.recovery.device_lost {
         return false;
@@ -897,6 +934,9 @@ fn run_recovery_locked(
         }
     };
 
+    if trace_busy {
+        log(LOG_WARNING, format_args!("CP trace skipped: memory busy or detached"));
+    }
     log(LOG_WARNING, format_args!("GPU recovery started: {:?}", source));
 
     // A fatal ECC error: the UMC error addresses are read before Mode1 clears them (OB03).
@@ -1093,6 +1133,16 @@ fn run_ladder_on_device(
         }
         if ring.funcs.ring_type == RingType::Gfx {
             use slate_xtx::submit::read_vram64;
+            // A client may hold the memory lock while waiting for this very
+            // fence. The hardware header history needs no access to its VM.
+            if !parts.recovery.coredump.gfx_headers_attempted {
+                if let Ok(snapshot) = coredump::gfx_ib_registers(&mut hw, ring.place) {
+                    log(LOG_WARNING, format_args!(
+                        "GFX timeout ib1_base={:#x} raw_size={:#x} pfp_headers={:x?} me_headers={:x?}",
+                        snapshot.base, snapshot.raw_size, snapshot.pfp_headers, snapshot.me_headers
+                    ));
+                }
+            }
             log(
                 LOG_WARNING,
                 format_args!(
@@ -1128,6 +1178,9 @@ fn run_ladder_on_device(
         }
     }
 
+    if RECOVERY_SLOTS[index].dump_released.swap(false, Ordering::AcqRel) {
+        parts.recovery.coredump.mark_freed();
+    }
     let outcome = ladder::recover(
         parts.recovery,
         &mut hw,
@@ -1140,11 +1193,8 @@ fn run_ladder_on_device(
         &mut |_| {},
     );
 
-    // If coredump was submitted, mark its reserve pages consumed so refill replaces them.
-    if parts.recovery.coredump.active {
-        // SAFETY: refill runs asynchronously on memory work.
-        unsafe { crate::slate_xtx_bridge_memory_work_queue(index as u32) };
-    }
+    // Rearm the IRQ header sample for the next independent incident.
+    parts.recovery.coredump.gfx_headers_attempted = false;
 
     (outcome, ops.need_memory_restore)
 }

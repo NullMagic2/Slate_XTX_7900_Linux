@@ -29,9 +29,9 @@ Linux boot entry available for recovery.
 
 Choose a distribution for installation instructions and checksums.
 
-- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-18)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-18)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-18)
+- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-19)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-19)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-19)
 
 The packages use DKMS to build the module locally. Automatic boot setup
 requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and
@@ -71,7 +71,7 @@ can run the driver but may lack the display service needed by the panel.
 
 In Slate Display open **Memory → Discrete GPU assignments** to select an installed
 or running app. Choose a GPU and relaunch from the desktop menu. The list
-starts empty. **Selected → System default** removes an app's override.
+starts empty. Under **Selected**, choose **Remove** or **System default** to undo an assignment.
 See the [panel guide](tools/slate-display/README.md) for limitations.
 
 Under **Video RAM Coordination**, Slate defaults to 4 GiB of shared graphics
