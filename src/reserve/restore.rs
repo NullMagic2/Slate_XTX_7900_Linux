@@ -78,7 +78,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
             let movable = record.state == BoState::Live
                 && matches!(record.domain, Domain::Gtt | Domain::Cpu)
                 && record.preferred & DOMAIN_VRAM != 0
-                && !record.imported;
+                && !record.imported
+                && !self.prefer_shared(BoId { slot: slot as u32, generation: record.generation });
 
             if !movable {
                 self.bos[slot].evicted = false;

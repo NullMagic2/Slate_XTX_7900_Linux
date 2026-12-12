@@ -93,3 +93,40 @@ Monitor profile change failed.|Αποτυχία αλλαγής προφίλ οθ
 Are these display settings correct?|Είναι σωστές οι ρυθμίσεις οθόνης;|¿Es correcta esta configuración de pantalla?|Estas configurações de tela estão corretas?|Estas definições do ecrã estão corretas?
 Is this the correct monitor?|Είναι αυτή η σωστή οθόνη;|¿Es este el monitor correcto?|Este é o monitor correto?|É este o monitor correto?
 Keep changes to confirm. Otherwise the previous settings will return.|Επιλέξτε «Διατήρηση» ή θα επανέλθουν οι προηγούμενες ρυθμίσεις.|Pulsa «Conservar» o se restaurará la configuración anterior.|Selecione “Manter alterações” ou os ajustes anteriores voltarão.|Escolha «Manter alterações» ou serão repostas as definições anteriores.
+
+Memory|Μνήμη|Memoria|Memória|Memória
+Video RAM Coordination|Συντονισμός μνήμης βίντεο|Coordinación de memoria de vídeo|Coordenação da memória de vídeo|Coordenação da memória de vídeo
+Keep the desktop responsive using shared graphics memory while maximizing external GPU memory available to applications.|Διατηρήστε την επιφάνεια εργασίας γρήγορη με κοινόχρηστη μνήμη γραφικών και αφήστε περισσότερη μνήμη της εξωτερικής GPU για εφαρμογές.|Mantén la fluidez del escritorio con memoria gráfica compartida y maximiza la memoria de la GPU externa disponible para las aplicaciones.|Mantenha a área de trabalho ágil com memória gráfica compartilhada e maximize a memória da GPU externa disponível para os aplicativos.|Mantenha o ambiente de trabalho fluido com memória gráfica partilhada e maximize a memória da GPU externa disponível para as aplicações.
+Integrated GPU unavailable. Check the BIOS setting.|Η ενσωματωμένη GPU δεν είναι διαθέσιμη. Ελέγξτε το BIOS.|GPU integrada no disponible. Comprueba la BIOS.|GPU integrada indisponível. Verifique a BIOS.|GPU integrada indisponível. Verifique a BIOS.
+Shared system memory|Κοινόχρηστη μνήμη συστήματος|Memoria compartida del sistema|Memória compartilhada do sistema|Memória partilhada do sistema
+Local video memory|Τοπική μνήμη βίντεο|Memoria de vídeo local|Memória de vídeo local|Memória de vídeo local
+Reserved GUI memory|Δεσμευμένη μνήμη γραφικού περιβάλλοντος|Memoria reservada para la interfaz|Memória reservada para a interface|Memória reservada para a interface
+Discrete GPU assignments|Αναθέσεις διακριτής GPU|Asignaciones de GPU dedicada|Atribuições de GPU dedicada|Atribuições de GPU dedicada
+Only selected applications use a GPU override.|Μόνο οι επιλεγμένες εφαρμογές αλλάζουν GPU.|Solo las aplicaciones elegidas cambian de GPU.|Apenas os aplicativos selecionados mudam de GPU.|Só as aplicações selecionadas mudam de GPU.
+Applying…|Εφαρμογή…|Aplicando…|Aplicando…|A aplicar…
+Choose a GPU|Επιλογή GPU|Elegir GPU|Escolher GPU|Escolher GPU
+Takes effect on next launch|Ισχύει από την επόμενη εκκίνηση της εφαρμογής|Se aplicará al volver a abrir la aplicación|Entra em vigor ao reabrir o aplicativo|Entra em vigor ao reabrir a aplicação
+System default|Προεπιλογή συστήματος|Predeterminado del sistema|Padrão do sistema|Predefinição do sistema
+No applications found|Δεν βρέθηκαν εφαρμογές|No se encontraron aplicaciones|Nenhum aplicativo encontrado|Nenhuma aplicação encontrada
+No compatible GPU detected|Δεν εντοπίστηκε συμβατή GPU|No se detectó ninguna GPU compatible|Nenhuma GPU compatível detectada|Nenhuma GPU compatível detetada
+Previous|Προηγούμενο|Anterior|Anterior|Anterior
+Memory settings saved|Οι ρυθμίσεις μνήμης αποθηκεύτηκαν|Ajustes de memoria guardados|Configurações de memória salvas|Definições de memória guardadas
+Could not apply memory settings|Αδυναμία εφαρμογής ρυθμίσεων μνήμης|No se pudieron aplicar los ajustes de memoria|Não foi possível aplicar as configurações de memória|Não foi possível aplicar as definições de memória
+All applications|Όλες|Todas|Todos|Todas
+Running|Σε εκτέλεση|En ejecución|Em execução|Em execução
+Selected|Επιλεγμένες|Elegidas|Selecionados|Selecionadas
+No running applications with matching launchers|Δεν βρέθηκαν ενεργές εφαρμογές με εκκινητή|No hay aplicaciones en ejecución con lanzador asociado|Nenhum aplicativo em execução com atalho correspondente|Nenhuma aplicação em execução com atalho correspondente
+GPU unavailable. Reopen the list.|Η GPU δεν είναι διαθέσιμη. Ανοίξτε ξανά τη λίστα.|GPU no disponible. Vuelve a abrir la lista.|GPU indisponível. Reabra a lista.|GPU indisponível. Volte a abrir a lista.
+Application unavailable. Reopen the list.|Η εφαρμογή δεν είναι διαθέσιμη. Ανοίξτε ξανά τη λίστα.|Aplicación no disponible. Vuelve a abrir la lista.|Aplicativo indisponível. Reabra a lista.|Aplicação indisponível. Volte a abrir a lista.
+The launcher changed outside Slate. Check the local file.|Ο εκκινητής άλλαξε εκτός του Slate. Ελέγξτε το αρχείο.|Se modificó el lanzador fuera de Slate. Revisa el archivo.|O atalho foi alterado fora do Slate. Verifique o arquivo.|O atalho foi alterado fora do Slate. Verifique o ficheiro.
+Search applications|Αναζήτηση εφαρμογών|Buscar aplicaciones|Pesquisar aplicativos|Procurar aplicações
+From file…|Από αρχείο…|Desde archivo…|Do arquivo…|De ficheiro…
+Choose an application or list|Επιλέξτε εφαρμογή ή λίστα|Elige una aplicación o lista|Escolha um aplicativo ou uma lista|Escolha uma aplicação ou lista
+Choose an application to assign a GPU|Επιλέξτε εφαρμογή για ανάθεση GPU|Elige una aplicación para asignar una GPU|Escolha um aplicativo para atribuir uma GPU|Escolha uma aplicação para atribuir uma GPU
+Remove|Αφαίρεση|Quitar|Remover|Remover
+GPU assignment removed|Η ανάθεση GPU καταργήθηκε|Asignación de GPU eliminada|Atribuição de GPU removida|Atribuição de GPU removida
+Integrated|Ενσωματωμένη|Integrada|Integrada|Integrada
+Discrete|Διακριτή|Dedicada|Dedicada|Dedicada
+Invalid application list.|Μη έγκυρη λίστα εφαρμογών.|Lista de aplicaciones no válida.|Lista de aplicativos inválida.|Lista de aplicações inválida.
+Invalid desktop launcher.|Μη έγκυρος εκκινητής.|Lanzador no válido.|Atalho inválido.|Atalho inválido.
+Choose a desktop launcher, executable or text list.|Επιλέξτε εκκινητή, εκτελέσιμο ή λίστα κειμένου.|Elige un lanzador, ejecutable o lista de texto.|Escolha um atalho, executável ou lista de texto.|Escolha um atalho, executável ou lista de texto.

@@ -48,8 +48,24 @@ Automatic runtime PM (-1) keeps a connected display awake. The card can
 suspend when disconnected and idle. The module options are stored in
 /etc/modprobe.d/slate-xtx-7900.conf.
 
-Protected VRAM
---------------
+Desktop memory and application GPUs
+------------------------------------
+Use Memory in Slate Display to select the desktop budget. At startup a
+usable integrated GPU enables a 4096 MiB shared GTT budget by default.
+Otherwise the default is 2048 MiB of local VRAM. A saved local setting
+takes precedence. Shared memory is allocated on demand. Mandatory kernel
+and scanout resources stay local. The minimum adjustable value is 512 MiB.
+
+  slate-xtx-ctl gui-status
+  sudo slate-xtx-ctl set-gui shared 4096
+  sudo slate-xtx-ctl set-gui vram 2048
+
+Discrete GPU assignments lets you assign selected desktop launchers to a GPU.
+Quit the application and reopen it from the app menu. To undo, choose
+System default for the application. See /usr/share/doc/slate-display/README.md.
+
+Local VRAM settings
+-------------------
   sudo slate-xtx-ctl set-reserved 512
   slate-xtx-ctl show
 

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Module: tools.slate_xtx_ctl
 Purpose: userspace control of the VRAM reserve: show the ledger, set the reserved VRAM
 minimum, and run a program with an application reservation.
@@ -10,6 +10,9 @@ to slate_xtx_7900; amdgpu cards never have the directory.
 """
 
 import argparse
+import ctypes
+import json
+import re
 import fcntl
 import os
 import pathlib
@@ -22,6 +25,9 @@ DRIVER_DIR = pathlib.Path("/sys/bus/pci/drivers/slate_xtx_7900")
 RULES_DIR = pathlib.Path("/etc/udev/rules.d")
 MODULE_RESERVE = pathlib.Path("/sys/module/slate_xtx_7900/parameters/reserved_vram_mb")
 MIN_MIB = 512
+MAX_GUI_MIB = 8192
+DRM_DIR = pathlib.Path("/sys/class/drm")
+DRI_DIR = pathlib.Path("/dev/dri")
 
 # DRM_IOWR(DRM_COMMAND_BASE + DRM_SLATE_XTX_RESERVE, struct drm_slate_xtx_reserve).
 DRM_COMMAND_BASE = 0x40
@@ -106,9 +112,82 @@ def rule_path(card):
     return RULES_DIR / f"80-slate-xtx-vram-{slot}.rules"
 
 
-def set_reserved(card, value, temporary):
+def integrated_gpu():
+    """Require a bound integrated GPU with an accessible render node.
+    A second PCI graphics device alone is not evidence of hybrid mode.
+    """
+    for render in sorted(DRM_DIR.glob("renderD[0-9]*")):
+        device = render / "device"
+        try:
+            driver = (device / "driver").readlink().name
+            if driver not in ("amdgpu", "i915", "xe"):
+                continue
+            with (DRI_DIR / render.name).open("rb") as node:
+                if driver in ("i915", "xe"):
+                    if device.resolve().name == "0000:00:02.0":
+                        return device.resolve().name
+                    continue
+                # DRM_IOCTL_AMDGPU_INFO, AMDGPU_INFO_DEV_INFO. The Fusion
+                # bit in ids_flags distinguishes an APU from another dGPU.
+                info = ctypes.create_string_buffer(144)
+                query = struct.pack("<QII16x", ctypes.addressof(info), len(info), 0x16)
+                fcntl.ioctl(node.fileno(), 0x40206445, query)
+                if struct.unpack_from("<Q", info, 136)[0] & 1:
+                    return device.resolve().name
+        except OSError:
+            continue
+    return None
+
+
+def gui_state(card):
+    directory = DRIVER_DIR / card / "reserve"
+    shared = directory / "shared_gui_mb"
+    amount = int(shared.read_text()) if shared.exists() else 0
+    local = int((directory / "reserved_vram_mb").read_text())
+    integrated = integrated_gpu()
+    return dict(card=card, supported=shared.exists(), integrated=bool(integrated), integrated_card=integrated,
+                shared=bool(amount), mib=amount or local)
+
+
+def gui_status(arguments):
+    print(json.dumps(gui_state(pick_card(arguments.card))))
+
+
+def set_gui(arguments):
+    card = pick_card(arguments.card)
+    value = arguments.megabytes
+    if not (value.isascii() and value.isdecimal() and len(value) <= 4 and MIN_MIB <= int(value) <= MAX_GUI_MIB):
+        sys.exit("error: choose 512 to 8192 MiB")
+    set_reserved(card, value, arguments.temporary, arguments.mode == "shared")
+
+
+def init_gui(arguments):
+    """Run after binding, before GNOME. Preserve earlier manual reservations."""
+    card = pick_card(arguments.card)
+    rule = rule_path(card)
+    if not (DRIVER_DIR / card / "reserve/shared_gui_mb").exists():
+        return
+    if rule.exists():
+        match = re.search(r" set-gui shared ([0-9]{1,4}) --temporary", rule.read_text())
+        if not match:
+            return  # A saved VRAM rule already applies at bind.
+        amount = match[1]
+    elif int(MODULE_RESERVE.read_text()) == 2048:
+        amount = "4096"
+    else:
+        return
+    if integrated_gpu():
+        set_reserved(card, amount, True, True)
+
+
+def set_reserved(card, value, temporary, shared=False):
     # The kernel still checks application reservations and the physical VRAM limit.
-    target = DRIVER_DIR / card / "reserve" / "reserved_vram_mb"
+    directory = DRIVER_DIR / card / "reserve"
+    local = directory / "reserved_vram_mb"
+    assist = directory / "shared_gui_mb"
+    if shared and (not assist.exists() or not integrated_gpu()):
+        sys.exit("error: shared mode requires an active integrated GPU and an updated Slate driver")
+    target = assist if shared else local
     reset = value == "default"
     if reset and temporary:
         sys.exit("error: default clears the saved choice, omit --temporary")
@@ -122,20 +201,26 @@ def set_reserved(card, value, temporary):
     # udev runs this once after a successful PCI bind, including the normal
     # real-root boot. The rule cannot touch amdgpu or another PCI slot.
     rule = rule_path(card)
-    with target.open("r+") as live:
+    with local.open("r+") as live:
         fcntl.flock(live, fcntl.LOCK_EX)
         if temporary:
             target.write_text(f"{mib}\n")
             return
         RULES_DIR.mkdir(parents=True, exist_ok=True)
-        previous = live.read().strip()
+        current_shared = int(assist.read_text()) if assist.exists() else 0
+        previous_target = assist if current_shared else local
+        previous = current_shared or int(live.read())
         pending = None
         try:
             if not reset:
                 with tempfile.NamedTemporaryFile("w", dir=RULES_DIR, delete=False) as file:
                     pending = pathlib.Path(file.name)
-                    file.write(f'ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="slate_xtx_7900", '
-                               f'KERNEL=="{card}", ATTR{{reserve/reserved_vram_mb}}="{mib}"\n')
+                    file.write(f'ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="slate_xtx_7900", KERNEL=="{card}", ')
+                    if shared:
+                        # Recheck the iGPU at each bind, including after a BIOS change.
+                        file.write(f'RUN+="/usr/bin/slate-xtx-ctl --card {card} set-gui shared {mib} --temporary"\n')
+                    else:
+                        file.write(f'ATTR{{reserve/reserved_vram_mb}}="{mib}"\n')
                     os.fchmod(file.fileno(), 0o644)
                     file.flush()
                     os.fsync(file.fileno())
@@ -147,7 +232,7 @@ def set_reserved(card, value, temporary):
                     pending.replace(rule)
                     pending = None
             except OSError:
-                target.write_text(f"{previous}\n")
+                previous_target.write_text(f"{previous}\n")
                 raise
         finally:
             if pending is not None:
@@ -204,6 +289,13 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("show", help="print every reserve sysfs file").set_defaults(run=command_show)
+    commands.add_parser("gui-status", help="report GUI memory and hybrid availability").set_defaults(run=gui_status)
+    commands.add_parser("init-gui", help="apply the boot default for the current hardware").set_defaults(run=init_gui)
+    gui = commands.add_parser("set-gui", help="select the desktop memory budget in MiB (root)")
+    gui.add_argument("mode", choices=("shared", "vram"))
+    gui.add_argument("megabytes")
+    gui.add_argument("--temporary", action="store_true")
+    gui.set_defaults(run=set_gui)
     query = commands.add_parser("query", help="ledger figures through the ioctl")
     query.add_argument("--vram-bytes", action="store_true", help="print only the physical VRAM size in bytes")
     query.set_defaults(run=command_query)

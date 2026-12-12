@@ -7,7 +7,7 @@ share="${XDG_DATA_HOME:-$HOME/.local/share}"
 id=io.github.NullMagic2.SlateDisplay
 cargo build --release --offline --locked
 install -Dm755 target/release/slate-display "$app/slate-display"
-install -m644 backend.py icc.py projection.py "$app/"
+install -m644 backend.py icc.py projection.py routing.py "$app/"
 install -m755 shortcut.py "$app/"
 install -Dm644 "assets/slate-display.png" "$share/icons/hicolor/512x512/apps/$id.png"
 mkdir -p "$share/applications"

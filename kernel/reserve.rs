@@ -601,6 +601,8 @@ pub fn show(cookie: u64, attribute: u32, bytes: &mut [u8]) -> i64 {
             pool,
             desktop: crate::memory_pool::stats(index),
             totals: manager.reserve_totals(None).0,
+            shared_gui_pages: manager.gtt().shared_gui_pages(),
+            desktop_gtt_pages: manager.gtt().desktop_used_pages(),
             floor: *manager.floor(),
             moves: manager.throttle().stats,
             memory: manager.memory_info(),
@@ -622,25 +624,29 @@ pub fn show(cookie: u64, attribute: u32, bytes: &mut [u8]) -> i64 {
     }
 }
 
-/// Stores a written sysfs value: only reserved_vram_mb (MiB) is writable.
+/// Each MiB write selects its own memory domain and replaces the previous budget.
 pub fn store(cookie: u64, attribute: u32, value: u64) -> i32 {
     let index = match index_of(cookie) {
         Some(index) => index,
         None => return Error::NoDevice.to_errno(),
     };
 
-    if Attribute::from_index(attribute) != Some(Attribute::ReservedVramMb) {
-        return Error::PermissionDenied.to_errno();
-    }
+    let shared = match Attribute::from_index(attribute) {
+        Some(Attribute::ReservedVramMb) => false,
+        Some(Attribute::SharedGuiMb) => true,
+        _ => return Error::PermissionDenied.to_errno(),
+    };
 
     let bytes = match value.checked_mul(MIB) {
         Some(bytes) => bytes,
         None => return Error::InvalidArgument.to_errno(),
     };
 
-    match with_memory(index, |state| state.manager.set_reserved_vram(bytes)) {
+    match with_memory(index, |state| {
+        if shared { state.manager.set_shared_gui(bytes) } else { state.manager.set_reserved_vram(bytes) }
+    }) {
         Some(Ok(())) => {
-            log(LOG_INFO, format_args!("reserved VRAM minimum set to {} MiB", value));
+            log(LOG_INFO, format_args!("GUI reserve {} MiB in {}", value, if shared { "GTT" } else { "VRAM" }));
             0
         }
         Some(Err(error)) => error.to_errno(),

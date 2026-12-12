@@ -4,6 +4,14 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Action {
+    Memory,
+    Apps,
+    Filter(usize),
+    Search,
+    ClearSearch,
+    FromFile,
+    Coordination,
+    Reserve,
     Project,
     Theme,
     Language,
@@ -26,6 +34,9 @@ pub enum Action {
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Dialog {
+    Memory,
+    Apps,
+    Gpus(usize),
     Project,
     ProjectConfirm(Instant, usize),
     MonitorConfirm(Instant, usize),
@@ -41,6 +52,7 @@ pub struct App {
     pub standalone: bool,
     pub layout: crate::project::Layout,
     pub ui: crate::ui::Preferences,
+    pub memory: crate::memory::Memory,
     bridge: Bridge,
     pub displays: Vec<Device>,
     pub selected: usize,
@@ -71,6 +83,7 @@ impl App {
             standalone,
             layout: Default::default(),
             ui: crate::ui::Preferences::load(),
+            memory: Default::default(),
             bridge: Bridge::open()?,
             displays: vec![],
             selected: 0,
@@ -278,7 +291,53 @@ impl App {
             None
         }
     }
+    fn route(&mut self, id: String, gpu: String) -> Result<(), Failure> {
+        self.memory.list = self.bridge.request(json!({
+            "op":"route", "app":id, "gpu":gpu,
+            "running": self.memory.filter == 1, "file": self.memory.file,
+        }))?;
+        self.show(Dialog::Apps);
+        self.note = if gpu.is_empty() { "GPU assignment removed" } else { "Takes effect on next launch" }.into();
+        Ok(())
+    }
+    pub fn poll_memory(&mut self) -> bool {
+        if let Some(child) = self.memory.picker.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) { return false; }
+            let child = self.memory.picker.take().unwrap();
+            let Ok(output) = child.wait_with_output() else {return true};
+            if !output.status.success() {return true;}
+            let path = String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_owned();
+            match self.bridge.request(json!({"op":"apps","file":path})) {
+                Ok(list) => {
+                    self.memory.file = Some(path);
+                    self.memory.list = list;
+                    self.memory.filter = 3;
+                    self.memory.search = Default::default();
+                    self.show(Dialog::Apps);
+                    self.focus = Some(Action::Search);
+                    self.note = "Choose an application to assign a GPU".into();
+                }
+                Err(error) => self.warning = error.to_string(),
+            }
+            return true;
+        }
+        let Some(child) = self.memory.pending.as_mut() else { return false };
+        match child.try_wait() {
+            Ok(None) => return false,
+            Ok(Some(status)) if status.success() => {
+                self.memory = crate::memory::Memory::read();
+                self.show(Dialog::Main);
+                self.note = "Memory settings saved".into();
+            }
+            _ => {
+                self.memory.pending = None;
+                self.warning = "Could not apply memory settings".into();
+            }
+        }
+        true
+    }
     pub fn activate(&mut self, a: Action) {
+        if self.memory.pending.is_some() || self.memory.picker.is_some() { return; }
         self.warning.clear();
         self.note.clear();
         if let Err(e) = self.handle(a) {
@@ -288,6 +347,60 @@ impl App {
     fn handle(&mut self, a: Action) -> Result<(), Failure> {
         use Action::*;
         match (self.dialog, a) {
+            (Dialog::Main, Memory) => {
+                self.memory = crate::memory::Memory::read();
+                self.show(Dialog::Memory);
+            }
+            (Dialog::Memory, Coordination) if self.memory.available => {
+                self.memory.shared = !self.memory.shared;
+                self.memory.steps = if self.memory.shared {8} else {4};
+            }
+            (Dialog::Memory, Reset) => {
+                self.memory.shared = self.memory.available;
+                self.memory.steps = if self.memory.shared {8} else {4};
+            }
+            (Dialog::Memory, Commit) => self.memory.apply()?,
+            (Dialog::Memory, Apps) | (Dialog::Apps, Filter(_)) => {
+                let filter = if let Filter(i) = a { i } else { 0 };
+                self.memory.list = self.bridge.request(json!({"op":"apps","running":filter == 1}))?;
+                self.memory.filter = filter;
+                self.memory.file = None;
+                self.memory.search = Default::default();
+                self.show(Dialog::Apps);
+                self.focus = Some(Search);
+            }
+            (Dialog::Apps, Search | ClearSearch) => {
+                if a == ClearSearch {
+                    self.memory.search = Default::default();
+                    self.page = 0;
+                }
+                self.focus = Some(Search);
+            }
+            (Dialog::Apps, FromFile) => {
+                self.memory.picker = Some(std::process::Command::new("/usr/bin/zenity")
+                    .args(["--file-selection", "--title", self.ui.tr("Choose an application or list")])
+                    .stdout(std::process::Stdio::piped()).spawn()?);
+            }
+            (Dialog::Apps, Remove(i)) => {
+                let rows = self.memory.rows(self.dialog);
+                let id = &rows.get(i).ok_or("Application unavailable")?["id"];
+                self.route(id.as_str().ok_or("Application unavailable")?.to_owned(), String::new())?;
+            }
+            (Dialog::Apps, Choose(i)) => {
+                let rows = self.memory.rows(self.dialog);
+                let id = &rows.get(i).ok_or("Application unavailable")?["id"];
+                let index = self.memory.list["apps"].as_array().unwrap().iter()
+                    .position(|v| &v["id"] == id).ok_or("Application unavailable")?;
+                self.show(Dialog::Gpus(index));
+            }
+            (Dialog::Gpus(index), Choose(i)) => {
+                let rows = self.memory.rows(self.dialog);
+                let gpu = rows.get(i).ok_or("GPU unavailable")?["id"].as_str().unwrap_or_default();
+                let id = self.memory.list["apps"][index]["id"].as_str().ok_or("Application unavailable")?;
+                self.route(id.to_owned(),gpu.to_owned())?;
+            }
+            (Dialog::Gpus(_), Cancel) => self.show(Dialog::Apps),
+            (Dialog::Apps, Cancel) => self.show(Dialog::Memory),
             (Dialog::Main, Project) | (Dialog::Project, Detect) => self.project_menu()?,
             (Dialog::Project, Choose(i)) if self.layout.available(i) => {
                 if self.layout.current == Some(i) {
@@ -479,6 +592,7 @@ impl App {
                 self.values[i] = value.clamp(lo, hi);
                 self.active_profile = None;
             }
+            Action::Reserve => self.memory.steps = value.clamp(1, 16),
             Action::Split => self.split = value.clamp(30, 424),
             _ => return,
         }
@@ -491,6 +605,7 @@ impl App {
                 let [lo, hi] = LIMITS[i];
                 self.change(a, lo + ((x - 568) * (hi - lo) + 184) / 368)
             }
+            Some(a @ Action::Reserve) => self.change(a, 1 + (x - 187 + 20) / 41),
             Some(a @ Action::Split) => self.change(a, x - 50),
             _ => (),
         }
@@ -498,6 +613,7 @@ impl App {
     pub fn step(&mut self, a: Action, delta: i32) {
         match a {
             Action::Slider(i) => self.change(a, self.values[i] + delta),
+            Action::Reserve => self.change(a, self.memory.steps + delta),
             Action::Split => self.change(a, self.split + delta * 5),
             _ => (),
         }
@@ -548,6 +664,14 @@ impl App {
                     }],
                 );
             }
+            0xff1b if self.dialog == Dialog::Apps && self.memory.search.0.length()>0 => {
+                self.activate(ClearSearch);
+            }
+            0xff0d | 0xff8d if self.dialog == Dialog::Apps && self.focus == Some(Search) => {
+                if let Some(&choice) = actions.iter().find(|a|matches!(a,Choose(_))) {
+                    self.activate(choice);
+                }
+            }
             0xff1b => {
                 if self.dialog == Dialog::Main {
                     let _ = self.rollback();
@@ -563,6 +687,20 @@ impl App {
                     self.activate(a)
                 } else if self.dialog == Dialog::Save {
                     self.activate(Commit)
+                }
+            }
+            _ if self.dialog == Dialog::Apps && (sym != 0x20 || self.focus == Some(Search)) => {
+                if ctrl && matches!(sym,0x46 | 0x66) {
+                    self.focus = Some(Search);
+                    self.memory.search.0.select_region(0,None);
+                } else if sym == 0xff55 || sym == 0xff56 {
+                    let action = if sym == 0xff55 { Previous } else { Next };
+                    if actions.contains(&action) {self.activate(action);}
+                } else if self.memory.search.edit(sym, shift, ctrl) {
+                    self.page = 0;
+                    self.focus = Some(Search);
+                    self.note.clear();
+                    self.warning.clear();
                 }
             }
             0xff08 if self.dialog == Dialog::Save => {

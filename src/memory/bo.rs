@@ -271,6 +271,8 @@ pub struct BoRecord {
     pub holder: u16,
     /// Its VRAM pages are counted in the ledger's shared desktop pages.
     pub shared_charged: bool,
+    /// Remember the charge through DRM master changes, rollback and close.
+    pub desktop_gtt: bool,
     /// Monotonic time of the last eviction or move back, 0 for never (RS07 hold time).
     pub moved_ns: u64,
     /// Prefers VRAM but sits in system memory after pressure; restore brings it back.

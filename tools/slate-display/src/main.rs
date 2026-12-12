@@ -1,3 +1,4 @@
+mod memory;
 mod project;
 mod ui;
 use ui::Colors;
@@ -243,15 +244,17 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
         p.dot(568 + w, y + 23, 4, tone);
     }
     p.rect(0, 603, WIDTH, 1, c.border);
+    button(p, c, 30, 615, 145, t("Memory"), false);
+    hits.push(Hit(Memory, 30, 615, 145, 40));
     let problem = if !app.warning.is_empty() {
         &app.warning
     } else {
         device.map_or("No display detected", |d| &d.reason)
     };
     if !problem.is_empty() {
-        p.text_fit(56, 635, app.ui.tr(problem), 14, false, c.warning, 0, 470)
+        p.text_fit(190, 635, app.ui.tr(problem), 14, false, c.warning, 0, 344)
     } else if !app.note.is_empty() {
-        small(p, c, 56, 635, app.ui.tr(&app.note))
+        p.text_fit(190, 635, app.ui.tr(&app.note), 14, false, c.muted, 0, 344)
     }
     p.text_fit(740, 635, t("Reset to defaults"), 14, true, c.muted, 2, 191);
     let available = device.is_some_and(|d| d.reason.is_empty());
@@ -277,10 +280,10 @@ fn highlights(p: &mut Canvas, app: &App, hits: Vec<Hit>) -> Vec<Hit> {
     use Action::*;
     let c = app.ui.colors();
     for Hit(a, x, y, w, h) in &hits {
-        if Some(*a) == app.focus {
+        if Some(*a) == app.focus && *a != Search {
             p.rect(*x + 5, y + h + 1, w - 10, 2, c.accent)
         }
-        if Some(*a) == app.hover && !matches!(a, Slider(_) | Split) {
+        if Some(*a) == app.hover && !matches!(a, Slider(_) | Split | Reserve | Search) {
             p.tint(
                 x + 3,
                 y + 3,
@@ -309,6 +312,7 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     let t = |key: &'static str| app.ui.tr(key);
     let (title, subtitle, submit) = match app.dialog {
         Dialog::Project | Dialog::ProjectConfirm(..) | Dialog::MonitorConfirm(..) => return project::render(p, app, hits),
+        Dialog::Memory | Dialog::Apps | Dialog::Gpus(_) => return memory::render(p, app, hits),
         Dialog::Languages | Dialog::Main => return,
         Dialog::Save => (
             "Save new preset",
@@ -462,7 +466,7 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 button(p, c, 370, bottom - 65, 90, t("Next"), false)
             }
         }
-        Dialog::Languages | Dialog::Main | Dialog::Project | Dialog::ProjectConfirm(..) | Dialog::MonitorConfirm(..) => (),
+        Dialog::Memory | Dialog::Apps | Dialog::Gpus(_) | Dialog::Languages | Dialog::Main | Dialog::Project | Dialog::ProjectConfirm(..) | Dialog::MonitorConfirm(..) => (),
     }
     if !app.warning.is_empty() {
         p.text_fit(
@@ -613,6 +617,15 @@ fn main() -> Result<(), Failure> {
             match args.next().as_deref() {
                 Some("project") => app.activate(Action::Project),
                 Some("picker") => (),
+                Some("memory") => app.activate(Action::Memory),
+                Some("apps" | "gpus" | "running") => {
+                    app.activate(Action::Memory);
+                    app.activate(Action::Apps);
+                    if std::env::args().nth(3).as_deref() == Some("running") { app.activate(Action::Filter(1)); }
+                    if std::env::args().nth(3).as_deref() == Some("gpus") && app.memory.list["apps"][0].is_object() {
+                        app.activate(Action::Choose(0));
+                    }
+                }
                 Some("languages") => app.dialog = Dialog::Languages,
                 Some("displays") => app.dialog = Dialog::Displays,
                 Some("confirm") if app.display().is_some() => {

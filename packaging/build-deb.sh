@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-17"
+deb_version="$version~$target-18"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -74,7 +74,7 @@ doc="$root/usr/share/doc/$name"
 mkdir -p "$doc"
 sed "s/@TARGET@/$label/g" packaging/debian/README.Debian > "$doc/README.Debian"
 install -D -m 0644 packaging/debian/copyright "$doc/copyright"
-printf '%s (%s) %s; urgency=medium\n\n  * Isolate graphics command faults before escalating to a full GPU reset on %s.\n\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
+printf '%s (%s) %s; urgency=medium\n\n  * Add per-application GPU selection and Video RAM Coordination on %s.\n\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
     "$name" "$deb_version" "$suite" "$label" "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")" | gzip -9n > "$doc/changelog.Debian.gz"
 
 for script in postinst prerm postrm; do

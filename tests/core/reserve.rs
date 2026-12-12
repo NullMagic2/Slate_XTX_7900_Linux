@@ -731,7 +731,8 @@ fn pool_telemetry_counts_kib_and_every_budget() {
     assert_eq!(text(Attribute::ReservePoolUsedKb, &snapshot), "16\n");
 
     let table = text(Attribute::ReservePool, &snapshot);
-    assert_eq!(table.lines().count(), 1 + ReserveUse::ALL.len() + 3);
+    assert_eq!(table.lines().count(), 1 + ReserveUse::ALL.len() + 4);
+    assert!(table.contains("desktop_gtt used_kb=0"));
     assert!(table.contains("fences reserved=0 available=0"));
     assert!(table.contains("bounce 640 0 16 0 16"));
 
@@ -1048,4 +1049,88 @@ fn impossible_model_request_does_not_evict_every_other_buffer() {
     for file in [model, desktop, other] {
         manager.file_close(&mut bridge, &mut fences, file);
     }
+}
+
+#[test]
+fn shared_gui_uses_one_budget_and_preserves_scanout_and_application_placement() {
+    let _guard = serial();
+    let mut storage = parts(256, 4096);
+    storage.vram_words = vec![0; slate_xtx::memory::buddy::Buddy::<Vec<u64>>::storage_words(8 * GIB / PAGE)];
+    let config = MemoryConfig {
+        vram_bytes: 8 * GIB,
+        visible_bytes: 8 * GIB,
+        reserved_vram: 2 * GIB,
+        gtt_limit_bytes: 12 * GIB,
+        floor: KernelFloor { firmware: MIB, ..Default::default() },
+        ..config(&RESERVED)
+    };
+    let mut manager = MemoryManager::new(storage, &config).unwrap();
+    for bytes in [0, 511 * MIB, 512 * MIB + 1, 9 * GIB] {
+        assert_eq!(manager.set_shared_gui(bytes), Err(Error::InvalidArgument));
+    }
+    assert_eq!(manager.set_shared_gui(8 * GIB), Err(Error::NoSpace));
+    assert_eq!(manager.reserve_totals(None).0.reserved_vram, 2 * GIB);
+    manager.set_shared_gui(512 * MIB).unwrap();
+    manager.set_shared_gui(4 * GIB).unwrap();
+    assert_eq!(manager.reserve_totals(None).0.reserved_vram, MIB);
+    assert_eq!(manager.gtt().shared_gui_pages(), 4 * GIB / PAGE);
+    assert_eq!(manager.gtt().used_pages(), 0);
+    assert_eq!(manager.set_reserved_vram(0), Err(Error::InvalidArgument));
+    assert_eq!(manager.set_reserved_vram(9 * GIB), Err(Error::NoSpace));
+    assert_eq!(manager.gtt().shared_gui_pages(), 4 * GIB / PAGE);
+
+    manager.set_reserved_vram(2 * GIB).unwrap();
+    assert_eq!(manager.gtt().shared_gui_pages(), 0);
+    assert_eq!(manager.reserve_totals(None).0.reserved_vram, 2 * GIB);
+
+    // The model bridge has 64 MiB of physical VRAM.
+    let cfg = MemoryConfig { gtt_limit_bytes: 12 * GIB, ..memory_model::config(&RESERVED) };
+    let mut manager = MemoryManager::new(parts(32, 256), &cfg).unwrap();
+    let mut bridge = ModelBridge { now_ns: START_NS, ..ModelBridge::new() };
+    let mut fences = ModelFences::default();
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let app = open(&mut manager, &mut bridge, 2);
+    manager.set_master(desktop, true).unwrap();
+    let upload = CreateRequest { flags: create::CPU_ACCESS_REQUIRED, ..request(PAGE, DOMAIN_VRAM) };
+    let (local, _) = manager.create(&mut bridge, &mut fences, desktop, &upload).unwrap();
+    assert_eq!(domain(&manager, local), Domain::Vram);
+    manager.set_shared_gui(4 * GIB).unwrap();
+    let (gui, _) = manager.create(&mut bridge, &mut fences, desktop, &upload).unwrap();
+    let (other, _) = manager.create(&mut bridge, &mut fences, app, &upload).unwrap();
+    validate(&mut manager, &mut bridge, &mut fences, gui);
+    assert_eq!(domain(&manager, gui), Domain::Gtt);
+    assert_eq!(domain(&manager, other), Domain::Vram);
+    assert_eq!(manager.gtt().desktop_used_pages(), 1);
+    assert!(!manager.restore_wanted());
+    manager.pin_scanout(&mut bridge, &mut fences, gui).unwrap();
+    assert_eq!(domain(&manager, gui), Domain::Vram);
+    assert_eq!(manager.gtt().desktop_used_pages(), 0);
+    manager.unpin_scanout(gui).unwrap();
+    for file in [desktop, app] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn shared_gui_charges_once_and_rejects_oversubscription_without_displacing_live_buffers() {
+    let _guard = serial();
+    let cfg = MemoryConfig { gtt_limit_bytes: 8 * GIB, ..config(&RESERVED) };
+    let mut manager = MemoryManager::new(parts(32, 256), &cfg).unwrap();
+    let mut bridge = ModelBridge::new();
+    let mut fences = ModelFences::default();
+    let desktop = open(&mut manager, &mut bridge, 1);
+    manager.set_master(desktop, true).unwrap();
+    // Imported storage is owned by the exporter, no large allocation in this model.
+    manager.import(&mut bridge, 101, 102, 4 * GIB).unwrap();
+    manager.import(&mut bridge, 103, 104, PAGE).unwrap();
+    assert_eq!(manager.set_shared_gui(4 * GIB), Err(Error::Busy));
+    assert_eq!(manager.gtt().shared_gui_pages(), 0);
+    manager.set_shared_gui(2 * GIB).unwrap();
+    let (gui, _) = manager.create(&mut bridge, &mut fences, desktop, &request(PAGE, DOMAIN_GTT)).unwrap();
+    manager.import(&mut bridge, 105, 106, 2 * GIB - PAGE).unwrap();
+    assert_eq!(manager.import(&mut bridge, 107, 108, PAGE), Err(Error::OutOfMemory));
+    assert_eq!(manager.gtt().used_pages(), 6 * GIB / PAGE + 1);
+    manager.set_master(desktop, false).unwrap();
+    manager.gem_released(&mut bridge, &mut fences, gui);
+    assert_eq!(manager.gtt().desktop_used_pages(), 0);
 }

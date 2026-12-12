@@ -1,0 +1,170 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import routing
+
+APP = "org.example.Editor.desktop"
+DATA = b"""[Desktop Entry]
+Type=Application
+Name=Editor
+Exec=/usr/bin/true --test "some text" %U
+DBusActivatable=true
+PrefersNonDefaultGPU=true
+Actions=New;
+
+[Desktop Action New]
+Name=New
+Exec=/usr/bin/true --new %F
+"""
+
+
+class TestRouting(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.local = self.root / "user/applications" / APP
+        self.system = self.root / "system/applications" / APP
+        self.system.parent.mkdir(parents=True)
+        self.system.write_bytes(DATA)
+        self.apps = [(APP, "Editor", self.system)]
+        self.targets = []
+        for slot in ("03", "11"):
+            self.targets.append(dict(name="GPU", id=f"0000:{slot}:00.0",
+                                     env=[f"DRI_PRIME=pci-0000_{slot}_00_0"]))
+        for obj, attr, value in [(routing, "applications", self.apps), (routing, "gpus", self.targets),
+                                 (routing.GLib, "get_user_data_dir", str(self.root / "user")),
+                                 (routing.GLib, "get_system_data_dirs", [str(self.root / "system")])]:
+            ctx = patch.object(obj, attr, return_value=value)
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def select(self, slot):
+        target = "" if slot is None else self.targets[slot]["id"]
+        return routing.request(dict(op="route", app=APP, gpu=target))["apps"][0]["gpu"]
+
+    def test_empty_and_reversible(self):
+        self.assertFalse(routing.request(dict(op="apps"))["apps"][0]["gpu"])
+        self.assertFalse(self.local.exists())
+        self.assertEqual(self.select(0), self.targets[0]["id"])
+        data = self.local.read_text()
+        self.assertIn('00_0 /usr/bin/true --test "some text" %U', data)
+        self.assertIn("DBusActivatable=false", data)
+        self.assertEqual(data.count("DRI_PRIME="), 2)
+        self.assertEqual(self.select(1), self.targets[1]["id"])
+        self.assertEqual(self.local.read_text().count("DRI_PRIME="), 2)
+        self.assertEqual(self.select(None), "")
+        self.assertFalse(self.local.exists())
+        self.assertEqual(self.system.read_bytes(), DATA)
+
+    def test_custom_launcher(self):
+        self.local.parent.mkdir(parents=True)
+        custom = DATA.replace(b"--test", b"--ozone-platform=wayland")
+        self.local.write_bytes(custom)
+        self.local.chmod(0o755)
+        self.select(1)
+        self.select(0)
+        self.targets.clear()
+        self.select(None)
+        self.assertEqual(self.local.read_bytes(), custom)
+        self.assertEqual(self.local.stat().st_mode & 0o777, 0o755)
+
+    def test_stale_selection(self):
+        with self.assertRaises(ValueError):
+            routing.request(dict(op="route", app=APP, gpu="0000:01:00.0"))
+        with self.assertRaises(ValueError):
+            routing.request(dict(op="route", app="../launcher.desktop", gpu=""))
+        self.assertFalse(self.local.exists())
+
+    def test_no_overwrite(self):
+        self.select(0)
+        edited = self.local.read_bytes() + b"# custom\n"
+        self.local.write_bytes(edited)
+        with self.assertRaises(ValueError):
+            self.select(None)
+        self.assertEqual(self.local.read_bytes(), edited)
+
+    def test_flatpak(self):
+        new = routing.override(DATA.replace(b"/usr/bin/true", b"/usr/bin/flatpak run app.name"),
+                               self.targets[1], False)
+        self.assertIn(b"flatpak run --env=DRI_PRIME=pci-0000_11_00_0 app.name", new)
+
+    def test_app_scope_and_executable(self):
+        proc = self.root / "proc"
+        pid = proc / "111"
+        pid.mkdir(parents=True)
+        group = pid / "cgroup"
+        group.write_text("0::/user.slice/app.slice/app-gnome-org.example.Editor-123.scope\n")
+        self.assertEqual(routing.running(self.apps, proc), {APP})
+        group.write_text("0::/user.slice/app.slice/app-gnome-org.example.EditorPlus-123.scope\n")
+        self.assertFalse(routing.running(self.apps, proc))
+        (pid / "exe").symlink_to(Path("/usr/bin/true").resolve())
+        self.assertEqual(routing.running(self.apps, proc), {APP})
+        self.apps.append(("other.desktop", "Other", self.system))
+        self.assertFalse(routing.running(self.apps, proc))
+
+
+
+    def test_file_executable(self):
+        exe = self.root / 'Test "app" 100% $ok'
+        exe.write_text("#!/bin/sh\nexit 1\n")
+        exe.chmod(0o755)
+        req = dict(op="apps", file=str(exe))
+        app = routing.request(req)["apps"][0]
+        dest = self.local.parent / app["id"]
+        self.assertFalse(dest.exists())
+        req.update(op="route", app=app["id"], gpu=self.targets[0]["id"])
+        routing.request(req)
+        routing.subprocess.run(["desktop-file-validate", str(dest)], check=True)
+        self.assertIn("DRI_PRIME", dest.read_text())
+        req["gpu"] = self.targets[1]["id"]
+        routing.request(req)
+        self.assertEqual(dest.read_text().count("DRI_PRIME"), 1)
+        req["gpu"] = ""
+        routing.request(req)
+        self.assertFalse(dest.exists())
+        self.assertTrue(exe.exists())
+
+    def test_file_launcher_and_batch(self):
+        custom = self.root / "custom.desktop"
+        custom.write_bytes(DATA)
+        menu = self.root / "files.txt"
+        menu.write_text(f"# Test\n{APP}\n{custom}\n{APP}\n")
+        req = dict(op="apps", file=str(menu))
+        rows = routing.request(req)["apps"]
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(self.local.parent.exists())
+        key = next(row["id"] for row in rows if row["id"] != APP)
+        req.update(op="route", app=key, gpu=self.targets[0]["id"])
+        routing.request(req)
+        self.assertTrue((self.local.parent / key).exists())
+        self.assertFalse(self.local.exists())
+        self.assertEqual(custom.read_bytes(), DATA)
+        menu.write_text("echo arbitrary command\n")
+        with self.assertRaises(ValueError):
+            routing.request(req)
+
+
+class TestGPUs(unittest.TestCase):
+    def test_multiple_discrete_devices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for n in range(3):
+                node = f"renderD{128+n}"
+                pci = root / f"0000:0{n}:00.0"
+                pci.mkdir()
+                (pci / "class").write_text("0x030200")
+                (pci / "vendor").write_text("0x8086")
+                (pci / "device").write_text("0x1234")
+                (pci / "driver").symlink_to(root)
+                (root / node).mkdir()
+                (root / node / "device").symlink_to(pci)
+                (root / "dev").mkdir(exist_ok=True)
+                if n != 2:
+                    (root / "dev" / node).touch()
+            with patch.object(routing.subprocess, "check_output", side_effect=FileNotFoundError):
+                devices = routing.gpus(root, root / "dev")
+            self.assertEqual(len(devices), 2)
+            self.assertEqual(devices[1]["env"], ["DRI_PRIME=pci-0000_01_00_0"])

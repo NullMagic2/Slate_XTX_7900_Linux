@@ -29,9 +29,9 @@ Linux boot entry available for recovery.
 
 Choose a distribution for installation instructions and checksums.
 
-- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-17)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-17)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-17)
+- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-18)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-18)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-18)
 
 The packages use DKMS to build the module locally. Automatic boot setup
 requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and
@@ -67,7 +67,27 @@ See the [panel guide](tools/slate-display/README.md) for build requirements
 and keyboard shortcuts. The panel uses GNOME Mutter. A different desktop
 can run the driver but may lack the display service needed by the panel.
 
-## Adjust protected VRAM
+## Desktop memory and application GPUs
+
+In Slate Display open **Memory → Discrete GPU assignments** to select an installed
+or running app. Choose a GPU and relaunch from the desktop menu. The list
+starts empty. **Selected → System default** removes an app's override.
+See the [panel guide](tools/slate-display/README.md) for limitations.
+
+Under **Video RAM Coordination**, Slate defaults to 4 GiB of shared graphics
+memory when it detects a usable integrated GPU at startup. Otherwise it
+protects 2 GiB of local VRAM. Saved choices take priority. The slider uses
+512 MiB steps up to 8 GiB. Shared mode protects room in the system-memory
+GPU mapping budget (GTT). Pages are allocated on demand. The XTX still
+renders the desktop, keeps mandatory kernel and scanout space and can use
+local VRAM for render targets. This does not guarantee physical RAM under
+system-wide memory exhaustion.
+
+Inspect with `slate-xtx-ctl gui-status`. Use `sudo slate-xtx-ctl set-gui shared 4096`
+or `sudo slate-xtx-ctl set-gui vram 2048` to change the budget immediately.
+The shared budget must fit within half the GTT limit.
+
+### Adjust protected VRAM
 
 With Slate bound, `sudo slate-xtx-ctl set-reserved 512` applies 512 MiB
 immediately and remembers it for this PCI slot. The minimum includes the

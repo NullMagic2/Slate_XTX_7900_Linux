@@ -211,6 +211,7 @@ enum slate_xtx_reserve_attribute {
     SLATE_XTX_MEM_INFO_VIS_VRAM_USED,
     SLATE_XTX_MEM_INFO_GTT_TOTAL,
     SLATE_XTX_MEM_INFO_GTT_USED,
+    SLATE_XTX_SHARED_GUI_MB,
 };
 
 struct slate_xtx_reserve_attr {
@@ -262,6 +263,7 @@ SLATE_XTX_RESERVE_RO(reserve_pool, SLATE_XTX_RESERVE_POOL);
 SLATE_XTX_RESERVE_RO(kernel_floor_mb, SLATE_XTX_KERNEL_FLOOR_MB);
 SLATE_XTX_RESERVE_RO(kernel_floor, SLATE_XTX_KERNEL_FLOOR);
 SLATE_XTX_RESERVE_RW(reserved_vram_mb, SLATE_XTX_RESERVED_VRAM_MB);
+SLATE_XTX_RESERVE_RW(shared_gui_mb, SLATE_XTX_SHARED_GUI_MB);
 SLATE_XTX_RESERVE_RO(desktop_floor_mb, SLATE_XTX_DESKTOP_FLOOR_MB);
 SLATE_XTX_RESERVE_RO(app_reserved_mb, SLATE_XTX_APP_RESERVED_MB);
 SLATE_XTX_RESERVE_RO(protected_total_mb, SLATE_XTX_PROTECTED_TOTAL_MB);
@@ -281,6 +283,7 @@ static struct attribute *slate_xtx_reserve_attrs[] = {
     &slate_xtx_attr_kernel_floor_mb.attr.attr,
     &slate_xtx_attr_kernel_floor.attr.attr,
     &slate_xtx_attr_reserved_vram_mb.attr.attr,
+    &slate_xtx_attr_shared_gui_mb.attr.attr,
     &slate_xtx_attr_desktop_floor_mb.attr.attr,
     &slate_xtx_attr_app_reserved_mb.attr.attr,
     &slate_xtx_attr_protected_total_mb.attr.attr,

@@ -59,6 +59,8 @@ pub struct GttManager<W: DerefMut<Target = [u64]>> {
     limit_pages: u64,
     used_pages: u64,
     desktop_pages: u64,
+    shared_gui: u64,
+    desktop_used: u64,
 }
 
 impl<W: DerefMut<Target = [u64]>> GttManager<W> {
@@ -81,6 +83,8 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
             limit_pages: limit_bytes / GPU_PAGE_SIZE,
             used_pages: 0,
             desktop_pages: 0,
+            shared_gui: 0,
+            desktop_used: 0,
         })
     }
 
@@ -137,12 +141,35 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
         self.desktop_pages = pages.min(self.limit_pages);
     }
 
+    /// Protect addressable RAM in the GTT budget, without pinning several
+    /// GiB at boot. Live changes never evict an active client's buffers.
+    pub(crate) fn set_shared_gui(&mut self, pages: u64) -> Result<()> {
+        if pages > self.limit_pages / 2 {
+            return Err(Error::NoSpace);
+        }
+        if pages > self.shared_gui && pages > self.limit_pages - (self.used_pages - self.desktop_used) {
+            return Err(Error::Busy);
+        }
+        self.shared_gui = pages;
+        Ok(())
+    }
+
+    pub fn shared_gui_pages(&self) -> u64 {
+        self.shared_gui
+    }
+
+    pub fn desktop_used_pages(&self) -> u64 {
+        self.desktop_used
+    }
+
     pub(crate) fn limit_for(&self, desktop: bool) -> u64 {
-        if desktop { self.limit_pages } else { self.limit_pages - self.desktop_pages }
+        if desktop { self.limit_pages } else { self.limit_pages - self.desktop_pages.max(self.shared_gui) }
     }
 
     pub(crate) fn available_for(&self, desktop: bool) -> u64 {
-        self.limit_for(desktop).saturating_sub(self.used_pages)
+        // Count RAM already in use by the desktop toward its own guarantee.
+        let credit = if desktop { 0 } else { self.shared_gui.min(self.desktop_used) };
+        self.limit_for(desktop).saturating_sub(self.used_pages - credit)
     }
 
     pub(crate) fn charge_for(&mut self, pages: u64, desktop: bool) -> Result<()> {
@@ -151,8 +178,16 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
         }
 
         self.used_pages += pages;
+        if desktop {
+            self.desktop_used += pages;
+        }
 
         Ok(())
+    }
+
+    pub(crate) fn uncharge_desktop(&mut self, pages: u64) {
+        self.desktop_used -= pages;
+        self.uncharge(pages);
     }
 
     pub fn uncharge(&mut self, pages: u64) {

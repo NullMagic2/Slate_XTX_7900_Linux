@@ -2,6 +2,45 @@
 
 Slate Display is the HexTk control panel included in the Slate XTX 7900 driver package. The panel uses the active session's Mutter display service, so it works independently of the Slate kernel package and needs no root access to adjust a monitor. It uses software rendering for the preview and an X11 window through Xwayland on GNOME Wayland. Opening the panel leaves the boot menu and login settings unchanged.
 
+## Choose a GPU for an application
+
+Open **Memory → Discrete GPU assignments**. **All applications** shows installed menu entries.
+**Running** takes a fresh snapshot of your processes each time you select it. Slate
+matches desktop app units and unique executable paths to visible launchers. Processes
+without an identifiable launcher may be absent. Type to search by name or desktop ID.
+
+**From file…** accepts a visible `.desktop` launcher, an executable, or a
+plain `.txt` file with up to 256 desktop IDs or absolute paths, one per line.
+Blank lines and lines beginning with `#` are ignored. Only open files you trust.
+Opening the file previews the candidates. For standalone files, choosing a GPU
+creates a separate app menu shortcut. Start the app from that shortcut.
+
+Pick an application, then a GPU. The assignment is saved immediately for your user.
+Fully quit the app, including background instances, and reopen it from the app menu.
+**Selected** lists your overrides. Choose **Remove** or **System default** to undo one.
+This also removes a shortcut created for a standalone file. The list
+starts empty. Changing the memory budget is a separate action.
+
+Slate writes a local desktop entry under `$XDG_DATA_HOME/applications` (normally
+`~/.local/share/applications`). It keeps an existing local file's contents in the
+entry for restoration and checks for external edits before replacing it. Restore
+system defaults before uninstalling the panel to remove overrides. A local copy
+can mask changes in an updated system launcher until restored.
+
+Mesa uses DRI_PRIME with the chosen PCI address. Slate also requests PRIME offload
+when a single proprietary NVIDIA target is available. Direct terminal launches,
+activation by another service, app-specific GPU choices and sandbox restrictions
+can bypass the request. Recheck assignments after moving PCI devices.
+
+## Video RAM Coordination
+
+**Memory** controls the desktop budget on a Slate card. A usable integrated GPU
+enables shared mode. When disabled in firmware or inaccessible to Linux, the
+switch is unavailable. Individual GPU assignments remain independent of this
+check. **Apply changes** asks for administrator authentication, updates the live
+budget and remembers the choice for this PCI slot. **Reset to defaults** stages
+the hardware-dependent default for the next Apply.
+
 ## Switch displays with Super+P
 
 Use **Project** in the panel, or open the separate picker with `slate-display --project`. For a package installation, run `slate-display-shortcut enable` as your desktop user. This assigns Super+P to the Slate picker and preserves the hardware display key. Use `slate-display-shortcut disable` to give the shortcut back to GNOME before uninstalling.

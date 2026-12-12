@@ -186,6 +186,12 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
         Ok(())
     }
 
+    /// The desktop budget is now in GTT. Scanout, page tables and firmware
+    /// still need their local floor. Reducing the reserve always fits.
+    pub(crate) fn use_kernel_floor(&mut self) {
+        self.reserved_vram = self.kernel_floor;
+    }
+
     /// The part of the reserved minimum above the kernel floor, kept for the desktop.
     pub fn desktop_floor(&self) -> u64 {
         self.reserved_vram.saturating_sub(self.kernel_floor)

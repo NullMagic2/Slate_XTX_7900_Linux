@@ -185,6 +185,11 @@ impl Canvas<'_> {
             )
         }
     }
+    pub fn text_width(&mut self, s: &str, size: i32, color: Color) -> i32 {
+        if s.is_empty() { return 0; }
+        let w = self.fonts.raster(s, size * self.density, false, color).dimensions().width();
+        (w as i32 - 3) / self.density
+    }
     // Text coordinates refer to the optical middle of the line.
     pub fn text(&mut self, x: i32, y: i32, s: &str, size: i32, bold: bool, c: Color, align: i32) {
         if s.is_empty() {

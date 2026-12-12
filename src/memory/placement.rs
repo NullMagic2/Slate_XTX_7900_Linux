@@ -291,7 +291,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
     ) -> Result<()> {
         let mut last = Err(Error::InvalidArgument);
 
-        for domain in [Domain::Vram, Domain::Gtt, Domain::Cpu] {
+        // Favor shared memory for desktop uploads. For render targets try
+        // local VRAM first, then allowed RAM before displacing any live job.
+        let coordinated = self.gtt.shared_gui_pages() != 0 && self.desktop_allocation(id);
+        let domains = if coordinated { self.bos[id.slot as usize].allowed } else { domains };
+        let order = if coordinated && self.prefer_shared(id) {
+            [Domain::Gtt, Domain::Vram, Domain::Cpu]
+        } else {
+            [Domain::Vram, Domain::Gtt, Domain::Cpu]
+        };
+        for domain in order {
             if domains & domain.bit() == 0 {
                 continue;
             }
@@ -444,11 +453,17 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Ok(());
         }
 
-        self.gtt.charge_for(pages, self.desktop_allocation(id))
+        let desktop = self.desktop_allocation(id);
+        self.gtt.charge_for(pages, desktop)?;
+        self.bos[id.slot as usize].desktop_gtt = desktop;
+        Ok(())
     }
 
     fn uncharge_gtt(&mut self, id: BoId, pages: u64) {
-        if self.bos[id.slot as usize].flags & create::PREEMPTIBLE == 0 {
+        let record = &mut self.bos[id.slot as usize];
+        if core::mem::take(&mut record.desktop_gtt) {
+            self.gtt.uncharge_desktop(pages);
+        } else if record.flags & create::PREEMPTIBLE == 0 {
             self.gtt.uncharge(pages);
         }
     }

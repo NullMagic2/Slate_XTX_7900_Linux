@@ -36,10 +36,11 @@ pub enum Attribute {
     MemInfoVisVramUsed,
     MemInfoGttTotal,
     MemInfoGttUsed,
+    SharedGuiMb,
 }
 
 /// Number of attributes.
-pub const ATTRIBUTE_COUNT: usize = 17;
+pub const ATTRIBUTE_COUNT: usize = 18;
 
 impl Attribute {
     pub const ALL: [Attribute; ATTRIBUTE_COUNT] = [
@@ -60,6 +61,7 @@ impl Attribute {
         Attribute::MemInfoVisVramUsed,
         Attribute::MemInfoGttTotal,
         Attribute::MemInfoGttUsed,
+        Attribute::SharedGuiMb,
     ];
 
     pub fn from_index(index: u32) -> Option<Attribute> {
@@ -86,6 +88,7 @@ impl Attribute {
             Attribute::MemInfoVisVramUsed => "mem_info_vis_vram_used",
             Attribute::MemInfoGttTotal => "mem_info_gtt_total",
             Attribute::MemInfoGttUsed => "mem_info_gtt_used",
+            Attribute::SharedGuiMb => "shared_gui_mb",
         }
     }
 }
@@ -96,6 +99,8 @@ pub struct Snapshot {
     pub pool: ReserveStats,
     pub desktop: crate::memory::pool::PoolStats,
     pub totals: LedgerTotals,
+    pub shared_gui_pages: u64,
+    pub desktop_gtt_pages: u64,
     pub floor: KernelFloor,
     pub moves: MoveStats,
     /// amdgpu's memory figures, in bytes.
@@ -120,6 +125,7 @@ pub fn write_attribute<W: Write + ?Sized>(out: &mut W, attribute: Attribute, sna
     match attribute {
         Attribute::ReserveSysramMb => writeln!(out, "{}", pool.target / PAGES_PER_MIB),
         Attribute::ReservePoolUsedKb => writeln!(out, "{}", (pool.held + pool.missing) * KIB_PER_PAGE),
+        Attribute::SharedGuiMb => writeln!(out, "{}", snapshot.shared_gui_pages / PAGES_PER_MIB),
         Attribute::ReservePool => {
             writeln!(out, "use quota_kb held_kb peak_kb failures consumed_kb")?;
 
@@ -137,6 +143,7 @@ pub fn write_attribute<W: Write + ?Sized>(out: &mut W, attribute: Attribute, sna
                 )?;
             }
 
+            writeln!(out, "desktop_gtt used_kb={}", snapshot.desktop_gtt_pages * KIB_PER_PAGE)?;
             let desktop = snapshot.desktop;
             writeln!(
                 out, "desktop target_kb={} cached_kb={} wc_kb={} served_kb={}",

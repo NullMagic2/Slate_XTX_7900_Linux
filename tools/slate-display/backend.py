@@ -327,6 +327,9 @@ class Backend:
 
     def request(self, req):
         op = req["op"]
+        if op in ("apps", "route"):
+            import routing
+            return routing.request(req)
         if op == "layout":
             return Layout(self.display.call("GetCurrentState")).describe()
         if op == "project":

@@ -218,7 +218,20 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// Changes the reserved VRAM minimum (sysfs or reserve ioctl): InvalidArgument
     /// below 512 MiB, NoSpace when admission refuses.
     pub fn set_reserved_vram(&mut self, bytes: u64) -> Result<()> {
-        self.ledger.set_reserved_vram(bytes)
+        self.ledger.set_reserved_vram(bytes)?;
+        self.gtt.set_shared_gui(0)
+    }
+
+    /// Switch budgets under the memory lock. Validate first, so a refused
+    /// change leaves both the earlier budget and every live mapping intact.
+    pub fn set_shared_gui(&mut self, bytes: u64) -> Result<()> {
+        use super::ledger::{MIB, MIN_RESERVED_VRAM_MB};
+        if !(MIN_RESERVED_VRAM_MB * MIB..=8192 * MIB).contains(&bytes) || !bytes.is_multiple_of(MIB) {
+            return Err(Error::InvalidArgument);
+        }
+        self.gtt.set_shared_gui(bytes >> VRAM_PAGE_SHIFT)?;
+        self.ledger.use_kernel_floor();
+        Ok(())
     }
 
     /// The ledger's totals and the reservation of one file's client (0 without one).
@@ -386,7 +399,20 @@ impl<S: MemoryStorage> MemoryManager<S> {
     }
 
     pub(crate) fn desktop_allocation(&self, id: BoId) -> bool {
-        !self.evicting && self.desktop_buffer(id)
+        (!self.evicting || self.gtt.shared_gui_pages() != 0) && self.desktop_buffer(id)
+    }
+
+    /// Only prefer RAM for flexible or CPU-facing desktop data. Keep
+    /// render targets local until VRAM pressure requires a fallback.
+    pub(crate) fn prefer_shared(&self, id: BoId) -> bool {
+        use crate::memory::bo::{create, DOMAIN_GTT};
+        let record = &self.bos[id.slot as usize];
+        self.gtt.shared_gui_pages() != 0
+            && record.allowed & DOMAIN_GTT != 0
+            && record.preferred & DOMAIN_VRAM != 0
+            && record.flags & (create::ENCRYPTED | create::VRAM_CONTIGUOUS | create::DISCARDABLE) == 0
+            && (record.preferred & DOMAIN_GTT != 0 || record.flags & create::CPU_ACCESS_REQUIRED != 0)
+            && !record.scanout && !record.imported && self.desktop_buffer(id)
     }
 
     fn desktop_buffer(&self, id: BoId) -> bool {
@@ -443,6 +469,12 @@ impl<S: MemoryStorage> MemoryManager<S> {
         // A client can replace its own protected allocations, but even its own
         // mappings must stay put while a hardware user queue can access them.
         let own = client.is_some() && client == filter.requester;
+        if !own && record.desktop_gtt && self.gtt.shared_gui_pages() != 0
+            && self.gtt.desktop_used_pages() <= self.gtt.shared_gui_pages() && self.desktop_buffer(BoId {
+                slot: slot as u32, generation: record.generation,
+            }) {
+            return false;
+        }
         if !own && (filter.protected.contains(client) || (filter.shared && record.shared_charged)
             || record.dmem.as_ref().is_some_and(|charge| charge.protected(bridge))) {
             return false;
@@ -481,7 +513,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
     pub(crate) fn note_created<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) {
         let slot = id.slot as usize;
 
-        if self.bos[slot].preferred & DOMAIN_VRAM != 0 && self.bos[slot].domain != Domain::Vram {
+        if self.bos[slot].preferred & DOMAIN_VRAM != 0 && self.bos[slot].domain != Domain::Vram && !self.prefer_shared(id) {
             self.bos[slot].evicted = true;
             self.restore_armed = true;
             self.throttle.note_pressure(bridge.now_ns());
@@ -520,10 +552,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         // Do not let a speculative promotion evict another app's working set
         // just because the compositor's reserved space looks free.
         let held = record.is_pinned()
+            || (record.domain == Domain::Gtt && self.prefer_shared(id))
             || self.moved_bytes >= self.validate_limit
             || self.throttle.recently_moved(record.moved_ns, bridge.now_ns())
             || (record.domain == Domain::Gtt && self.throttle.under_pressure()
-                && self.ledger.desktop_floor() != 0 && !self.desktop_buffer(id)
+                && (self.ledger.desktop_floor() != 0 || self.gtt.shared_gui_pages() != 0) && !self.desktop_buffer(id)
                 && !self.ledger.is_protected(ClientId::from_raw(record.client))
                 && record.size > self.promotion_space());
 

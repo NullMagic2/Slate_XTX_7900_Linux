@@ -66,3 +66,61 @@ with tempfile.TemporaryDirectory() as tmp:
     assert live.read_text() == "1792\n" and not rule.exists()
     assert ctl.rule_path(other).exists() and second.read_text() == "768\n"
     print("PASS persistence, temporary override, validation, rollback, card isolation and reset")
+
+    # BIOS-off, a second dGPU, or a missing render node cannot enable coordination.
+    import ctypes
+    import struct
+    ctl.DRM_DIR = root / "drm"
+    ctl.DRI_DIR = root / "dri"
+    ctl.DRI_DIR.mkdir()
+    reserve = live.parent
+    shared = reserve / "shared_gui_mb"
+    shared.write_text("0\n")
+    ctl.MODULE_RESERVE.write_text("2048\n")
+    live.write_text("2048\n")
+    assert not ctl.integrated_gpu()
+    run("--card", slot, "set-gui", "shared", "4096", refused=True)
+    run("--card", slot, "init-gui")
+    assert shared.read_text() == "0\n"
+    (ctl.DRM_DIR / "renderD128/device").mkdir(parents=True)
+    (ctl.DRM_DIR / "renderD128/device/driver").symlink_to("/sys/bus/pci/drivers/amdgpu")
+    assert not ctl.integrated_gpu()
+    (ctl.DRI_DIR / "renderD128").touch()
+    def reply(fd, op, query):
+        assert op == 0x40206445
+        addr, size, kind = struct.unpack("<QII16x", query)
+        assert size == 144 and kind == 0x16
+        ctypes.c_uint64.from_address(addr + 136).value = 1
+
+    with patch.object(ctl.fcntl, "ioctl", return_value=0):
+        assert not ctl.integrated_gpu()
+    with patch.object(ctl.fcntl, "ioctl", side_effect=reply):
+        assert ctl.integrated_gpu()
+        run("--card", slot, "init-gui")
+        assert shared.read_text() == "4096\n"
+        run("--card", slot, "set-gui", "shared", "512")
+        assert shared.read_text() == "512\n"
+        subprocess.run(["udevadm", "verify", rule], check=True)
+        assert "set-gui shared 512 --temporary" in rule.read_text()
+        shared.write_text("0\n")
+        run("--card", slot, "init-gui")
+        assert shared.read_text() == "512\n"
+        for value in ("0", "511", "8193", "-1"):
+            run("--card", slot, "set-gui", "shared", value, refused=True)
+        with patch.object(Path, "replace", side_effect=OSError(errno.EROFS, "read-only")):
+            try:
+                ctl.set_reserved(slot, "1024", False, True)
+            except OSError:
+                pass
+        assert shared.read_text() == "512\n"
+    (ctl.DRI_DIR / "renderD128").unlink()
+    shared.write_text("0\n")
+    run("--card", slot, "init-gui")
+    assert shared.read_text() == "0\n"
+    run("--card", slot, "set-gui", "vram", "1024")
+    assert live.read_text() == "1024\n"
+    assert "reserved_vram_mb" in rule.read_text()
+    with patch.object(ctl, "integrated_gpu", return_value=True):
+        run("--card", slot, "init-gui")
+        assert shared.read_text() == "0\n"
+    print("PASS gated hybrid detection, saved preferences, BIOS changes and VRAM fallback")

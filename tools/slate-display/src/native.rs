@@ -247,6 +247,7 @@ pub fn run(
                 }
             }
         }
+        dirty |= app.poll_memory();
         if dirty {
             app.flush_colors();
             let (image, targets) = draw(&app, view.density());
@@ -308,7 +309,7 @@ pub fn run(
                             if let Some(action) = hit {
                                 match ev.detail {
                                     1 => match action {
-                                        Action::Split | Action::Slider(_) => {
+                                        Action::Reserve | Action::Split | Action::Slider(_) => {
                                             app.drag = Some(action);
                                             app.motion(x)
                                         }
