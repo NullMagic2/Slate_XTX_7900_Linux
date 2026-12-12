@@ -29,6 +29,7 @@
 
 #include "dm.h"
 #include "inc/core_types.h"
+#include "inc/hw/timing_generator.h"
 #include "dc_dmub_srv.h"
 #include "inc/link_enc_cfg.h"
 #include "modules/inc/mod_freesync.h"
@@ -176,6 +177,22 @@ void slate_dm_hw_fini(struct slate_dm *dm)
     mutex_unlock(&dm->dc_lock);
 }
 
+/* A DRM CRTC index is not a hardware timing generator number. DC can
+ * choose another OTG when the active set of monitors changes. */
+static bool slate_dm_bind_otg(struct slate_dm_crtc *display, struct dc_stream_state *stream,
+                              struct dc_state *context)
+{
+    const struct dc_stream_status *status = dc_stream_get_status(stream);
+
+    if (!status && context)
+        status = dc_state_get_stream_status(context, stream);
+    if (!status || status->primary_otg_inst < 0 || status->primary_otg_inst >= SLATE_DM_MAX_CRTCS)
+        return false;
+
+    WRITE_ONCE(display->otg_inst, status->primary_otg_inst);
+    return true;
+}
+
 /* After the streams stop there is no longer an interrupt to complete
  * an armed flip. The IRQ handler uses the same event lock, so an IRQ that
  * won the race has already consumed the reference. Caller holds dc_lock. */
@@ -187,6 +204,58 @@ static void slate_dm_finish_stopped_flips(struct slate_dm *dm)
         if (dm->crtcs[index])
             slate_dm_flip_done(dm, dm->crtcs[index]);
     }
+}
+
+/* The DRM disable timer can run even after DC interrupts have stopped.
+ * Take its final sample while scanout is live, then hide the OTG from
+ * late IRQs. Keep only the stream reference to match it after reset. */
+static void slate_dm_stop_vblank(struct slate_dm *dm)
+{
+    int i;
+
+    for (i = 0; dm->drm && i < dm->num_crtcs; i++) {
+        struct slate_dm_crtc *crtc = dm->crtcs[i];
+        unsigned long flags;
+
+        if (!crtc || !crtc->irq_stream || crtc->otg_inst < 0)
+            continue;
+        drm_crtc_vblank_off(&crtc->base);
+        WRITE_ONCE(crtc->otg_inst, -1);
+        spin_lock_irqsave(&crtc->stream_lock, flags);
+        crtc->irq_tg = NULL;
+        spin_unlock_irqrestore(&crtc->stream_lock, flags);
+    }
+}
+
+/* The Rust replay step runs under dc_lock. Return -1 for inactive CRTCs
+ * and zero for a missing generator. Use the committed mode, since the
+ * next atomic commit may already have swapped crtc->state. */
+int slate_xtx_bridge_replay_clock(u64 handle, u32 index)
+{
+    struct slate_dm *dm = (struct slate_dm *)(uintptr_t)handle;
+    struct slate_dm_crtc *crtc = dm->crtcs[index];
+
+    if (!crtc || !crtc->irq_stream)
+        return -1;
+    if (!slate_dm_bind_otg(crtc, crtc->irq_stream, NULL))
+        return 0;
+    return crtc->replay_mode.crtc_clock;
+}
+
+void slate_xtx_bridge_replay_timing(u64 handle, u32 index)
+{
+    struct slate_dm *dm = (struct slate_dm *)(uintptr_t)handle;
+    struct slate_dm_crtc *crtc = dm->crtcs[index];
+
+    slate_dm_set_irq_stream(crtc, crtc->irq_stream);
+    drm_calc_timestamping_constants(&crtc->base, &crtc->replay_mode);
+}
+
+void slate_xtx_bridge_replay_enable(u64 handle, u32 index)
+{
+    struct slate_dm *dm = (struct slate_dm *)(uintptr_t)handle;
+
+    drm_crtc_vblank_on(&dm->crtcs[index]->base);
 }
 
 /* amdgpu_dm_commit_zero_streams: every stream off, the planes with them. */
@@ -222,6 +291,7 @@ int slate_dm_freeze(struct slate_dm *dm, u64 *copy)
     dc_allow_idle_optimizations(dm->dc, false);
     state = dc_state_create_copy(dm->dc->current_state);
     /* Even without a copy, quiesce the hardware before Mode1. */
+    slate_dm_stop_vblank(dm);
     slate_dm_commit_zero_streams(dm);
     slate_dm_irq_suspend(dm);
     mutex_unlock(&dm->dc_lock);
@@ -305,6 +375,8 @@ int slate_dm_replay(struct slate_dm *dm, u64 copy)
         }
     }
 
+    if (!error && dm->drm)
+        error = slate_xtx_rust_restart_vblank((u64)(uintptr_t)dm, dm->num_crtcs);
     if (!error) {
         slate_dm_irq_resume(dm, false);
         slate_dm_irq_resume(dm, true);
@@ -502,32 +574,24 @@ static bool slate_dm_crtc_scanout_position(struct drm_crtc *crtc, bool in_vblank
     struct slate_dm_crtc *display = to_slate_crtc(crtc);
     u32 v_blank_start, v_blank_end, h_position, v_position;
     unsigned long flags;
-    bool valid;
+    struct timing_generator *tg;
 
     spin_lock_irqsave(&display->stream_lock, flags);
+    tg = display->irq_tg;
+    if (!tg) {
+        spin_unlock_irqrestore(&display->stream_lock, flags);
+        return false;
+    }
+    dc_exit_ips_for_hw_access(display->dm->dc);
     if (stime)
         *stime = ktime_get();
-
-    valid = display->irq_stream &&
-            dc_stream_get_scanoutpos(display->irq_stream, &v_blank_start, &v_blank_end, &h_position, &v_position);
+    tg->funcs->get_scanoutpos(tg, &v_blank_start, &v_blank_end, &h_position, &v_position);
     if (etime)
         *etime = ktime_get();
     spin_unlock_irqrestore(&display->stream_lock, flags);
 
-    if (!valid)
-        return false;
-
-    *vpos = v_position;
+    *vpos = slate_xtx_rust_scanout_line(v_position, v_blank_start, v_blank_end, mode->crtc_vtotal);
     *hpos = h_position;
-
-    if (*vpos >= v_blank_start || *vpos < v_blank_end) {
-        if (*vpos >= v_blank_start)
-            *vpos -= mode->crtc_vtotal;
-
-        *vpos -= v_blank_end;
-    } else {
-        *vpos -= v_blank_end;
-    }
 
     return true;
 }
@@ -1054,22 +1118,6 @@ out:
     return applied;
 }
 
-/* A DRM CRTC index is not a hardware timing generator number. DC can
- * choose another OTG when the active set of monitors changes. */
-static bool slate_dm_bind_otg(struct slate_dm_crtc *display, struct dc_stream_state *stream,
-                              struct dc_state *context)
-{
-    const struct dc_stream_status *status = dc_stream_get_status(stream);
-
-    if (!status && context)
-        status = dc_state_get_stream_status(context, stream);
-    if (!status || status->primary_otg_inst < 0 || status->primary_otg_inst >= SLATE_DM_MAX_CRTCS)
-        return false;
-
-    WRITE_ONCE(display->otg_inst, status->primary_otg_inst);
-    return true;
-}
-
 static void slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
                                   struct drm_crtc_state *new_base);
 
@@ -1305,6 +1353,8 @@ int slate_dm_kms_init(struct slate_dm *dm, struct drm_device *drm)
         dm->num_connectors++;
     }
 
+    /* DCN 3.2 OTG_STATUS_FRAME_COUNT is a wrapping 24-bit counter. */
+    drm->max_vblank_count = SLATE_DM_FRAME_MASK;
     error = drm_vblank_init(drm, dm->num_crtcs);
     if (error)
         return error;
@@ -1363,6 +1413,7 @@ static void slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
     if (!new_base->active || !stream)
         return;
 
+    drm_mode_copy(&to_slate_crtc(crtc)->replay_mode, &new_base->adjusted_mode);
     connector = stream->dm_stream_context;
     output->active = 1;
     output->h_active = stream->timing.h_addressable;

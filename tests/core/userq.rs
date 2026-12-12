@@ -90,6 +90,7 @@ struct Model {
     map: IpMap,
     regs: HashMap<u32, u32>,
     vram: Vec<u8>,
+    fail_read: bool,
     next_vram: u64,
     mes_ring_vram: u64,
     mes_ring_mask: u64,
@@ -105,6 +106,7 @@ impl Model {
             map: reference_map(),
             regs: HashMap::new(),
             vram: vec![0u8; 4 << 20],
+            fail_read: false,
             next_vram: 0x1_0000,
             mes_ring_vram: 0,
             mes_ring_mask: 0,
@@ -208,6 +210,9 @@ impl GpuMemory for Model {
     }
 
     fn read_vram(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        if self.fail_read {
+            return Err(Error::NoDevice);
+        }
         bytes.copy_from_slice(&self.vram[offset as usize..offset as usize + bytes.len()]);
         Ok(())
     }
@@ -650,6 +655,11 @@ fn uq01_signal_process_and_destroy() {
     };
     assert_eq!(rig.userq.next_deadline(), Some(3_000));
     assert_eq!(rig.userq.fences.va(driver), Some(SEQ64_VA + driver as u64 * 8));
+
+    // Losing access to writeback must not retire a still-pending buffer fence.
+    rig.hw.fail_read = true;
+    assert!(!rig.userq.fences.is_signaled(&mut rig.hw, driver, 20));
+    rig.hw.fail_read = false;
 
     // The queue reached 10: the first fence signals, the deadline moves on.
     rig.write_seq64(slot, 10);

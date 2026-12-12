@@ -269,7 +269,7 @@ impl MemoryBridge for KernelMemory {
     }
 
     fn engine_wait(&mut self, fence: &FenceRef, timeout_ms: u64) -> Result<()> {
-        slate_xtx::memory::fences::FenceOps::wait(&mut JobFences { index: self.cookie as usize - 1 }, fence, timeout_ms)
+        slate_xtx::memory::fences::FenceOps::wait(&mut JobFences::locked(self.cookie as usize - 1), fence, timeout_ms)
     }
 
     fn vram_write(&mut self, offset: u64, source: &[u8]) -> Result<()> {
@@ -738,7 +738,7 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, device: &ProbedDevice) -> Re
     unsafe {
         slate_xtx_bridge_memory_lock(index as u32);
         *slot.inner.get() = Some(MemoryState {
-            manager, bridge, fences: JobFences { index }, boot_samples: crate::submit::CP_BOOT_SAMPLE_LIMIT,
+            manager, bridge, fences: JobFences::locked(index), boot_samples: crate::submit::CP_BOOT_SAMPLE_LIMIT,
         });
         slate_xtx_bridge_memory_unlock(index as u32);
     }
@@ -839,9 +839,12 @@ pub fn file_open(cookie: u64, drm_file: u64) -> Result<FileId> {
 
 pub fn file_close(cookie: u64, file: u32) {
     if let Some((index, _)) = slot_of(cookie) {
-        crate::reserve::forget_display_user(index);
         let _ = with_memory(index, |state| {
-            state.manager.file_close(&mut state.bridge, &mut state.fences, FileId(file));
+            let file = FileId(file);
+            if crate::reserve::display_owner(index).is_some_and(|pid| state.manager.closes_last_process_file(file, pid)) {
+                crate::reserve::forget_display_user(index);
+            }
+            state.manager.file_close(&mut state.bridge, &mut state.fences, file);
         });
     }
 }
@@ -951,7 +954,7 @@ fn run_gem(
     })
     .ok_or(Error::NoDevice)??;
 
-    let mut fences = JobFences { index };
+    let mut fences = JobFences::unlocked(index);
     gem::after_unlock(&mut user, &mut fences, drm_file, after, argument, staging)
 }
 

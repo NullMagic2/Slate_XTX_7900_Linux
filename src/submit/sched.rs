@@ -9,7 +9,7 @@
 //! entity timeline and its sequence, so jobs of one entity finish in order.
 
 use super::fence::{seq_passed, FenceRef};
-use super::ib::{schedule, IbAlloc, JobDesc};
+use super::ib::{schedule_traced, DispatchTrace, IbAlloc, JobDesc};
 use super::ring::RingType;
 use super::state::{SubmitState, NUM_RINGS, RING_GFX0, RING_SDMA0, VIDEO_RINGS};
 use super::GpuMemory;
@@ -20,7 +20,7 @@ use crate::owners::BridgeObject;
 
 /// Default job timeout on every ring class (RC01): 2,000 ms.
 pub const DEFAULT_LOCKUP_TIMEOUT_MS: u64 = 2_000;
-const GFX_RECOVERY_WINDOW: u8 = 60;
+pub(crate) const GFX_RECOVERY_WINDOW: u8 = 60;
 
 /// Per-class job timeouts in milliseconds; None means infinite (negative lockup_timeout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +141,8 @@ struct Job {
     deps: [Option<Dependency>; MAX_DEPS],
     /// The ring and hardware fence once the job runs.
     hw: Option<(u32, u32)>,
+    /// Only valid while hw is present. Replaced on successful replay.
+    dispatch: DispatchTrace,
     /// The job's dma_fence, signalled when it finishes or fails.
     fence: Option<Fence>,
     /// An opaque cookie the submitter uses to release memory pins on completion.
@@ -170,8 +172,8 @@ struct Entity {
     len: usize,
     error: Option<Error>,
     fence_context: u64,
-    /// Successful retirements still required to rearm early GFX recovery.
-    recovery_jobs_left: u8,
+    /// Successful hardware retirements since creation or the last GFX recovery.
+    successful_jobs: u8,
     /// Destroyed while jobs still ran; the slot frees when the last one retires.
     closing: bool,
 }
@@ -241,7 +243,7 @@ const EMPTY_ENTITY: Entity = Entity {
     len: 0,
     error: None,
     fence_context: 0,
-    recovery_jobs_left: 0,
+    successful_jobs: 0,
     closing: false,
 };
 
@@ -265,6 +267,7 @@ const EMPTY_JOB: Job = Job {
     vm: None,
     deps: [const { None }; MAX_DEPS],
     hw: None,
+    dispatch: DispatchTrace::EMPTY,
     fence: None,
     cookie: 0,
     pool_ib: None,
@@ -578,6 +581,13 @@ impl Scheduler {
         Ok(fence)
     }
 
+    /// Resolve an exact software fence, including after re-emission. A queued
+    /// job, a finished fence or a reused credit slot has no matching dispatch.
+    pub fn dispatch_trace(&self, fence: &FenceRef) -> Option<DispatchTrace> {
+        let job = &self.jobs[self.find_job(fence)?];
+        job.hw.map(|_| job.dispatch)
+    }
+
     /// The bridge handle of a queued or running job's dma_fence, for syncobjs.
     pub fn dma_fence(&self, fence: &FenceRef) -> Option<u64> {
         self.find_job(fence).and_then(|slot| self.jobs[slot].fence.as_ref().map(|fence| fence.handle()))
@@ -835,7 +845,7 @@ impl Scheduler {
 
         let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
         let ring_type = ring.funcs.ring_type;
-        let seq = schedule(hw, ring, &desc)?;
+        let (seq, dispatch) = schedule_traced(hw, ring, &desc)?;
         self.dequeue(entity);
         if let Some(ib) = self.jobs[slot].pool_ib.take() {
             s.ib_pool.retire(&ib, ring_id, seq);
@@ -845,6 +855,7 @@ impl Scheduler {
 
         let place = self.inflight[ring_id as usize].iter_mut().find(|place| place.is_none()).ok_or(Error::Busy)?;
         *place = Some(slot as u16);
+        self.jobs[slot].dispatch = dispatch;
         self.jobs[slot].hw = Some((ring_id, seq));
         self.jobs[slot].deadline_ms = self.timeouts.for_ring_type(ring_type).map(|ms| now_ms.saturating_add(ms));
         self.jobs[slot].guilty = false;
@@ -879,7 +890,7 @@ impl Scheduler {
                 // hardware completion can establish progress after a timeout.
                 if fault.is_none() {
                     let state = &mut self.entities[self.jobs[slot].entity as usize];
-                    state.recovery_jobs_left = state.recovery_jobs_left.saturating_sub(1);
+                    state.successful_jobs = state.successful_jobs.saturating_add(1);
                 }
                 self.finish(bridge, slot, fault, done);
                 retired += 1;
@@ -1241,8 +1252,8 @@ impl Scheduler {
     }
 
     /// Only successful hardware retirements on this exact entity count.
-    pub(crate) fn gfx_progress(&self, entity: usize) -> bool {
-        self.entities[entity].recovery_jobs_left == 0
+    pub(crate) fn successful_jobs(&self, entity: usize) -> u8 {
+        self.entities.get(entity).map_or(0, |state| state.successful_jobs)
     }
 
     /// Only the timeout latch may be lifted. Never resurrect a closing entity.
@@ -1251,8 +1262,7 @@ impl Scheduler {
         if !state.in_use || state.closing || state.ring != Some(RING_GFX0) || state.error != Some(Error::TimedOut) {
             return false;
         }
-        // Require sustained progress before relaxing the one-minute limit.
-        state.recovery_jobs_left = GFX_RECOVERY_WINDOW;
+        state.successful_jobs = 0;
         state.error = None;
         true
     }
@@ -1367,8 +1377,9 @@ impl Scheduler {
 
             let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
             let ring_type = ring.funcs.ring_type;
-            let seq = schedule(hw, ring, &desc)?;
+            let (seq, dispatch) = schedule_traced(hw, ring, &desc)?;
             self.record_vmid(slot, desc.vmid, ring_id, seq);
+            self.jobs[slot].dispatch = dispatch;
             self.jobs[slot].hw = Some((ring_id, seq));
             self.jobs[slot].deadline_ms = self.timeouts.for_ring_type(ring_type).map(|ms| now_ms.saturating_add(ms));
             reemitted += 1;

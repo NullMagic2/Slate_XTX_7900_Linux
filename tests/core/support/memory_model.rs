@@ -103,6 +103,7 @@ pub struct ModelBridge {
     pub now_ns: u64,
     pub syncobjs: HashMap<u32, Option<u64>>,
     pub fail_pages: bool,
+    pub fail_flush: bool,
     pub desktop_pages: u64,
     pub running_queue: Option<slate_xtx::uapi::file::FileId>,
     pub fail_gem: bool,
@@ -111,6 +112,7 @@ pub struct ModelBridge {
     pub engine: bool,
     pub cpu_page_tables: bool,
     pub engine_jobs: u64,
+    pub engine_fills: u64,
     pub engine_waits: u64,
     /// Copies submitted on the low-priority background entity.
     pub engine_background_jobs: u64,
@@ -271,6 +273,9 @@ impl MemoryBridge for ModelBridge {
 
     fn flush_hdp(&mut self) -> Result<()> {
         self.hdp_flushes += 1;
+        if self.fail_flush {
+            return Err(Error::Io);
+        }
         Ok(())
     }
 
@@ -435,6 +440,7 @@ impl MemoryBridge for ModelBridge {
     }
 
     fn engine_fill(&mut self, destination: u64, value: u32, bytes: u64) -> Result<FenceRef> {
+        self.engine_fills += 1;
         let pattern = value.to_le_bytes();
 
         for index in 0..bytes {

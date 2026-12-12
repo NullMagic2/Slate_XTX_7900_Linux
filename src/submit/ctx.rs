@@ -151,7 +151,9 @@ struct Context {
     preamble_presented: bool,
     /// Whether to reject new work. Hang history survives a successful GFX recovery.
     blocked: bool,
-    /// Earliest time another isolated GFX stall may recover on this context.
+    /// One extra recovery is possible after proven progress within the cooldown.
+    gfx_retry_spent: bool,
+    /// Earliest time a new GFX recovery window may start.
     gfx_retry_after_ms: u64,
     /// Number of hangs attributed to this context, reported by QUERY_STATE.
     hangs: u32,
@@ -177,6 +179,7 @@ const EMPTY_CONTEXT: Context = Context {
     stable_pstate: 0,
     preamble_presented: false,
     blocked: false,
+    gfx_retry_spent: false,
     gfx_retry_after_ms: 0,
     hangs: 0,
     last_reset_status: NO_RESET,
@@ -447,13 +450,17 @@ impl ContextManager {
 
     /// Check before record_reset blocks the owner. A previous fatal reset must
     /// stay fatal, even if a different engine on that context was at fault.
-    pub(crate) fn can_resume_gfx(&self, entity: usize, now_ms: u64, desktop_progress: bool) -> bool {
+    pub(crate) fn can_resume_gfx(&self, entity: usize, now_ms: u64, jobs: u8, desktop: bool) -> bool {
         self.gfx_owner(entity).is_some_and(|index| {
             let ctx = &self.contexts[index];
-            // Frame counts can rearm in milliseconds on a fast client.
+            // A compositor may be idle between frames. Allow the same single
+            // extra retry as for a shared stall after proven local progress.
+            let progress_retry = jobs != 0 && !ctx.gfx_retry_spent && (desktop || ctx.last_reset_status == INNOCENT_RESET);
             !ctx.blocked
                 && ctx.vram_lost == self.counters.vram_lost
-                && (now_ms >= ctx.gfx_retry_after_ms || desktop_progress)
+                && (now_ms >= ctx.gfx_retry_after_ms
+                    || progress_retry
+                    || (desktop && jobs >= super::sched::GFX_RECOVERY_WINDOW))
         })
     }
 
@@ -466,6 +473,7 @@ impl ContextManager {
             let ctx = &mut self.contexts[index];
             ctx.blocked = false;
             ctx.preamble_presented = false;
+            ctx.gfx_retry_spent = now_ms < ctx.gfx_retry_after_ms;
             ctx.gfx_retry_after_ms = now_ms.saturating_add(RETRY_INTERVAL_MS);
         }
     }

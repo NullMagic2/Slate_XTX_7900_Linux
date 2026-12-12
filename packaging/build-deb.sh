@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-19"
+deb_version="$version~$target-1"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -74,8 +74,21 @@ doc="$root/usr/share/doc/$name"
 mkdir -p "$doc"
 sed "s/@TARGET@/$label/g" packaging/debian/README.Debian > "$doc/README.Debian"
 install -D -m 0644 packaging/debian/copyright "$doc/copyright"
-printf '%s (%s) %s; urgency=medium\n\n  * Fix split VRAM mappings, limit repeated graphics stalls and improve GPU diagnostics on %s.\n\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
-    "$name" "$deb_version" "$suite" "$label" "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")" | gzip -9n > "$doc/changelog.Debian.gz"
+{
+    printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
+    printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
+    printf '  * %s\n' \
+        'Skip redundant VRAM clears when moving buffers under memory pressure.' \
+        'Recheck memory pressure after shared-memory evictions.' \
+        'Wait for GPU memory users before replacing or freeing mapped pages.' \
+        'Align the 24-bit display counter with blanking and pause it across GPU resets.' \
+        'Keep the display owner registered when unrelated graphics clients close.' \
+        'Allow a bounded compositor retry after a successful queue reset and verified progress.' \
+        'Defer optional VRAM moves while mapped address spaces are busy.' \
+        'Capture pending graphics commands when the hardware read pointer lags.'
+    printf '\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
+        "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")"
+} | gzip -9n > "$doc/changelog.Debian.gz"
 
 for script in postinst prerm postrm; do
     sed "s/@VERSION@/$version/g" "packaging/debian/$script" > "$root/DEBIAN/$script"

@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Profile one bounded desktop command and sample the loaded Slate driver's counters."""
+import argparse
+import csv
+import os
+import signal
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tool", choices=("native", "memcheck", "massif"), default="native")
+    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--no-fds", action="store_true",
+                        help="separate memory checks from DRM descriptor diagnostics")
+    parser.add_argument("output", type=Path)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not args.command or args.timeout < 1:
+        parser.error("provide a finite workload and a positive timeout")
+    cards = [p / "device" for p in Path("/sys/class/drm").glob("card[0-9]*")
+             if "-" not in p.name and (p / "device/driver").resolve().name == "slate_xtx_7900"]
+    if len(cards) != 1:
+        parser.error("expected exactly one active Slate card")
+    gpu = cards[0]
+    reserve = gpu / "reserve"
+    out = args.output
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    cmd = args.command
+    if args.tool == "memcheck":
+        cmd = ["valgrind", "--tool=memcheck", "--leak-check=full", "--show-leak-kinds=all",
+               "--track-origins=yes", "--track-fds=no" if args.no_fds else "--track-fds=yes", "--keep-debuginfo=yes",
+               "--errors-for-leak-kinds=definite,indirect", "--error-exitcode=91",
+               "--num-callers=24", f"--log-file={out}/memcheck.log"] + cmd
+    elif args.tool == "massif":
+        cmd = ["valgrind", "--tool=massif", "--time-unit=B", "--detailed-freq=5",
+               f"--massif-out-file={out}/massif.out", f"--log-file={out}/massif.log"] + cmd
+    # journalctl uses wall time. Use a monotonic clock for timeouts.
+    start = time.time()
+    before = time.monotonic()
+    (out / "moves.before").write_text((reserve / "vram_moves").read_text())
+    peak = {}
+    observed = False
+    timed_out = False
+    with (out / "memory.csv").open("w", newline="") as trace:
+        writer = csv.writer(trace)
+        writer.writerow(["epoch", "phase", "vram_bytes", "gtt_bytes", "pool_used_kib",
+                         "pid", "files", "client_vram_mib"])
+
+        def sample(phase, pid=None):
+            nonlocal observed
+            clients = (reserve / "reserve_clients").read_text().splitlines()
+            fields = clients[0].split()
+            row = next((dict(zip(fields, line.split())) for line in clients[1:]
+                        if line.startswith(f"{pid} ")), {})
+            observed |= bool(row)
+            values = {
+                "vram": int((gpu / "mem_info_vram_used").read_text()),
+                "gtt": int((gpu / "mem_info_gtt_used").read_text()),
+            }
+            for key, value in values.items():
+                peak[key] = max(peak.get(key, 0), value)
+            writer.writerow([f"{time.time():.6f}", phase, values["vram"], values["gtt"],
+                             int((reserve / "reserve_pool_used_kb").read_text()),
+                             pid, row.get("files"), row.get("vram_mb")])
+            trace.flush()
+            return row
+
+        for _ in range(5):
+            sample("before")
+            time.sleep(0.1)
+        with (out / "program.log").open("wb") as log, subprocess.Popen(
+                cmd, start_new_session=True, stdout=log, stderr=subprocess.STDOUT) as proc:
+            deadline = time.monotonic() + args.timeout
+            try:
+                while proc.poll() is None:
+                    sample("running", proc.pid)
+                    if time.monotonic() > deadline:
+                        timed_out = True
+                        break
+                    time.sleep(0.1)
+            finally:
+                if proc.poll() is None:
+                    # Profilers such as strace launch a separate process.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                status = proc.wait()
+        for _ in range(20):
+            time.sleep(0.1)
+            final = sample("after", proc.pid)
+    (out / "moves.after").write_text((reserve / "vram_moves").read_text())
+    journal = subprocess.run(["journalctl", "-k", "-b", "--since", f"@{start:.6f}",
+                              "--no-pager", "-o", "short-precise", "-q"], text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    lines = [l for l in journal.stdout.splitlines() if re.search(
+        r"slate_xtx|amdgpu|\bdrm\b|GPU (fault|reset|timeout)|BUG:|WARNING: CPU|out of memory|hung task", l, re.I)]
+    (out / "kernel.log").write_text("".join(l+"\n" for l in lines))
+    print(f"{out}: exit={status}, elapsed={time.monotonic()-before:.1f}s, kernel lines={len(lines)}")
+    state = "still listed" if final else "released" if observed else "unobserved"
+    print(f"Device peak MiB: VRAM {peak['vram']/2**20:.1f}, GTT {peak['gtt']/2**20:.1f}. "
+          f"Client row: {state}.")
+    if timed_out:
+        print("Workload exceeded timeout. Discard incomplete profiles.", file=sys.stderr)
+        return 124
+    if journal.returncode or journal.stderr:
+        print("Check kernel journal access:", journal.stderr, file=sys.stderr)
+        return status or 2
+    return status or (3 if lines or final else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

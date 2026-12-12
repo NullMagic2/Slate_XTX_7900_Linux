@@ -480,13 +480,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Frees every table and directory of a VM, deepest first, without recursion
     /// (amdgpu_vm_pt_free_dfs).
-    pub(crate) fn destroy_tables<B: MemoryBridge>(&mut self, bridge: &mut B, file: FileId) {
-        let _ = bridge;
-        let root = match self.file(file) {
-            Ok(record) => record.vm.root,
-            Err(_) => return,
-        };
-
+    pub(crate) fn destroy_tables(&mut self, root: u32) {
         if root == NO_TABLE {
             return;
         }
@@ -531,11 +525,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 stack[depth] = child;
                 next[depth] = 0;
             }
-        }
-
-        if let Ok(record) = self.file_mut(file) {
-            record.vm.root = NO_TABLE;
-            record.vm.page_tables = 0;
         }
     }
 
@@ -766,25 +755,54 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.wait_vm_idle(fences, file)?;
 
         let mapping = *self.mappings.get(index);
+        let cleared = self.write_range(bridge, file, mapping.start, mapping.last, PteSource::Clear);
+        self.file_mut(file)?.vm.tlb_sequence += 1;
+        if let Err(error) = cleared.and(self.pt_commit(bridge)) {
+            // A partially cleared range cannot be submitted. Retain its link
+            // so release can retry without recycling a GPU-visible page.
+            self.file_mut(file)?.vm.valid = false;
+            return Err(error);
+        }
+
         let mut root = self.file(file)?.vm.mappings;
         self.drop_mapping(&mut root, index);
         self.file_mut(file)?.vm.mappings = root;
-
-        let cleared = self.write_range(bridge, file, mapping.start, mapping.last, PteSource::Clear);
-        self.file_mut(file)?.vm.tlb_sequence += 1;
-        self.pt_commit(bridge)?;
-
-        cleared
+        Ok(())
     }
 
-    /// Rewrites every mapping of a buffer after it moved (amdgpu_vm_bo_invalidate, then
-    /// the next update of the moved list).
-    pub(crate) fn remap_bo<B: MemoryBridge, F: FenceOps>(
-        &mut self,
-        bridge: &mut B,
-        fences: &mut F,
-        id: BoId,
-    ) -> Result<()> {
+    /// Optional placement changes must never wait for GPU users while
+    /// holding the memory lock. A buffer can be busy through any mapped VM
+    /// even when its own fence set is empty.
+    pub(crate) fn idle_for_move<F: FenceOps>(&mut self, fences: &mut F, slot: usize) -> bool {
+        if !self.bos[slot].fences.is_idle(fences, Usage::Read) {
+            return false;
+        }
+        let mut cursor = self.bos[slot].mappings;
+        while cursor != NIL {
+            let file = self.mappings.get(cursor).file;
+            if !self.file_mut(file).is_ok_and(|record| record.vm.fences.is_idle(fences, Usage::Read)) {
+                return false;
+            }
+            cursor = self.mappings.next_of_bo(cursor);
+        }
+        true
+    }
+
+    /// A VM fence also covers buffers omitted from the job's explicit list.
+    /// Wait before detaching any backing, while the old PTEs are still usable.
+    /// The memory lock prevents new submissions between this check and remap.
+    pub(crate) fn wait_mapped_vms<F: FenceOps>(&mut self, fences: &mut F, id: BoId) -> Result<()> {
+        let mut cursor = self.record(id)?.mappings;
+        while cursor != NIL {
+            let file = self.mappings.get(cursor).file;
+            self.wait_vm_idle(fences, file)?;
+            cursor = self.mappings.next_of_bo(cursor);
+        }
+        Ok(())
+    }
+
+    /// Rewrite mappings after wait_mapped_vms and the backing change.
+    pub(crate) fn remap_bo<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) -> Result<()> {
         let mut cursor = self.record(id)?.mappings;
         let mut result = Ok(());
 
@@ -793,7 +811,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
             let index = cursor;
             cursor = self.mappings.next_of_bo(index);
 
-            let _ = self.wait_vm_idle(fences, mapping.file);
             // A shared BO may span CPU and SDMA VMs. Finish each update with
             // its own HDP flush or engine wait, including partial writes.
             let written = self.write_range(bridge, mapping.file, mapping.start, mapping.last, PteSource::Mapping(index));

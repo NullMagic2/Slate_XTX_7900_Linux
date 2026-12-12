@@ -25,6 +25,9 @@ use slate_xtx::recovery::ladder::{self, RecoveryOps, ResetSource, VideoRingKind}
 use slate_xtx::recovery::mode1::Mode1Bridge;
 use slate_xtx::recovery::timeout::parse_lockup_timeout;
 use slate_xtx::recovery::userq::{UserQueueParam, UserQueuePolicy};
+use slate_xtx::submit::fence::FenceRef;
+use slate_xtx::submit::ib::DispatchTrace;
+use slate_xtx::submit::sched::TimedOutJob;
 use slate_xtx::submit::irq::{Fault, RasFault};
 use slate_xtx::submit::state::SubmitState;
 use slate_xtx::submit::GpuMemory;
@@ -229,6 +232,7 @@ pub(crate) fn capture_gfx_headers(index: usize, bridge: &mut KernelProbe, device
     .and_then(|capture| capture);
     match result {
         Ok(s) => {
+            device.recovery.coredump.gfx_headers = Some(s);
             log(
                 LOG_WARNING,
                 format_args!(
@@ -380,9 +384,48 @@ pub fn coredump_freed(cookie: u64) {
     }
 }
 
+/// Only scalar command metadata. No references into memory or scheduler
+/// tables survive the snapshot, even if the fence retires during recovery.
+#[derive(Default)]
+struct CommandTrace {
+    memory_busy: bool,
+    waiter: Option<(u64, FenceRef)>,
+    job: Option<(u32, FenceRef, DispatchTrace)>,
+}
+
+impl CommandTrace {
+    fn record(&mut self, device: &ProbedDevice, job: &TimedOutJob) {
+        let Some(dispatch) = device.sched.dispatch_trace(&job.fence) else { return };
+        self.job = Some((job.hw_seq, job.fence, dispatch));
+        log(LOG_WARNING, format_args!(
+            "CP dispatch ring={} seq={} entity={} timeline={} point={} vmid={} frame_dw={:#x}..{:#x}",
+            job.ring, job.hw_seq, job.entity, job.fence.ring(), job.fence.seqno(),
+            device.sched.job_vmid(job.slot), dispatch.start_dw, dispatch.end_dw,
+        ));
+        log(LOG_WARNING, format_args!(
+            "CP sync seq={} pipeline_wait={:?} flush_fence={:?} context_switch={} dependency={}",
+            job.hw_seq, dispatch.pipeline_wait, dispatch.flush_fence, dispatch.context_switch, dispatch.dependency,
+        ));
+    }
+}
+
+impl core::fmt::Display for CommandTrace {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        writeln!(out, "memory_snapshot_unavailable={}", self.memory_busy)?;
+        if let Some((pid, fence)) = self.waiter {
+            writeln!(out, "memory_wait pid={} timeline={} point={}", pid, fence.ring(), fence.seqno())?;
+        }
+        if let Some((seq, fence, dispatch)) = self.job {
+            write!(out, "hw_seq={} timeline={} point={} {:?}", seq, fence.ring(), fence.seqno(), dispatch)?;
+        }
+        Ok(())
+    }
+}
+
 /// RecoveryOps adapter for a bound kernel device. The IP blocks are borrowed apart from
 /// the state the ladder holds, so its halt and re-init states run the real lifecycle.
 struct KernelRecoveryOps<'a> {
+    trace: &'a CommandTrace,
     index: usize,
     cookie: u64,
     pdev: u64,
@@ -480,7 +523,7 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
         let slot = &RECOVERY_SLOTS[self.index];
         // SAFETY: recovery work holds the device lock exclusively.
         let staging = unsafe { &mut *slot.coredump_staging.get() };
-        let written = match coredump::capture_snapshot(hw, s, state, header, "", staging) {
+        let written = match coredump::capture_snapshot(hw, s, state, header, self.trace, staging) {
             Some(bytes) if bytes > 0 => bytes,
             _ => return false,
         };
@@ -671,6 +714,14 @@ fn trace_nested(memory: &mut crate::memory::MemoryState, file: FileId, parent: u
     let words = core::array::from_fn(|i| u32::from_le_bytes(core::array::from_fn(|j| raw[i * 4 + j])));
     let (va, len) = coredump::leading_indirect_buffer(words).ok_or(Error::InvalidArgument)?;
     let end = va + u64::from(len) * 4 - 1;
+    // A nested IB can live in a different allocation from its parent.
+    // Log the slot generation to disambiguate reuse without dumping contents.
+    if let Ok(Some((Some(bo), offset, _))) = memory.manager.find_mapping(file, va) {
+        log(LOG_WARNING, format_args!(
+            "CP nested target va={:#x} bo={}:{} offset={:#x} domain={:?} flags={:#x}",
+            va, bo.id.slot, bo.id.generation, offset, bo.placement().domain, bo.flags()
+        ));
+    }
     let first = memory.manager.check_vm_entries(&mut memory.bridge, file, va);
     let last = if (end ^ va) < 4096 { first } else { memory.manager.check_vm_entries(&mut memory.bridge, file, end) };
     let walk = coredump::inspect_pm4(len, |dw| {
@@ -785,13 +836,16 @@ pub fn work_run(cookie: u64) {
     }
 
     let Some(event) = slot.take() else { return };
-    let trace_busy = matches!(event, Pending::Watchdog | Pending::Fault(ResetSource::CpFault { .. }))
-        && !trace_ibs(index, event);
+    let mut trace = CommandTrace::default();
+    if matches!(event, Pending::Watchdog | Pending::Fault(ResetSource::CpFault { .. })) && !trace_ibs(index, event) {
+        trace.memory_busy = true;
+        trace.waiter = crate::submit::MEMORY_WAIT[index].snapshot();
+    }
 
     // SAFETY: reads the current task's tgid.
     RECOVERY_WORKER[index].store(unsafe { crate::slate_xtx_bridge_current_tgid() }, Ordering::Relaxed);
     let need_restore = with_device(index, |bridge, device| {
-        run_recovery_locked(index, cookie, bridge, device, event, trace_busy)
+        run_recovery_locked(index, cookie, bridge, device, event, &mut trace)
     }).unwrap_or(false);
     RECOVERY_WORKER[index].store(0, Ordering::Relaxed);
 
@@ -869,7 +923,7 @@ static KFD_RESET_NOTE: [AtomicU8; MAX_DEVICES] = [const { AtomicU8::new(KFD_RESE
 
 // Snapshot the scheduled job before reset, using its software descriptors only.
 #[inline(never)]
-fn log_pending_ibs(device: &ProbedDevice, job: &slate_xtx::submit::sched::TimedOutJob) {
+fn log_pending_ibs(device: &ProbedDevice, job: &TimedOutJob) {
     if !job.is_kernel {
         let pid = device.contexts.entity_pid(job.entity);
         // SAFETY: the bridge resolves the numeric ID under a task reference.
@@ -900,7 +954,7 @@ fn run_recovery_locked(
     bridge: &mut KernelProbe,
     device: &mut ProbedDevice,
     event: Pending,
-    trace_busy: bool,
+    trace: &mut CommandTrace,
 ) -> bool {
     if device.recovery.device_lost {
         return false;
@@ -910,13 +964,19 @@ fn run_recovery_locked(
     let _ = service_jobs(bridge, device, &mut |_| {});
 
     let source = match event {
-        Pending::Fault(source) => source,
+        Pending::Fault(source) => {
+            if let Some(job) = source.ring_id().and_then(|ring| device.sched.oldest_inflight(&device.submit, ring)) {
+                trace.record(device, &job);
+            }
+            source
+        }
         Pending::Manual { .. } => ResetSource::Manual,
         Pending::Watchdog => {
             // SAFETY: reads monotonic clock.
             let now_ms = unsafe { slate_xtx_bridge_monotonic_ms() };
             match device.sched.find_timed_out(&device.submit, now_ms) {
                 Some(job) => {
+                    trace.record(device, &job);
                     log_pending_ibs(device, &job);
                     ResetSource::JobTimeout {
                         ring: job.ring,
@@ -934,8 +994,13 @@ fn run_recovery_locked(
         }
     };
 
-    if trace_busy {
-        log(LOG_WARNING, format_args!("CP trace skipped: memory busy or detached"));
+    if let Some((pid, fence)) = trace.waiter {
+        log(LOG_WARNING, format_args!(
+            "CP memory wait pid={} timeline={} point={} matches_dispatch={}",
+            pid, fence.ring(), fence.seqno(), trace.job.is_some_and(|(_, job, _)| job == fence),
+        ));
+    } else if trace.memory_busy {
+        log(LOG_WARNING, format_args!("CP buffer inspection unavailable, no memory fence wait sampled"));
     }
     log(LOG_WARNING, format_args!("GPU recovery started: {:?}", source));
 
@@ -948,7 +1013,7 @@ fn run_recovery_locked(
     // GFX stays powered while the ladder dumps and resets it, as gfx_v11_ip_dump holds a
     // GFXOFF request (M09 PM03); the release afterwards re-arms the delayed enable.
     let _ = slate_xtx::device::probe::gfxoff_control(bridge, device, false);
-    let (result, need_memory_restore) = run_ladder_on_device(index, cookie, bridge, device, source, force_psp);
+    let (result, need_memory_restore) = run_ladder_on_device(index, cookie, bridge, device, source, force_psp, trace);
     let _ = slate_xtx::device::probe::gfxoff_control(bridge, device, true);
     crate::power::poll(index, device);
 
@@ -1068,6 +1133,7 @@ fn run_ladder_on_device(
     device: &mut ProbedDevice,
     source: ResetSource,
     force_psp: bool,
+    trace: &CommandTrace,
 ) -> (Result<ladder::ResetOutcome>, bool) {
     let pdev = device.objects.handle(ProbeStage::PciEnabled).unwrap_or(0);
     let drm = device.objects.handle(ProbeStage::DrmRegistered).unwrap_or(0);
@@ -1098,6 +1164,7 @@ fn run_ladder_on_device(
         host: parts.blocks.host_pool.as_ref().map(|pool| pool.view(host_start)),
     };
     let mut ops = KernelRecoveryOps {
+        trace,
         index,
         cookie,
         pdev,
@@ -1137,10 +1204,13 @@ fn run_ladder_on_device(
             // fence. The hardware header history needs no access to its VM.
             if !parts.recovery.coredump.gfx_headers_attempted {
                 if let Ok(snapshot) = coredump::gfx_ib_registers(&mut hw, ring.place) {
+                    parts.recovery.coredump.gfx_headers = Some(snapshot);
+                    // The two histories together exceed the 192-byte kernel log buffer.
                     log(LOG_WARNING, format_args!(
-                        "GFX timeout ib1_base={:#x} raw_size={:#x} pfp_headers={:x?} me_headers={:x?}",
-                        snapshot.base, snapshot.raw_size, snapshot.pfp_headers, snapshot.me_headers
+                        "GFX timeout ib1_base={:#x} raw_size={:#x} pfp_headers={:x?}",
+                        snapshot.base, snapshot.raw_size, snapshot.pfp_headers
                     ));
+                    log(LOG_WARNING, format_args!("GFX timeout me_headers={:x?}", snapshot.me_headers));
                 }
             }
             log(
@@ -1195,6 +1265,7 @@ fn run_ladder_on_device(
 
     // Rearm the IRQ header sample for the next independent incident.
     parts.recovery.coredump.gfx_headers_attempted = false;
+    parts.recovery.coredump.gfx_headers = None;
 
     (outcome, ops.need_memory_restore)
 }

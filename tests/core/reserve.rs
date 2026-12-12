@@ -28,6 +28,7 @@ use slate_xtx::reserve::pool::{reserve_pages, EmergencyPool, ReserveUse, DEFAULT
 use slate_xtx::reserve::restore::RESTORE_BATCH_BYTES;
 use slate_xtx::reserve::telemetry::{write_attribute, write_clients, Attribute, Snapshot};
 use slate_xtx::reserve::throttle::{Throttle, ACCUM_US_UPPER_BOUND, CALM_NS, LOG2_MAX_MBPS, MOVE_INTERVAL_NS};
+use slate_xtx::submit::fence::FenceRef;
 use slate_xtx::uapi::file::FileId;
 use slate_xtx::uapi::reserve::{handle, op, privilege, RESERVE_ARGS_BYTES};
 
@@ -288,6 +289,32 @@ fn a_compositor_using_a_handed_over_display_file_is_a_desktop_client() {
     for file in [display, render] {
         manager.file_close(&mut bridge, &mut fences, file);
     }
+}
+
+#[test]
+fn only_the_compositors_last_open_file_clears_display_ownership() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());
+    let render = open(&mut manager, &mut bridge, 2);
+    let helper = open(&mut manager, &mut bridge, 2);
+    let app = open(&mut manager, &mut bridge, 3);
+    assert!(manager.register_desktop_process(2));
+    assert!(!manager.closes_last_process_file(app, 2));
+    assert!(!manager.closes_last_process_file(helper, 2));
+    manager.file_close(&mut bridge, &mut fences, app);
+
+    // A still-busy VM keeps a ledger reference after its file closes.
+    let reservation = manager.reserve(&[]).unwrap();
+    manager.attach_fence(&mut fences, &reservation, &[], helper, &FenceRef::new(2, 7)).unwrap();
+    manager.release(reservation);
+    fences.hung.push(2);
+    manager.file_close(&mut bridge, &mut fences, helper);
+    assert!(!manager.closes_last_process_file(helper, 2));
+    assert!(manager.closes_last_process_file(render, 2));
+    manager.file_close(&mut bridge, &mut fences, render);
+    fences.completed.insert(2, 7);
+    manager.reap(&mut bridge, &mut fences);
+    assert!(manager.client_of_process(2).is_none());
 }
 
 #[test]
@@ -565,6 +592,32 @@ fn a_buffer_moved_within_the_interval_is_not_a_victim() {
 // ---- restore (RS08)
 
 #[test]
+fn gtt_only_eviction_clears_pressure_after_the_quiet_period() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+    let (old, _) = manager.create(&mut bridge, &mut fences, app, &request(32 * MIB, DOMAIN_GTT)).unwrap();
+    let (new, _) = manager.create(&mut bridge, &mut fences, app, &request(32 * MIB, DOMAIN_GTT)).unwrap();
+    assert_eq!(domain(&manager, old), Domain::Cpu);
+    assert_eq!(domain(&manager, new), Domain::Gtt);
+    assert!(manager.throttle().under_pressure());
+    manager.gem_released(&mut bridge, &mut fences, new);
+    manager.reap(&mut bridge, &mut fences);
+    assert!(manager.restore_wanted());
+    bridge.now_ns += CALM_NS - 1;
+    assert!(manager.restore_tick(&mut bridge, &mut fences).pending);
+    assert!(manager.throttle().under_pressure());
+    bridge.now_ns += 1;
+    let outcome = manager.restore_tick(&mut bridge, &mut fences);
+    assert!(!outcome.pending);
+    assert_eq!(outcome.moved_buffers, 0);
+    assert!(!manager.throttle().under_pressure());
+    assert!(!manager.restore_wanted());
+    assert_eq!(domain(&manager, old), Domain::Cpu);
+    manager.file_close(&mut bridge, &mut fences, app);
+}
+
+#[test]
 fn buffers_come_back_once_pressure_ends_protected_first() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
@@ -816,6 +869,55 @@ fn a_grant_grows_in_steps_and_returns_pages_early() {
 
     pool.consume(grant);
     assert_eq!(pool.deficit(), 16, "pages never returned are refilled");
+}
+
+#[test]
+fn optional_vram_moves_skip_busy_mapped_vms_without_waiting() {
+    let _guard = serial();
+    for owner in [false, true] {
+        let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+        bridge.dmem = owner;
+        let app = open(&mut manager, &mut bridge, 1);
+        let peer = open(&mut manager, &mut bridge, 2);
+        let (texture, _) = manager.create(&mut bridge, &mut fences, app, &request(2 * MIB, DOMAIN_VRAM)).unwrap();
+        let (fill, _) = manager.create(&mut bridge, &mut fences, peer, &request(52 * MIB, DOMAIN_VRAM)).unwrap();
+        assert_eq!(domain(&manager, texture), Domain::Gtt);
+        manager.gem_released(&mut bridge, &mut fences, fill);
+        for file in [peer, app] {
+            let va = VaRequest {
+                operation: VaOperation::Map, bo: Some(texture), va: 16 * MIB,
+                offset: 0, size: 2 * MIB, flags: VM_PAGE_READABLE | VM_PAGE_WRITEABLE,
+            };
+            manager.gem_va(&mut bridge, &mut fences, file, &va).unwrap();
+        }
+        // A VM-only submission does not appear in the buffer's own fence set.
+        let reservation = manager.reserve(&[]).unwrap();
+        manager.attach_fence(&mut fences, &reservation, &[], peer, &FenceRef::new(19, 32098)).unwrap();
+        manager.release(reservation);
+        bridge.now_ns += CALM_NS + MOVE_INTERVAL_NS;
+        let before = fences.waits;
+        let client = manager.client_of(app).unwrap();
+        manager.restore_tick(&mut bridge, &mut fences);
+        if owner {
+            manager.restore_for_client(&mut bridge, &mut fences, client);
+        }
+        assert_eq!(fences.waits, before, "optional restore slept while holding memory lock");
+        assert!(manager.restore_wanted());
+        validate(&mut manager, &mut bridge, &mut fences, texture);
+        assert_eq!(fences.waits, before, "optional validation slept while holding memory lock");
+        assert_eq!(domain(&manager, texture), Domain::Gtt);
+        fences.completed.insert(19, 32098);
+        if owner {
+            manager.restore_for_client(&mut bridge, &mut fences, client);
+        } else {
+            manager.restore_tick(&mut bridge, &mut fences);
+        }
+        assert_eq!(domain(&manager, texture), Domain::Vram);
+        assert_eq!(manager.throttle().stats.restores, 1);
+        for file in [peer, app] {
+            manager.file_close(&mut bridge, &mut fences, file);
+        }
+    }
 }
 
 #[test]

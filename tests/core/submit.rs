@@ -168,6 +168,7 @@ struct Sync {
     watches: u64,
     now: u64,
     signal_on_wait: Option<u64>,
+    fail_get: bool,
     replaced: Vec<(u32, u64, u64)>,
 }
 
@@ -187,7 +188,7 @@ impl SyncBridge for Sync {
         Ok(())
     }
     fn fence_get(&mut self, fence: u64) -> u64 {
-        fence
+        if self.fail_get { 0 } else { fence }
     }
     fn fence_stub(&mut self) -> u64 {
         let fence = new_fence();
@@ -252,6 +253,21 @@ fn sequences_compare_across_wraparound() {
     assert!(!seq_passed(4, 5));
     assert!(seq_passed(2, u32::MAX - 1));
     assert!(!seq_passed(u32::MAX - 1, 2));
+}
+
+#[test]
+fn failed_fence_reference_is_distinct_from_finished_job() {
+    let mut sched = Box::new(Scheduler::EMPTY);
+    let mut objects = Objects { contexts: 0 };
+    sched.init(&mut objects);
+    let entity = sched.create_entity(&mut objects, Priority::Normal, 1 << 1).unwrap();
+    let desc = slate_xtx::submit::ib::JobDesc::default();
+    let fence = sched.push(&mut objects, entity, &desc, None, &mut [], 0).unwrap();
+    let mut sync = Sync { fail_get: true, ..Sync::default() };
+    assert!(matches!(cs::hold_fence(&mut sync, &sched, Some(fence)), Err(Error::NoDevice)));
+    assert!(!sched.is_signaled(&fence));
+    sched.kill_entity(&mut objects, entity, &mut |_| {});
+    assert!(cs::hold_fence(&mut sync, &sched, Some(fence)).unwrap().is_none());
 }
 
 #[test]

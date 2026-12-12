@@ -18,7 +18,7 @@ use crate::memory::extents::Extent;
 use crate::memory::fences::{FenceOps, FenceSet, Usage};
 use crate::memory::gtt::{GartLayout, GttManager};
 use crate::memory::mappings::{Mapping, MappingArena, NIL};
-use crate::memory::vm::{Directories, Directory, Vm, GPU_PAGE_BYTES, GPU_PAGE_SHIFT, VA_HOLE_MASK};
+use crate::memory::vm::{Directories, Directory, Vm, GPU_PAGE_BYTES, GPU_PAGE_SHIFT, NO_TABLE, VA_HOLE_MASK};
 use crate::memory::vram::{VramManager, VRAM_PAGE_SHIFT};
 use crate::reserve::floor::KernelFloor;
 use crate::reserve::ledger::{Client, Ledger};
@@ -165,7 +165,7 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) vram_base_offset: u64,
     pub(crate) max_pfn: u64,
     pub(crate) job_pins: u64,
-    /// Only a final GEM release that could not free its backing needs a later sweep.
+    /// Released buffers and closed VMs waiting for their last GPU users.
     reap_pending: bool,
     /// Advances on every use; BoRecord::last_use samples it.
     pub(crate) use_clock: u64,
@@ -184,8 +184,6 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) pt_force_cpu: bool,
     pub(crate) doorbells: crate::memory::doorbell::DoorbellPool<S::Words>,
     pub(crate) doorbell_bus: u64,
-    /// Set while a move places the new backing, which the copy overwrites anyway.
-    pub(crate) moving: bool,
     /// The LRU list of buffers, oldest use first (slot + 1, 0 for none).
     pub(crate) lru_head: u32,
     pub(crate) lru_tail: u32,
@@ -264,7 +262,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
             pt_force_cpu: false,
             doorbells: crate::memory::doorbell::DoorbellPool::new(parts.doorbell_words, config.doorbell_bytes)?,
             doorbell_bus: config.doorbell_bus,
-            moving: false,
             lru_head: 0,
             lru_tail: 0,
             onchip: crate::memory::onchip::OnChipPools::new(parts.onchip_words)?,
@@ -340,7 +337,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Opens a file and creates its VM with a root directory (amdgpu_driver_open_kms).
     pub fn file_open<B: MemoryBridge>(&mut self, bridge: &mut B, drm_file: u64) -> Result<FileId> {
-        let index = self.files.iter().position(|file| !file.open).ok_or(Error::OutOfMemory)?;
+        // A closed file can still own an in-flight page directory.
+        let index = self.files.iter().position(|file| !file.open && file.vm.root == NO_TABLE).ok_or(Error::OutOfMemory)?;
         let file = FileId(index as u32);
         let mut vm = Vm { valid: true, ..Vm::default() };
 
@@ -358,15 +356,20 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.files.get_mut(file.index()).filter(|record| record.open).ok_or(Error::NoEntry)
     }
 
-    /// Closes a file: waits for its jobs, drops every mapping and frees its tables
-    /// (amdgpu_driver_postclose_kms then amdgpu_vm_fini). Never fails part-way.
-    pub fn file_close<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, file: FileId) {
-        if self.file(file).is_err() {
+    /// Retire the file handle immediately. A failed wait leaves the VM and
+    /// its buffer links intact until the last GPU user has retired.
+    pub fn file_close<B: MemoryBridge, F: FenceOps>(&mut self, _bridge: &mut B, fences: &mut F, file: FileId) {
+        let Ok(record) = self.file_mut(file) else { return };
+        record.open = false;
+        record.drm_file = 0;
+        if record.vm.fences.wait(fences, Usage::Read, VM_IDLE_WAIT_MS).is_err() {
+            self.reap_pending = true;
             return;
         }
+        self.finish_close(file);
+    }
 
-        let _ = self.files[file.index()].vm.fences.wait(fences, Usage::Read, VM_IDLE_WAIT_MS);
-
+    fn finish_close(&mut self, file: FileId) {
         let mut root = self.files[file.index()].vm.mappings;
 
         while root != NIL {
@@ -374,8 +377,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             self.drop_mapping(&mut root, index);
         }
 
-        self.files[file.index()].vm.mappings = NIL;
-        self.destroy_tables(bridge, file);
+        self.destroy_tables(self.files[file.index()].vm.root);
         self.detach_client(file);
         self.files[file.index()] = FileRecord::default();
     }
@@ -580,7 +582,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// bridge without the lock). Its C object goes now; the memory goes once no job
     /// holds or uses it (amdgpu_bo_release_notify, then TTM's delayed destroy).
     pub fn gem_released<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, id: BoId) {
-        let mut head = match self.record_mut(id) {
+        match self.record_mut(id) {
             Ok(record) if record.state == BoState::Live => {
                 record.state = BoState::Released;
                 record.gem = None;
@@ -589,18 +591,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 if record.imported {
                     record.pins = record.pins.saturating_sub(1);
                 }
-
-                record.mappings
             }
             _ => return,
-        };
-
-        // Handles are gone, so no VM may keep a translation to this buffer.
-        while head != NIL {
-            let index = head;
-            let file = self.mappings.get(index).file;
-            head = self.mappings.next_of_bo(index);
-            let _ = self.unmap_one(bridge, fences, file, index);
         }
 
         if !self.try_destroy(bridge, fences, id) {
@@ -647,6 +639,19 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return false;
         }
 
+        // VM-only submissions have no per-buffer fence. Keep the backing
+        // linked until each VM is idle and its translation has been removed.
+        // Never sleep on a busy job during an unrelated client's reap.
+        while self.bos[id.slot as usize].mappings != NIL {
+            let index = self.bos[id.slot as usize].mappings;
+            let file = self.mappings.get(index).file;
+            if !self.file_mut(file).is_ok_and(|record| record.vm.fences.is_idle(fences, Usage::Read))
+                || self.unmap_one(bridge, fences, file, index).is_err()
+            {
+                return false;
+            }
+        }
+
         self.free_backing(bridge, id);
         self.clear_slot(id);
 
@@ -659,8 +664,19 @@ impl<S: MemoryStorage> MemoryManager<S> {
         if !core::mem::take(&mut self.reap_pending) {
             return 0;
         }
-        let mut freed = 0;
+        // Drop retired VM links first so their buffers can go in this sweep.
+        for index in 0..self.files.len() {
+            let file = &mut self.files[index];
+            if !file.open && file.vm.root != NO_TABLE {
+                if file.vm.fences.is_idle(fences, Usage::Read) {
+                    self.finish_close(FileId(index as u32));
+                } else {
+                    self.reap_pending = true;
+                }
+            }
+        }
 
+        let mut freed = 0;
         for slot in 0..self.bos.len() {
             if self.bos[slot].state != BoState::Released {
                 continue;

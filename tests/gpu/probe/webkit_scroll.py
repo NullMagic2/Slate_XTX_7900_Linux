@@ -7,6 +7,7 @@
 # requestAnimationFrame and reports frame intervals through the document title. Run in the
 # graphical session as the desktop user. WEBKIT_DISABLE_DMABUF_RENDERER is inherited, so
 # both of WebKit's presentation paths can be measured: `webkit_scroll.py [SECONDS] [WxH]`.
+import math
 import sys
 import gi
 
@@ -15,6 +16,8 @@ gi.require_version('WebKit2', '4.1')
 from gi.repository import Gtk, WebKit2  # noqa: E402
 
 seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 10.0
+if not math.isfinite(seconds) or seconds <= 0:
+    raise SystemExit('Specify a positive duration in seconds')
 width, height = (int(v) for v in (sys.argv[2] if len(sys.argv) > 2 else '1600x1000').split('x'))
 
 rows = ''.join(
@@ -29,27 +32,59 @@ body {{ font: 15px sans-serif; background: #1e1f22; color: #ddd; margin: 0 }}
 .u {{ background: #2b3a55 }} .a {{ background: #2a2b30 }}
 pre {{ background: #111; padding: 10px; border-radius: 8px; color: #9cdcfe }}
 </style></head><body>{rows}<script>
-const t = [], start = performance.now();
-let last = start, dir = 1;
+// Start both the sample count and its clock after one second of scrolling.
+// Keep the first gap and warm-up tail visible even if only startup stutters.
+const gaps = [];
+let first, last, start, firstGap, warmMax = 0, dir = 1;
 function frame(now) {{
-  t.push(now - last); last = now;
-  if (scrollY + innerHeight >= document.body.scrollHeight - 2) dir = -1;
-  if (scrollY <= 0) dir = 1;
-  scrollBy(0, dir * 40);
-  if (now - start < {seconds * 1000}) return requestAnimationFrame(frame);
-  t.shift(); t.sort((a, b) => a - b);
-  const q = p => t[Math.min(t.length - 1, Math.floor(t.length * p))].toFixed(1);
-  document.title = `RESULT frames ${{t.length}} fps ${{(t.length * 1000 / (now - start)).toFixed(1)}} ` +
-    `median_ms ${{q(0.5)}} p95_ms ${{q(0.95)}} p99_ms ${{q(0.99)}} max_ms ${{q(1)}}`;
+    if (scrollY + innerHeight >= document.body.scrollHeight - 2) dir = -1;
+    if (scrollY <= 0) dir = 1;
+    scrollBy(0, dir * 40);
+
+    if (first === undefined) first = now;
+    if (last !== undefined) {{
+        const gap = now - last;
+        if (firstGap === undefined) firstGap = gap;
+        if (start === undefined) warmMax = Math.max(warmMax, gap);
+        else gaps.push(gap);
+    }}
+    last = now;
+    if (start === undefined && now - first >= 1000) start = now;
+    if (start === undefined || now - start < {seconds * 1000}) {{
+        requestAnimationFrame(frame);
+        return;
+    }}
+    const fps = gaps.length * 1000 / (now - start);
+    const slow = gaps.filter(ms => ms > 25).length;
+    const worst = gaps.indexOf(gaps.reduce((a, b) => Math.max(a, b))) + 1;
+    gaps.sort((a, b) => a - b);
+    const q = p => gaps[Math.ceil(gaps.length * p) - 1].toFixed(1);
+    document.title = `RESULT frames ${{gaps.length}} fps ${{fps.toFixed(1)}} ` +
+        `median_ms ${{q(0.5)}} p95_ms ${{q(0.95)}} p99_ms ${{q(0.99)}} max_ms ${{q(1)}} ` +
+        `worst_interval ${{worst}} over_25ms ${{slow}} first_gap_ms ${{firstGap.toFixed(1)}} ` +
+        `warmup_max_ms ${{warmMax.toFixed(1)}}`;
 }}
 requestAnimationFrame(frame);
 </script></body></html>'''
 
 
+completed = False
+lost_focus = False
+
+
+def focus_changed(window, _param):
+    global lost_focus
+    if not window.is_active():
+        lost_focus = True
+
+
 def title_changed(view, _param):
+    global completed
     title = view.get_title() or ''
     if title.startswith('RESULT'):
-        print(title[7:], flush=True)
+        focus = 'partial' if lost_focus or not window.is_active() else 'active'
+        print(title[7:], 'focus', focus, flush=True)
+        completed = True
         Gtk.main_quit()
 
 
@@ -58,7 +93,9 @@ window.set_default_size(width, height)
 view = WebKit2.WebView()
 view.connect('notify::title', title_changed)
 window.add(view)
+window.connect('notify::is-active', focus_changed)
 window.connect('destroy', Gtk.main_quit)
 view.load_html(PAGE, 'about:blank')
 window.show_all()
 Gtk.main()
+sys.exit(0 if completed else 1)

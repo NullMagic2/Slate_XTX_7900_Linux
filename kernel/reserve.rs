@@ -217,6 +217,7 @@ pub fn detach(index: usize) {
     unsafe { *slot.timer.get() = None };
     slot.timer_armed.store(false, Ordering::Release);
     slot.region_handle.store(0, Ordering::Release);
+    forget_display_user(index);
 
     // SAFETY: attach and detach are serialised for this device.
     unsafe { *slot.region.get() = None };
@@ -567,7 +568,8 @@ pub fn display_owner(index: usize) -> Option<u64> {
     (pid != 0).then_some(pid)
 }
 
-/// A file closed or DRM master changed: the next commit registers its process again.
+/// Clear on last display-owner close, master transition or device detach.
+/// While attached, serialize all writes with the existing memory lock.
 pub fn forget_display_user(index: usize) {
     DISPLAY_USER[index].store(0, Ordering::Relaxed);
 }
@@ -575,8 +577,10 @@ pub fn forget_display_user(index: usize) {
 /// A file took or dropped DRM master.
 pub fn master_changed(cookie: u64, file: u32, on: bool) {
     if let Some(index) = index_of(cookie) {
-        forget_display_user(index);
-        let _ = with_memory(index, |state| state.manager.set_master(FileId(file), on));
+        let _ = with_memory(index, |state| {
+            forget_display_user(index);
+            state.manager.set_master(FileId(file), on)
+        });
     }
 }
 
@@ -587,9 +591,11 @@ pub fn display_user(cookie: u64) {
     let tgid = unsafe { slate_xtx_bridge_current_tgid() };
 
     if let Some(index) = index_of(cookie).filter(|index| DISPLAY_USER[*index].load(Ordering::Relaxed) != tgid) {
-        if with_memory(index, |state| state.manager.register_desktop_process(tgid)) == Some(true) {
-            DISPLAY_USER[index].store(tgid, Ordering::Relaxed);
-        }
+        let _ = with_memory(index, |state| {
+            if state.manager.register_desktop_process(tgid) {
+                DISPLAY_USER[index].store(tgid, Ordering::Relaxed);
+            }
+        });
     }
 }
 

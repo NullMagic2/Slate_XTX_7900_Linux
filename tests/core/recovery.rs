@@ -1014,6 +1014,38 @@ fn replay_failure_keeps_innocent_fences_reachable_for_full_reset() {
 }
 
 #[test]
+fn desktop_retry_after_43_completions_is_bounded_and_requires_own_progress() {
+    let _guard = serial();
+    for (desktop, progress) in [(true, 43), (false, 43), (true, 0)] {
+        let mut rig = TestRig::new();
+        rig.ops.display_owner = desktop.then_some(5782);
+        let (file, ctx, entity) = rig.alloc_user_context(5782, HW_IP_GFX);
+        let wb = rig.fence_vram_offset(RING_GFX0);
+        // Replay the observed intervals, then force a fourth stall to check the limit.
+        for (pass, elapsed, jobs) in [(1, 0, 0), (2, 79_487, 255), (3, 2_749, progress), (4, 2_749, progress)] {
+            for _ in 0..jobs {
+                let (_, seq) = rig.submit_user_job(entity, RING_GFX0, rig.ops.clock_ms);
+                write_vram32(&mut rig.hw, wb, seq).unwrap();
+                rig.submit.gfx[0].fence.signaled(&mut rig.hw, seq).unwrap();
+                assert_eq!(rig.sched.retire(&rig.submit, &mut rig.objects, &mut |_| {}), 1);
+            }
+            rig.ops.clock_ms += elapsed;
+            let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, rig.ops.clock_ms);
+            let source = ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity, is_kernel: false };
+            reset_gfx(&mut rig, source);
+            assert_eq!(rig.contexts.query(file, ctx).unwrap().1, pass);
+            if pass == 4 || (pass == 3 && (!desktop || progress == 0)) {
+                assert_eq!(rig.contexts.check_submit(file, ctx), Err(Error::Canceled));
+                assert_eq!(rig.sched.entity_error(entity), Some(Error::TimedOut));
+                break;
+            }
+            assert_eq!(rig.contexts.check_submit(file, ctx), Ok(()), "pass {pass}");
+            assert_eq!(rig.sched.entity_error(entity), None);
+        }
+    }
+}
+
+#[test]
 fn successful_frames_let_a_desktop_recover_again_inside_a_minute() {
     let _guard = serial();
     let mut rig = TestRig::new();
@@ -1161,7 +1193,103 @@ fn queue_reset_replays_in_hardware_order_after_a_credit_slot_is_reused() {
     assert_eq!(rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap().fence, older);
 }
 
+#[test]
+fn memory_wait_sample_is_exact_and_clears_on_error() {
+    use slate_xtx::memory::fences::MemoryWait;
+    use slate_xtx::submit::fence::FenceRef;
+    let sample = MemoryWait::idle();
+    let first = Scheduler::fence_ref(40, u64::MAX - 1);
+    let next = FenceRef::new(slate_xtx::userq::fence::USERQ_TIMELINE_BASE + 3, 0);
+    assert_eq!(sample.snapshot(), None);
+    let result = sample.during(77, first, || {
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(sample.snapshot(), Some((77, first))));
+        });
+        Err::<(), _>(Error::TimedOut)
+    });
+    assert_eq!(result, Err(Error::TimedOut));
+    assert_eq!(sample.snapshot(), None);
+    sample.during(90, next, || assert_eq!(sample.snapshot(), Some((90, next))));
+    assert_eq!(sample.snapshot(), None);
+}
+
+#[test]
+fn concurrent_memory_wait_samples_never_mix_fences() {
+    use slate_xtx::memory::fences::MemoryWait;
+    let sample = MemoryWait::idle();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for point in 1..=100_000 {
+                let fence = Scheduler::fence_ref((point % 96) as usize, point);
+                sample.during(point, fence, std::hint::spin_loop);
+            }
+        });
+        for _ in 0..100_000 {
+            if let Some((pid, fence)) = sample.snapshot() {
+                assert_eq!(fence, Scheduler::fence_ref((pid % 96) as usize, pid));
+            }
+        }
+    });
+    assert_eq!(sample.snapshot(), None);
+}
+
+#[test]
+fn stalled_dispatch_trace_matches_the_gfx_packets_and_software_fence() {
+    use slate_xtx::submit::sched::{Dependency, VmBinding};
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_, _, entity) = rig.alloc_user_context(301, HW_IP_GFX);
+    let desc = JobDesc::direct(IbRef { gpu_address: VRAM_BASE + 0x4000, length_dw: 3432, flags: 8 });
+    let vm = VmBinding { vm_id: 301, pd_address: VRAM_BASE + 0x8000, generation: 1 };
+    let first = rig.sched.push(&mut rig.objects, entity, &desc, Some(vm), &mut [], 0).unwrap();
+    assert_eq!(rig.sched.dispatch_trace(&first), None);
+    let mut deps = [Some(Dependency::Job(first))];
+    let second = rig.sched.push(&mut rig.objects, entity, &desc, Some(vm), &mut deps, 0).unwrap();
+    rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 100).unwrap();
+    let head = rig.sched.find_timed_out(&rig.submit, 2100).unwrap();
+    assert_eq!(head.fence, first);
+    let trace = rig.sched.dispatch_trace(&first).unwrap();
+    let tail = rig.sched.dispatch_trace(&second).unwrap();
+    assert!(trace.context_switch && !trace.dependency);
+    assert_eq!(trace.pipeline_wait, Some(head.hw_seq.wrapping_sub(2)));
+    assert_eq!(trace.flush_fence, Some(head.hw_seq.wrapping_sub(1)));
+    assert_eq!(trace.end_dw, tail.start_dw);
+    assert!(!tail.context_switch && tail.dependency);
+    assert_eq!(tail.pipeline_wait, Some(head.hw_seq));
+    assert_eq!(tail.flush_fence, None);
+    let ring = &rig.submit.gfx[0];
+    for frame in [trace, tail] {
+        let address = ring.vram_offset + u64::from(frame.start_dw) * 4;
+        assert_eq!(read_vram32(&mut rig.hw, address).unwrap(), 0xc005_3c00);
+        assert_eq!(read_vram32(&mut rig.hw, address + 16).unwrap(), frame.pipeline_wait.unwrap());
+    }
+}
+
 // ---- RC02: reserve-backed devcoredump capture, 64 KiB cap and duplicate suppression
+
+#[test]
+fn gfx_dump_covers_both_submissions_when_the_read_pointer_lags() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let ring = &mut rig.submit.gfx[0];
+    // The read pointer still points into the preceding frame's padding.
+    ring.wptr = 0x229_e600;
+    write_vram32(&mut rig.hw, ring.rptr_vram, 0x329).unwrap();
+    for index in [0x400, 0x500] {
+        write_vram32(&mut rig.hw, ring.vram_offset + index * 4, 0xc002_3f00).unwrap();
+    }
+    let header = CoredumpHeader {
+        trigger: "job_timeout", timestamp_ms: 0, ring_id: Some(RING_GFX0),
+        guilty_pid: 1, gpu_reset_count: 0, vram_lost_count: 0,
+    };
+    let mut state = CoredumpState::EMPTY;
+    let mut data = vec![0; COREDUMP_MAX_BYTES];
+    let used = capture_snapshot(&mut rig.hw, &rig.submit, &mut state, &header, "", &mut data).unwrap();
+    let dump = core::str::from_utf8(&data[..used]).unwrap();
+    assert!(dump.contains("rptr: 0x329"));
+    assert!(dump.contains("0400: c0023f00"));
+    assert!(dump.contains("0500: c0023f00"));
+}
 
 #[test]
 fn rc02_coredump_capture_cap_and_duplicate_suppression() {
@@ -1183,6 +1311,12 @@ fn rc02_coredump_capture_cap_and_duplicate_suppression() {
     write_vram32(&mut rig.hw, ring.vram_offset + u64::from(producer) * 4, 0xc002_3f00).unwrap();
     write_vram32(&mut rig.hw, ring.vram_offset + u64::from(ring.buf_mask) * 4, 0x1234_abcd).unwrap();
     write_vram32(&mut rig.hw, ring.vram_offset, 0x9876_fedc).unwrap();
+    state.gfx_headers = Some(slate_xtx::recovery::coredump::GfxIbSnapshot {
+        base: 0x8001_0003_ab00,
+        raw_size: 0x6e8,
+        pfp_headers: [0xc008_7600; 8],
+        me_headers: [0xc006_4900; 8],
+    });
     let huge_ip = "X".repeat(COREDUMP_MAX_BYTES * 2);
     let mut oversized = vec![0u8; COREDUMP_MAX_BYTES + 4096];
     let written = capture_snapshot(&mut rig.hw, &rig.submit, &mut state, &header, &huge_ip, &mut oversized).unwrap();
@@ -1192,6 +1326,8 @@ fn rc02_coredump_capture_cap_and_duplicate_suppression() {
     assert_eq!(state.captured, 1);
     let text = core::str::from_utf8(&oversized[..written]).unwrap();
     assert!(text.contains("0600: c0023f00"));
+    assert_eq!(text.matches("c0087600").count(), 8);
+    assert_eq!(text.matches("c0064900").count(), 8);
     assert!(text.contains("trigger: job_timeout"));
     assert!(text.contains("guilty_pid: 777"));
     assert!(text.contains("[ring]"));
@@ -1282,12 +1418,16 @@ fn check_gfx_replay(user_vm: bool) {
     assert_eq!(rig.contexts.counters.vram_lost, 0);
     let replay = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
     assert_eq!(replay.entity, shell);
+    let trace = rig.sched.dispatch_trace(&replay.fence).unwrap();
+    assert_eq!(trace.flush_fence, Some(replay.hw_seq.wrapping_sub(1)));
+    assert_eq!(trace.pipeline_wait, Some(replay.hw_seq.wrapping_sub(2)));
     let wb = rig.fence_vram_offset(RING_GFX0);
     write_vram32(&mut rig.hw, wb, replay.hw_seq).unwrap();
     assert!(rig.submit.gfx[0].fence.signaled(&mut rig.hw, replay.hw_seq).unwrap());
     assert_eq!(rig.sched.retire(&rig.submit, &mut rig.objects, &mut |job| finished.push(job.error)), 1);
     assert_eq!(finished, [Some(Error::TimedOut), None]);
 
+    assert_eq!(rig.sched.dispatch_trace(&replay.fence), None);
     // The same desktop context and VM can submit and retire a new frame.
     rig.contexts.check_submit(desktop, desktop_ctx).unwrap();
     rig.sched.push(&mut rig.objects, shell, &desktop_job, Some(desktop_vm), &mut [], 0).unwrap();
@@ -1474,6 +1614,39 @@ fn rc03_isolated_gfx_timeouts_recover_but_a_rapid_repeat_stays_blocked() {
     }
     assert_eq!(rig.contexts.check_submit(file, ctx), Err(Error::Canceled));
     assert_eq!(rig.sched.entity_error(entity), Some(Error::TimedOut));
+}
+
+#[test]
+fn rc03_interleaved_stalls_require_own_progress_and_cannot_loop() {
+    let _guard = serial();
+    for own_progress in [false, true] {
+        let mut rig = TestRig::new();
+        let (file, ctx, app) = rig.alloc_user_context(55, HW_IP_GFX);
+        let (_, _, other) = rig.alloc_user_context(56, HW_IP_GFX);
+        let wb = rig.fence_vram_offset(RING_GFX0);
+        for pass in 1..=3 {
+            rig.ops.clock_ms += 2_000;
+            let (slot, hw_seq) = rig.submit_user_job(app, RING_GFX0, rig.ops.clock_ms);
+            let source = ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity: app, is_kernel: false };
+            reset_gfx(&mut rig, source);
+            assert_eq!(rig.contexts.query(file, ctx).unwrap().1, pass);
+            if pass == 3 || (pass == 2 && !own_progress) {
+                assert_eq!(rig.contexts.check_submit(file, ctx), Err(Error::Canceled));
+                break;
+            }
+            assert_eq!(rig.contexts.check_submit(file, ctx), Ok(()));
+            let client = if own_progress { app } else { other };
+            let (_, seq) = rig.submit_user_job(client, RING_GFX0, rig.ops.clock_ms);
+            write_vram32(&mut rig.hw, wb, seq).unwrap();
+            rig.submit.gfx[0].fence.signaled(&mut rig.hw, seq).unwrap();
+            assert_eq!(rig.sched.retire(&rig.submit, &mut rig.objects, &mut |_| {}), 1);
+            // Model a separate client timing out on the same graphics ring,
+            // as happened between the two application timeouts.
+            let (slot, hw_seq) = rig.submit_user_job(other, RING_GFX0, rig.ops.clock_ms);
+            let source = ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity: other, is_kernel: false };
+            reset_gfx(&mut rig, source);
+        }
+    }
 }
 
 #[test]

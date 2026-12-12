@@ -133,6 +133,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let had = record.pages.is_some();
         let gem = record.gem.as_ref().map(GemObject::handle);
 
+        self.wait_mapped_vms(fences, id)?;
         match (had, fresh.is_some()) {
             (false, true) => self.gtt.charge(count)?,
             (true, false) => self.gtt.uncharge(count),
@@ -146,7 +147,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         record.domain = if fresh.is_some() { Domain::Gtt } else { Domain::None };
         let old = core::mem::replace(&mut record.pages, fresh);
         record.moves += 1;
-        let result = self.remap_bo(bridge, fences, id);
+        let result = self.remap_bo(bridge, id);
         drop(old);
         result
     }

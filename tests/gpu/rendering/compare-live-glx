@@ -27,6 +27,12 @@ exec > >(tee "$report") 2>&1
 echo "Report $report"
 echo "PCI $addr | driver $driver | kernel $(uname -r) | session ${XDG_SESSION_TYPE:-unknown} | boot $(cat /proc/sys/kernel/random/boot_id)"
 echo "Loaded module srcversion: $(cat "$card/driver/module/srcversion" 2>/dev/null || echo unknown)"
+# Rust-only changes can share a modpost srcversion. Read the loaded
+# module's GNU note, even when DKMS has since replaced the file on disk.
+note="$card/driver/module/notes/.note.gnu.build-id"
+if [[ -r $note ]]; then
+    echo "Loaded module build ID: $(od -An -tx1 -j16 -v "$note" | tr -d '[:space:]')"
+fi
 for node in /sys/class/drm/card[0-9]*; do
     [[ ${node##*/} =~ ^card[0-9]+$ ]] || continue
     echo "${node##*/}: $(basename "$(readlink -f "$node/device")") $(basename "$(readlink -f "$node/device/driver")")"
@@ -35,6 +41,13 @@ journalctl -b --no-pager -o cat _COMM=gnome-shell --grep='selected primary|selec
 for status in /sys/class/drm/card?-*/status; do
     if [[ $(<"$status") == connected ]]; then echo "Connected: $status"; fi
 done
+# A second gears window, a stress probe or a compiler can dominate the result.
+if command -v pgrep >/dev/null; then
+    if busy=$(pgrep -x 'glxgears|vkcube|vram_hog|gl_paths|glx-lifetime|rustc|cc1|cc1plus'); then
+        echo "Background activity detected. Repeat when idle before comparing FPS."
+        ps -p "$(paste -sd, <<< "$busy")" -o pid,comm,etime || true
+    fi
+fi
 glxinfo -B > "$tmp/info"
 grep -E 'direct rendering:|Accelerated:|OpenGL renderer string:|OpenGL core profile version string:' "$tmp/info"
 grep -q 'OpenGL renderer string:.*7900 XTX' "$tmp/info" || { echo "Expected a 7900 XTX renderer."; exit 1; }
@@ -45,7 +58,7 @@ if [[ $rc != 124 ]] || [[ $(grep -c ' FPS$' "$tmp/gears") -lt 4 ]]; then
     echo "Incomplete run (exit $rc). Keep the gears window visible on the same workspace and rerun."
     exit 1
 fi
-awk '/ FPS$/{if (++n>1) total += $(NF-1)} END {printf "Mean %.1f FPS over %d five-second intervals after warm-up\n", total/(n-1), n-1}' "$tmp/gears"
+awk '/ FPS$/{if (++n>1) total += $(NF-1)} END {printf "Windowed mean %.1f FPS over %d five-second intervals after warm-up\n", total/(n-1), n-1}' "$tmp/gears"
 if command -v strace >/dev/null; then
     rc=0
     timeout 3s strace -qq -f -T -e trace=ioctl -o "$tmp/ioctl" glxgears -geometry 300x300 > "$tmp/traced-gears" 2>&1 || rc=$?
@@ -67,7 +80,7 @@ if [[ ${1:-} == --pacing ]]; then
     for mode in swap 1 4; do
         case $mode in
             swap) echo "Windowed gears, normal presentation" ;;
-            *) echo "Render only, up to $mode frames in flight" ;;
+            *) echo "Render only, up to $mode frames in flight (no window presentation)" ;;
         esac
         rc=0
         timeout 17s env LD_PRELOAD="$tmp/pacing.so" SLATE_GLX_PACING="$mode" \

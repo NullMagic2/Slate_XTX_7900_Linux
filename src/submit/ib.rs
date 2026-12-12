@@ -209,9 +209,40 @@ impl JobDesc {
     }
 }
 
+/// Ring-local command boundaries and fence targets, independent of client
+/// mappings. A zero target is valid when the hardware sequence wraps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatchTrace {
+    pub start_dw: u32,
+    pub end_dw: u32,
+    pub pipeline_wait: Option<u32>,
+    pub flush_fence: Option<u32>,
+    pub context_switch: bool,
+    pub dependency: bool,
+}
+
+impl DispatchTrace {
+    pub const EMPTY: Self = Self {
+        start_dw: 0,
+        end_dw: 0,
+        pipeline_wait: None,
+        flush_fence: None,
+        context_switch: false,
+        dependency: false,
+    };
+}
+
 /// amdgpu_ib_schedule: VM flush, pipeline sync, HDP flush, context control, the IBs,
 /// a user fence if asked and the job fence with an interrupt. Returns the fence seq.
 pub fn schedule(hw: &mut (impl Hardware + GpuMemory), ring: &mut Ring, job: &JobDesc) -> Result<u32> {
+    schedule_traced(hw, ring, job).map(|(seq, _)| seq)
+}
+
+pub(super) fn schedule_traced(
+    hw: &mut (impl Hardware + GpuMemory),
+    ring: &mut Ring,
+    job: &JobDesc,
+) -> Result<(u32, DispatchTrace)> {
     if job.num_ibs == 0 || job.num_ibs > MAX_IBS {
         return Err(Error::InvalidArgument);
     }
@@ -223,9 +254,14 @@ pub fn schedule(hw: &mut (impl Hardware + GpuMemory), ring: &mut Ring, job: &Job
     ring.alloc(funcs.emit_frame_size + job.num_ibs as u32 * funcs.emit_ib_size)?;
 
     let need_ctx_switch = ring.current_ctx != job.fence_context;
-    let mut need_pipe_sync =
-        funcs.emit_pipeline_sync.is_some() && (job.explicit_sync || need_ctx_switch || job.vm_flush.is_some());
+    let need_pipe_sync = job.explicit_sync || need_ctx_switch || job.vm_flush.is_some();
 
+    let mut trace = DispatchTrace {
+        start_dw: ring.wptr as u32 & ring.buf_mask,
+        context_switch: need_ctx_switch,
+        dependency: job.explicit_sync,
+        ..DispatchTrace::EMPTY
+    };
     let first_flags = job.ibs[0].flags;
     if first_flags & IB_FLAG_EMIT_MEM_SYNC != 0 {
         if let Some(sync) = funcs.emit_mem_sync {
@@ -237,22 +273,16 @@ pub fn schedule(hw: &mut (impl Hardware + GpuMemory), ring: &mut Ring, job: &Job
         start(ring);
     }
 
-    // amdgpu_vm_flush: sync first, flush the VMID, then a fence for the flush.
-    if let (Some(pd), Some(flush)) = (job.vm_flush, funcs.emit_vm_flush) {
-        if need_pipe_sync {
-            if let Some(sync) = funcs.emit_pipeline_sync {
-                sync(ring);
-            }
-            need_pipe_sync = false;
-        }
-        flush(ring, job.vmid, pd);
-        ring.emit_fence_polling();
-    }
-
+    // Synchronize once before any VMID change, then fence the flush.
     if need_pipe_sync {
         if let Some(sync) = funcs.emit_pipeline_sync {
+            trace.pipeline_wait = Some(ring.fence.sync_seq());
             sync(ring);
         }
+    }
+    if let (Some(pd), Some(flush)) = (job.vm_flush, funcs.emit_vm_flush) {
+        flush(ring, job.vmid, pd);
+        trace.flush_fence = Some(ring.emit_fence_polling());
     }
 
     if let Some(flush) = funcs.emit_hdp_flush {
@@ -302,7 +332,8 @@ pub fn schedule(hw: &mut (impl Hardware + GpuMemory), ring: &mut Ring, job: &Job
     }
     ring.current_ctx = job.fence_context;
     ring.commit(hw)?;
-    Ok(seq)
+    trace.end_dw = ring.wptr as u32 & ring.buf_mask;
+    Ok((seq, trace))
 }
 
 /// The test IB of a ring: WRITE_DATA on the CP, a linear write padded to 8 on SDMA.

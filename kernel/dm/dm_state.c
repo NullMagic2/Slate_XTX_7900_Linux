@@ -19,6 +19,8 @@
 #include <drm/drm_vblank.h>
 
 #include "dm.h"
+#include "inc/core_types.h"
+#include "inc/hw/timing_generator.h"
 
 struct drm_atomic_state *slate_dm_atomic_state_alloc(struct drm_device *drm)
 {
@@ -156,14 +158,29 @@ static void slate_dm_crtc_disable_vblank(struct drm_crtc *crtc)
 void slate_dm_set_irq_stream(struct slate_dm_crtc *crtc, struct dc_stream_state *stream)
 {
     struct dc_stream_state *old;
+    struct timing_generator *tg = NULL;
     unsigned long flags;
 
-    if (stream)
+    if (stream) {
+        struct resource_pool *pool = crtc->dm->dc->res_pool;
+        unsigned int i;
+
+        /* The timing generator lives until DC teardown. Cache it under
+         * dc_lock so timer/IRQ reads never walk a changing dc->current_state.
+         * Fused-off pipes can make the pool index differ from the OTG ID. */
+        for (i = 0; i < pool->timing_generator_count; i++) {
+            if (pool->timing_generators[i]->inst == crtc->otg_inst) {
+                tg = pool->timing_generators[i];
+                break;
+            }
+        }
         dc_stream_retain(stream);
+    }
 
     spin_lock_irqsave(&crtc->stream_lock, flags);
     old = crtc->irq_stream;
     crtc->irq_stream = stream;
+    crtc->irq_tg = tg;
     spin_unlock_irqrestore(&crtc->stream_lock, flags);
 
     if (old)
@@ -173,12 +190,32 @@ void slate_dm_set_irq_stream(struct slate_dm_crtc *crtc, struct dc_stream_state 
 static u32 slate_dm_crtc_get_vblank_counter(struct drm_crtc *base)
 {
     struct slate_dm_crtc *crtc = to_slate_crtc(base);
+    struct timing_generator *tg;
     unsigned long flags;
     u32 count = 0;
 
     spin_lock_irqsave(&crtc->stream_lock, flags);
-    if (crtc->irq_stream)
-        count = dc_stream_get_vblank_counter(crtc->irq_stream);
+    tg = crtc->irq_tg;
+    if (tg) {
+        u32 start, end, x, y;
+        int tries = 3;
+
+        /* Like amdgpu_get_vblank_counter_kms, count from blank start.
+         * DCN increments at VSYNC (line zero), a few lines later. Retry
+         * a sample crossing VSYNC, bounded because IRQs are disabled. */
+        dc_exit_ips_for_hw_access(crtc->dm->dc);
+        count = tg->funcs->get_frame_count(tg);
+        while (tries--) {
+            u32 previous = count;
+
+            tg->funcs->get_scanoutpos(tg, &start, &end, &x, &y);
+            count = tg->funcs->get_frame_count(tg);
+            if (count == previous) {
+                count = slate_xtx_rust_vblank_count(count, y, start, SLATE_DM_FRAME_MASK);
+                break;
+            }
+        }
+    }
     spin_unlock_irqrestore(&crtc->stream_lock, flags);
 
     return count;

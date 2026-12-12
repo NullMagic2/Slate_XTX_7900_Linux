@@ -45,6 +45,7 @@
 
 /* DCN 3.2 on Navi 31: four OTGs and pipes, up to six DIG links. */
 #define SLATE_DM_MAX_CRTCS 4
+#define SLATE_DM_FRAME_MASK 0x00ffffffu
 #define SLATE_DM_MAX_LINKS 6
 
 /* Overlay planes offered for MPO; DCN 3.2 reports two (dc->caps.max_slave_planes). */
@@ -66,6 +67,8 @@ struct drm_audio_component;
 
 struct slate_dm_crtc {
     struct drm_crtc base;
+    /* Last committed mode, stable under dc_lock across reset and replay. */
+    struct drm_display_mode replay_mode;
     struct slate_dm *dm;
     /* Timing generator assigned by DC, or -1 while the CRTC is off. */
     int otg_inst;
@@ -78,6 +81,7 @@ struct slate_dm_crtc {
     struct mod_vrr_params vrr_params;
     struct mod_freesync_config freesync_config;
     struct dc_stream_state *irq_stream;
+    struct timing_generator *irq_tg;
 };
 
 struct slate_dm_crtc_state {

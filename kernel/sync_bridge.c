@@ -163,7 +163,7 @@ s32 slate_xtx_bridge_fence_error(u64 fence)
 }
 
 /* Returns 1 when signalled, 0 on timeout, or a negative errno such as -ERESTARTSYS. */
-int slate_xtx_bridge_fence_wait(u64 fence, u64 timeout_ns)
+int slate_xtx_bridge_fence_wait(u64 fence, u64 timeout_ns, u32 interruptible)
 {
     long timeout;
     long result;
@@ -176,7 +176,7 @@ int slate_xtx_bridge_fence_wait(u64 fence, u64 timeout_ns)
             timeout = 1;
     }
 
-    result = dma_fence_wait_timeout(slate_xtx_fence(fence), true, timeout);
+    result = dma_fence_wait_timeout(slate_xtx_fence(fence), interruptible != 0, timeout);
     if (result < 0)
         return (int)result;
 

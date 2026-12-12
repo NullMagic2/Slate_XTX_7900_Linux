@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use slate_xtx::device::probe::{service_jobs, with_submission};
 use slate_xtx::error::{Error, Result};
 use slate_xtx::memory::bo::BoId;
-use slate_xtx::memory::fences::FenceOps;
+use slate_xtx::memory::fences::{FenceOps, MemoryWait};
 use slate_xtx::memory::manager::ReserveEntry;
 use slate_xtx::owners::{OwnerKind, ReleaseFn};
 use slate_xtx::submit::bo_list::{self, BoListEntry, BoLists, ListHeader, BO_LIST_ARG_BYTES, MAX_LISTS};
@@ -64,7 +64,10 @@ fn release(kind: OwnerKind, handle: u64) {
 }
 
 /// SyncBridge with one bridge call per method.
-pub struct KernelSync;
+pub enum KernelSync {
+    Client,
+    MemoryTransfer,
+}
 
 impl SyncBridge for KernelSync {
     fn syncobj_fence(&mut self, drm_file: u64, handle: u32, point: u64, flags: u32) -> Result<u64> {
@@ -108,7 +111,7 @@ impl SyncBridge for KernelSync {
 
     fn fence_wait(&mut self, fence: u64, timeout_ns: u64) -> Result<bool> {
         // SAFETY: fence is a live reference; process context may sleep.
-        let result = unsafe { slate_xtx_bridge_fence_wait(fence, timeout_ns) };
+        let result = unsafe { slate_xtx_bridge_fence_wait(fence, timeout_ns, matches!(self, Self::Client) as u32) };
         status(result)?;
         Ok(result > 0)
     }
@@ -166,15 +169,41 @@ fn poll_device(index: usize) {
 }
 
 /// A held reference to the dma_fence of a device fence; None once it signalled.
-fn hold_device_fence(index: usize, fence: &FenceRef) -> Option<FenceHold> {
-    with_device(index, |_, device| cs::hold_fence(&mut KernelSync, &device.sched, Some(*fence)).ok().flatten())
-        .flatten()
+fn hold_device_fence(index: usize, fence: &FenceRef) -> Result<Option<FenceHold>> {
+    with_device(index, |_, device| cs::hold_fence(&mut KernelSync::Client, &device.sched, Some(*fence)))
+        .ok_or(Error::NoDevice)?
 }
 
-/// The fence operations memory uses (GEM_WAIT_IDLE, moves, unmaps): job fences of the
-/// device's scheduler. Called with the memory lock held, never the device lock.
+pub(crate) static MEMORY_WAIT: [MemoryWait; MAX_DEVICES] = [const { MemoryWait::idle() }; MAX_DEVICES];
+
+/// GEM_WAIT_IDLE and gathered user-queue waits have already unlocked memory.
 pub struct JobFences {
-    pub index: usize,
+    index: usize,
+    memory_locked: bool,
+}
+
+impl JobFences {
+    pub fn locked(index: usize) -> Self {
+        Self { index, memory_locked: true }
+    }
+
+    pub fn unlocked(index: usize) -> Self {
+        Self { index, memory_locked: false }
+    }
+
+    fn waiting<T>(&self, fence: &FenceRef, wait: impl FnOnce() -> T) -> T {
+        if !self.memory_locked {
+            return wait();
+        }
+        // SAFETY: reads the current task's tgid.
+        let pid = unsafe { slate_xtx_bridge_current_tgid() };
+        MEMORY_WAIT[self.index].during(pid, *fence, wait)
+    }
+
+    fn wait_user_queue(&self, fence: &FenceRef, timeout_ms: u64) -> Option<Result<()>> {
+        let driver = slate_xtx::userq::fence::FenceDrivers::driver_of(fence)?;
+        Some(self.waiting(fence, || crate::userq::wait_user_fence(self.index, driver, fence.seqno(), timeout_ms)))
+    }
 }
 
 impl FenceOps for JobFences {
@@ -182,29 +211,39 @@ impl FenceOps for JobFences {
         if let Some(signaled) = crate::userq::fence_signaled(self.index, fence) {
             return signaled;
         }
-        with_device(self.index, |_, device| device.sched.is_signaled(fence)).unwrap_or(true)
+        with_device(self.index, |_, device| device.sched.is_signaled(fence)).unwrap_or(false)
     }
 
     fn wait(&mut self, fence: &FenceRef, timeout_ms: u64) -> Result<()> {
-        if let Some(result) = crate::userq::fence_wait(self.index, fence, timeout_ms) {
+        if let Some(result) = self.wait_user_queue(fence, timeout_ms) {
             return result;
         }
-        let hold = hold_device_fence(self.index, fence);
-        let mut sync = KernelSync;
+        let Some(hold) = hold_device_fence(self.index, fence)? else { return Ok(()) };
+        let kernel_job = Scheduler::fence_entity(fence).is_some_and(|entity| entity < FIRST_CONTEXT_ENTITY);
+        // The transfer window and destination can be reused as soon as this
+        // wait returns. A client signal cannot cancel an issued SDMA copy.
+        // Preserve the existing deadline and polling for a stalled engine.
+        let mut sync = if kernel_job && self.memory_locked && timeout_ms != u64::MAX {
+            KernelSync::MemoryTransfer
+        } else {
+            KernelSync::Client
+        };
         let deadline = match timeout_ms {
             u64::MAX => None,
             ms => Some(sync.now_ns().saturating_add(ms.saturating_mul(NS_PER_MS))),
         };
         let index = self.index;
-        let holds = [hold];
-        let outcome = cs::wait_holds(&mut sync, &holds, true, deadline, &mut || poll_device(index))?;
+        let holds = [Some(hold)];
+        let outcome = self.waiting(fence, || {
+            cs::wait_holds(&mut sync, &holds, true, deadline, &mut || poll_device(index))
+        })?;
 
         if !outcome.signaled {
             return Err(Error::TimedOut);
         }
         // Failed memory-manager copies cannot count as completed moves. A
         // wait for another client's buffer only needs that client to be done.
-        if Scheduler::fence_entity(fence).is_some_and(|entity| entity < FIRST_CONTEXT_ENTITY) {
+        if kernel_job {
             cs::fence_status(&mut sync, &holds[0])?;
         }
         Ok(())
@@ -485,7 +524,7 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
     let mut deps = KernelSlice::<CsDep>::new(MAX_CS_DEPS)?;
     let mut bufs = CsBuffers { ibs: &mut ibs, deps: &mut deps, post, foreign, staged: &mut [] };
     let mut user = KernelUser;
-    let mut sync = KernelSync;
+    let mut sync = KernelSync::Client;
 
     let mut parsed = cs::parse(&mut user, &mut sync, drm_file, cookie, arg, &mut bufs)?;
 
@@ -633,7 +672,7 @@ fn plan_and_push(
     // User-queue fences on the buffers are no scheduler dependency: CS waits for them on
     // the CPU first (amdgpu_sync_resv would add them as foreign fences).
     for fence in prepared.implicit.iter().flatten() {
-        if let Some(result) = crate::userq::fence_wait(index, fence, u64::MAX) {
+        if let Some(result) = fences.wait_user_queue(fence, u64::MAX) {
             result?;
         }
     }
@@ -655,7 +694,7 @@ fn plan_and_push(
             let hold = if parsed.num_post == 0 {
                 None
             } else {
-                submitted.leader_dma.map(|dma| FenceHold::get(&mut KernelSync, dma)).transpose()?
+                submitted.leader_dma.map(|dma| FenceHold::get(&mut KernelSync::Client, dma)).transpose()?
             };
             Ok::<_, Error>((submitted, hold))
         })??;
@@ -746,7 +785,7 @@ fn hold_ctx_fence(index: usize, file: u32, fence: cs::UserFence) -> Result<Optio
         let mut objects = KernelObjects { pdev: bridge.pdev, release: crate::release };
         let (ctx_id, engine, seq) = fence;
         let found = device.contexts.fence(&mut device.sched, &mut objects, file, ctx_id, engine, seq)?;
-        cs::hold_fence(&mut KernelSync, &device.sched, found)
+        cs::hold_fence(&mut KernelSync::Client, &device.sched, found)
     })
     .ok_or(Error::NoDevice)?
 }
@@ -756,7 +795,7 @@ fn wait_cs_ioctl(index: usize, file: u32, arg: &mut [u8]) -> Result<()> {
     let hold = hold_ctx_fence(index, file, (ctx_id, engine, handle))?;
     let holds = [hold];
 
-    let mut sync = KernelSync;
+    let mut sync = KernelSync::Client;
     let outcome = cs::wait_holds(&mut sync, &holds, true, cs::deadline(timeout), &mut || poll_device(index))?;
     if outcome.signaled {
         cs::fence_status(&mut sync, &holds[0])?;
@@ -783,7 +822,7 @@ fn wait_fences_ioctl(index: usize, file: u32, arg: &mut [u8]) -> Result<()> {
         *hold = hold_ctx_fence(index, file, *fence)?;
     }
 
-    let mut sync = KernelSync;
+    let mut sync = KernelSync::Client;
     let outcome = cs::wait_holds(&mut sync, &holds, wait_all, cs::deadline(timeout), &mut || poll_device(index))?;
 
     cs::write_wait_fences(arg, &outcome);
@@ -796,7 +835,7 @@ fn wait_fences_ioctl(index: usize, file: u32, arg: &mut [u8]) -> Result<()> {
 
 fn fence_to_handle_ioctl(index: usize, file: u32, drm_file: u64, arg: &mut [u8]) -> Result<()> {
     let (fence, what) = cs::decode_fence_to_handle(arg)?;
-    let mut sync = KernelSync;
+    let mut sync = KernelSync::Client;
 
     let hold = match hold_ctx_fence(index, file, fence)? {
         Some(hold) => hold,

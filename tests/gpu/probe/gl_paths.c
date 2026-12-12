@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static double now_ms(void) {
     struct timespec t;
@@ -39,21 +40,25 @@ int main(int argc, char **argv) {
     int fd = open(argc > 1 ? argv[1] : "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     if (fd < 0) { perror("open render node"); return 1; }
     struct gbm_device *gbm = gbm_create_device(fd);
+    if (!gbm) { close(fd); return 1; }
+    int status = 1;
     EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, NULL);
-    if (!eglInitialize(dpy, NULL, NULL)) { fprintf(stderr, "eglInitialize failed\n"); return 1; }
-    eglBindAPI(EGL_OPENGL_ES_API);
+    if (!eglInitialize(dpy, NULL, NULL)) { fprintf(stderr, "eglInitialize failed\n"); goto finish_gbm; }
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) goto finish_egl;
     EGLint cfg_attr[] = { EGL_SURFACE_TYPE, 0, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE };
     EGLConfig cfg; EGLint n = 0;
-    eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n);
+    if (!eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n)) goto finish_egl;
     EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
     EGLContext ctx = eglCreateContext(dpy, n ? cfg : EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attr);
-    if (!eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) { fprintf(stderr, "eglMakeCurrent failed\n"); return 1; }
+    if (ctx == EGL_NO_CONTEXT) goto finish_egl;
+    if (!eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) { fprintf(stderr, "eglMakeCurrent failed\n"); goto finish_ctx; }
     printf("renderer %s\n", glGetString(GL_RENDERER));
 
     enum { W = 3840, H = 2160, N = 40 };
     static double s[4096];
     size_t bytes = (size_t)W * H * 4;
     unsigned char *pixels = malloc(bytes), *back = malloc(bytes);
+    if (!pixels || !back) goto finish_buffers;
     memset(pixels, 0x5a, bytes);
 
     GLuint tex, fbo;
@@ -63,6 +68,7 @@ int main(int argc, char **argv) {
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) goto finish_gl;
     glViewport(0, 0, W, H);
 
     // A compositor uploading a client's shared-memory buffer, then waiting for the GPU.
@@ -93,7 +99,11 @@ int main(int argc, char **argv) {
         glBufferData(GL_PIXEL_UNPACK_BUFFER, BUF, NULL, GL_STREAM_DRAW);
         void *p = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, BUF, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
         if (p) memcpy(p, pixels, BUF);
-        glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER); glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); glDeleteBuffers(1, &b);
+        if (!p || !glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)) {
+            glDeleteBuffers(1, &b);
+            goto finish_gl;
+        }
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); glDeleteBuffers(1, &b);
     });
     glFinish();
     printf("buffer_churn_8m %.2f ms\n", median(s, 300));
@@ -106,5 +116,21 @@ int main(int argc, char **argv) {
     });
     glFinish();
     printf("texture_churn_1k %.1f us\n", median(s, 500) * 1e3);
-    return 0;
+    status = glGetError() != GL_NO_ERROR;
+finish_gl:
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+finish_buffers:
+    free(back);
+    free(pixels);
+    if (!eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) status = 1;
+finish_ctx:
+    if (!eglDestroyContext(dpy, ctx)) status = 1;
+finish_egl:
+    if (!eglTerminate(dpy)) status = 1;
+finish_gbm:
+    eglReleaseThread();
+    gbm_device_destroy(gbm);
+    close(fd);
+    return status;
 }

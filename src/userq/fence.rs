@@ -207,7 +207,9 @@ impl FenceDrivers {
     pub fn is_signaled<M: GpuMemory + ?Sized>(&self, mem: &mut M, driver: u16, seqno: u64) -> bool {
         match self.read(mem, driver) {
             Ok(value) => value >= seqno,
-            Err(_) => true,
+            // A transient writeback error provides no completion evidence.
+            // A canceled or retired fence no longer has a pending handle.
+            Err(_) => self.pending_handle(driver, seqno).is_none(),
         }
     }
 

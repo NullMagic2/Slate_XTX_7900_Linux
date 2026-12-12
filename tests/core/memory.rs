@@ -718,6 +718,109 @@ fn clear_splits_mappings_and_replace_remaps() {
 }
 
 #[test]
+fn moving_a_buffer_cannot_recycle_backing_while_a_vm_only_fence_is_stuck() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (bo, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM | DOMAIN_GTT, 0)).unwrap();
+    let va = 0x40_0000;
+    map(&mut manager, &mut bridge, &mut fences, file, bo, (va, 0, PAGE)).unwrap();
+    let root = manager.vm(file).unwrap().root_physical;
+    let pte = bridge.walk(root, va >> 12).unwrap();
+    let sequence = manager.vm(file).unwrap().tlb_sequence;
+
+    // A VM fence can cover buffers absent from the explicit object list.
+    let reservation = manager.reserve(&[]).unwrap();
+    manager.attach_fence(&mut fences, &reservation, &[], file, &FenceRef::new(2, 7)).unwrap();
+    manager.release(reservation);
+    fences.hung.push(2);
+    assert_eq!(manager.move_to(&mut bridge, &mut fences, bo, Domain::Gtt), Err(Error::TimedOut));
+    assert_eq!(manager.bo_ref(bo).unwrap().placement().domain, Domain::Vram);
+    assert_eq!(bridge.walk(root, va >> 12), Some(pte));
+    assert_eq!(manager.vm(file).unwrap().tlb_sequence, sequence);
+    fences.hung.clear();
+    manager.move_to(&mut bridge, &mut fences, bo, Domain::Gtt).unwrap();
+    assert_eq!(fences.completed.get(&2), Some(&7));
+    assert_eq!(manager.check_vm_entries(&mut bridge, file, va), Ok(true));
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn release_keeps_vm_only_backing_until_the_fence_completes() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (id, handle) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    let va = 0x40_0000;
+    map(&mut manager, &mut bridge, &mut fences, file, id, (va, 0, PAGE)).unwrap();
+    let root = manager.vm(file).unwrap().root_physical;
+    let pte = bridge.walk(root, va >> 12).unwrap();
+    let used = manager.vram().used_pages();
+    let reservation = manager.reserve(&[]).unwrap();
+    manager.attach_fence(&mut fences, &reservation, &[], file, &FenceRef::new(2, 7)).unwrap();
+    manager.release(reservation);
+    fences.hung.push(2);
+    manager.gem_closed(&mut bridge, &mut fences, file, id);
+    bridge.drop_handle(DRM_FILE, handle).unwrap();
+    manager.gem_released(&mut bridge, &mut fences, id);
+    assert_eq!(manager.stats().released_bos, 1);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0);
+    assert_eq!(manager.vram().used_pages(), used);
+    assert_eq!(bridge.walk(root, va >> 12), Some(pte));
+    fences.completed.insert(2, 7);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert_eq!(manager.stats().mappings, 0);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0);
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn close_keeps_a_busy_vm_until_retirement_and_defers_slot_reuse() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (id, handle) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    map(&mut manager, &mut bridge, &mut fences, file, id, (0x40_0000, 0, PAGE)).unwrap();
+    let used = manager.vram().used_pages();
+    let reservation = manager.reserve(&[]).unwrap();
+    manager.attach_fence(&mut fences, &reservation, &[], file, &FenceRef::new(2, 7)).unwrap();
+    manager.release(reservation);
+    fences.hung.push(2);
+    manager.file_close(&mut bridge, &mut fences, file);
+    assert_eq!(manager.drm_file(file), Err(Error::NoEntry));
+    assert_eq!(manager.vram().used_pages(), used);
+    let other = manager.file_open(&mut bridge, DRM_FILE + 1).unwrap();
+    assert_ne!(file, other);
+    bridge.drop_handle(DRM_FILE, handle).unwrap();
+    manager.gem_released(&mut bridge, &mut fences, id);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0);
+    assert_eq!(manager.stats().mappings, 1);
+    fences.completed.insert(2, 7);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert_eq!(manager.stats().mappings, 0);
+    let next = manager.file_open(&mut bridge, DRM_FILE + 2).unwrap();
+    assert_eq!(next, file);
+    manager.file_close(&mut bridge, &mut fences, next);
+    manager.file_close(&mut bridge, &mut fences, other);
+    assert_eq!(manager.stats().directories, 0);
+}
+
+#[test]
+fn release_retries_a_failed_translation_flush_before_freeing_backing() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (id, handle) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    map(&mut manager, &mut bridge, &mut fences, file, id, (0x40_0000, 0, PAGE)).unwrap();
+    bridge.fail_flush = true;
+    bridge.drop_handle(DRM_FILE, handle).unwrap();
+    manager.gem_released(&mut bridge, &mut fences, id);
+    assert_eq!(manager.stats().released_bos, 1);
+    assert!(!manager.vm(file).unwrap().valid);
+    assert_eq!(manager.stats().mappings, 1);
+    bridge.fail_flush = false;
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert_eq!(manager.stats().mappings, 0);
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
 fn moving_a_mapped_buffer_rewrites_its_ptes() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences, file) = setup();
@@ -1470,6 +1573,29 @@ fn with_a_copy_engine_clears_and_moves_run_on_it_and_vram_needs_no_visibility() 
     let offset = manager.bo_ref(id).unwrap().placement().offset as usize;
     assert_eq!(bridge.vram[offset + 5], 0x42);
 
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn promotion_after_eviction_copies_without_a_redundant_clear() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let size = 16 * MIB;
+    for _ in 0..3 {
+        manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM, 0)).unwrap();
+    }
+    let (id, _) = manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_GTT, 0)).unwrap();
+    let pages = *bridge.pages.keys().max().unwrap();
+    bridge.pages.get_mut(&pages).unwrap().bytes[9] = 0xa5;
+    bridge.engine = true;
+    manager.move_to(&mut bridge, &mut fences, id, Domain::Vram).unwrap();
+    assert_eq!(manager.evictions(), 1);
+    let offset = manager.bo_ref(id).unwrap().placement().offset as usize;
+    assert_eq!(bridge.vram[offset + 9], 0xa5);
+    assert_eq!(bridge.engine_fills, 0, "the incoming copy overwrites the whole destination");
+
+    manager.create(&mut bridge, &mut fences, file, &request(size, DOMAIN_VRAM, 0)).unwrap();
+    assert_eq!(bridge.engine_fills, 1, "a fresh allocation after eviction still needs its clear");
     manager.file_close(&mut bridge, &mut fences, file);
 }
 

@@ -11,6 +11,54 @@
 /// DCN 3.2 drives at most four streams at once on Navi 31 (four OTGs in use).
 pub const MAX_OUTPUTS: usize = 4;
 
+/// DCN counts from VSYNC, while DRM counts from the start of blanking.
+/// Only adjust a sample whose counter stayed stable across the position read.
+pub fn vblank_count(count: u32, line: u32, blank_start: u32, mask: u32) -> u32 {
+    let advance = blank_start != 0 && line >= blank_start;
+    count.wrapping_add(u32::from(advance)) & mask
+}
+
+/// DRM uses negative lines during blanking. FreeSync can extend blanking
+/// beyond the nominal raster, where the remaining line count is unknown.
+pub fn scanout_line(line: u32, start: u32, end: u32, total: u32) -> i32 {
+    let relative = if line < start { i64::from(line) } else { i64::from(line.min(total)) - i64::from(total) };
+    (relative - i64::from(end)) as i32
+}
+
+/// Validate every restored timing generator before enabling any output.
+/// DRM forgets its mode clock on vblank_off. Recalculate all timestamps
+/// from the committed modes before vblank_on samples the first counter.
+pub fn restart_vblank(
+    count: u32,
+    mut clock: impl FnMut(u32) -> Option<i32>,
+    mut recalculate: impl FnMut(u32),
+    mut enable: impl FnMut(u32),
+) -> bool {
+    if count > MAX_OUTPUTS as u32 {
+        return false;
+    }
+    let mut active = 0u32;
+    for index in 0..count {
+        if let Some(khz) = clock(index) {
+            if khz <= 0 {
+                return false;
+            }
+            active |= 1 << index;
+        }
+    }
+    for index in 0..count {
+        if active & (1 << index) != 0 {
+            recalculate(index);
+        }
+    }
+    for index in 0..count {
+        if active & (1 << index) != 0 {
+            enable(index);
+        }
+    }
+    true
+}
+
 /// One enabled stream's raster timing and adaptive-sync facts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OutputTiming {

@@ -72,7 +72,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 continue;
             }
 
-            if idle_only && !self.bos[slot].fences.is_idle(fences, Usage::Read) {
+            if idle_only && !self.idle_for_move(fences, slot) {
                 continue;
             }
 
@@ -162,13 +162,15 @@ impl<S: MemoryStorage> MemoryManager<S> {
     fn discard<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, id: BoId) -> Result<()> {
         self.record_mut(id)?.fences.wait(fences, Usage::Read, crate::memory::manager::MOVE_IDLE_WAIT_MS)?;
 
+        self.wait_mapped_vms(fences, id)?;
+
         if let Some(gem) = self.record(id)?.gem.as_ref() {
             bridge.gem_unmap_cpu(gem.handle());
         }
 
         self.free_backing(bridge, id);
         self.record_mut(id)?.moves += 1;
-        self.remap_bo(bridge, fences, id)
+        self.remap_bo(bridge, id)
     }
 
     /// True when a VM mapping the buffer, or its VM_ALWAYS_VALID owner, belongs to a file

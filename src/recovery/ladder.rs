@@ -469,9 +469,14 @@ where
         ResetSource::JobTimeout { ring: RING_GFX0, slot, entity, hw_seq, is_kernel: false }
             if sched.clean_gfx_timeout(slot, entity, hw_seq) =>
         {
-            // Only the compositor may earn an early retry through completed frames.
-            let desktop_progress = guilty_pid != 0 && ops.display_owner() == Some(guilty_pid) && sched.gfx_progress(entity);
-            contexts.can_resume_gfx(entity, start_ms, desktop_progress).then_some(entity)
+            let desktop = guilty_pid != 0 && ops.display_owner() == Some(guilty_pid);
+            let jobs = sched.successful_jobs(entity);
+            let resume = contexts.can_resume_gfx(entity, start_ms, jobs, desktop);
+            ops.trace(format_args!(
+                "GFX entity={} completed_since_open_or_reset={} desktop={} eligible={}",
+                entity, jobs, desktop, resume
+            ));
+            resume.then_some(entity)
         }
         _ => None,
     };

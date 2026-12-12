@@ -93,7 +93,7 @@ static int drm_atomic_helper_resume(int drm,struct drm_atomic_state *s) {
 """ + irq[irq.index("void slate_dm_irq_resume("):irq.index("/* amdgpu_dm_hpd_init")] + \
     irq[irq.index("static struct slate_dm_crtc *slate_dm_crtc_at("):irq.index("/* dm_crtc_high_irq")] + \
     kms[kms.index("static void slate_dm_prepare_resume("):kms.index("/* The primary plane must")] + \
-    kms[kms.index("static bool slate_dm_bind_otg("):kms.index("static void slate_dm_cache_timing(")] + r"""
+    kms[kms.index("static bool slate_dm_bind_otg("):kms.index("/* After the streams stop")] + r"""
 int main(void) {
     struct link link={0};
     struct slate_dm_connector hdmi={&link,{DRM_MODE_CONNECTOR_HDMIA}};

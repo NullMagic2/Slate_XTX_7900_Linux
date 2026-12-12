@@ -5,8 +5,10 @@ import os
 import re
 import subprocess
 import tempfile
+import tomllib
 
 repo = Path(__file__).resolve().parents[2]
+version = tomllib.loads((repo / "Cargo.toml").read_text())["package"]["version"].removesuffix(".0")
 boot = repo / "packaging/boot"
 deb = repo / "packaging/debian"
 addr = "0000:03:00.0"
@@ -22,7 +24,7 @@ with tempfile.TemporaryDirectory() as work:
 
     def stage(src, name):
         # All mutable absolute paths go into the fixture. Stub privileged programs too.
-        text = src.read_text().replace("@VERSION@", "0.4")
+        text = src.read_text().replace("@VERSION@", version)
         text = re.sub(r"(?<![\w/])/(?:sys|etc|boot|run|var/lib|lib/modules|usr/lib|usr/src|proc)(?=/|\b)",
                       lambda m: work + m[0], text)
         return write(name, text, 0o755)
@@ -106,7 +108,12 @@ ln -s "$ROOT/sys/bus/pci/drivers/$1" "$ROOT/sys/bus/pci/devices/0000:03:00.0/dri
     size = write("size", "21474836480\n")
     run(detect, ok=False)
     size.write_text("25753026560\n")
+    calls = root / "calls"
+    calls.write_text("")
     assert "Reboot" in run(postinst, "configure", "previous-version")
+    steps = calls.read_text().splitlines()
+    for operation in ("build", "install"):
+        assert f"dkms {operation} --force -m slate-xtx-7900 -v {version} -k {os.uname().release}" in steps
     assert token in cfg.read_text() and driver.resolve().name == "slate_xtx_7900"
     vfio = root / "sys/bus/pci/drivers/vfio-pci"
     vfio.mkdir()

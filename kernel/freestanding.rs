@@ -116,6 +116,9 @@ extern "C" {
     fn slate_xtx_bridge_pci_location(pdev: u64, firmware_bus: *mut u32, slot: *mut u32, function: *mut u32) -> i32;
     pub(crate) fn slate_xtx_bridge_alloc_buffer(bytes: u64, handle: *mut u64) -> i32;
     pub(crate) fn slate_xtx_bridge_display_create(setup: *const DisplaySetup, handle: *mut u64) -> i32;
+    fn slate_xtx_bridge_replay_clock(handle: u64, index: u32) -> i32;
+    fn slate_xtx_bridge_replay_timing(handle: u64, index: u32);
+    fn slate_xtx_bridge_replay_enable(handle: u64, index: u32);
     fn slate_xtx_bridge_display_op(handle: u64, op: u32, argument: u64, result: *mut u64) -> i32;
     pub(crate) fn slate_xtx_bridge_display_release(kind: u32, handle: u64);
     pub(crate) fn slate_xtx_bridge_display_irq(handle: u64, src_id: u32, context: u32);
@@ -255,7 +258,7 @@ extern "C" {
     fn slate_xtx_bridge_fence_ref_put(fence: u64);
     fn slate_xtx_bridge_fence_is_signaled(fence: u64) -> u32;
     fn slate_xtx_bridge_fence_error(fence: u64) -> i32;
-    fn slate_xtx_bridge_fence_wait(fence: u64, timeout_ns: u64) -> i32;
+    fn slate_xtx_bridge_fence_wait(fence: u64, timeout_ns: u64, interruptible: u32) -> i32;
     fn slate_xtx_bridge_fence_info(fence: u64, context: *mut u64, seqno: *mut u64);
     fn slate_xtx_bridge_fence_unwrap(fence: u64, out: *mut u64, capacity: u32) -> u32;
     fn slate_xtx_bridge_userq_hang_arm(index: u32, delay_ms: u64);
@@ -2227,6 +2230,34 @@ pub extern "C" fn slate_xtx_rust_display_arena_hold(cookie: u64, arena: u32, kin
 #[no_mangle]
 pub extern "C" fn slate_xtx_rust_display_arena_end(cookie: u64, arena: u32) {
     display::display_arena_end(cookie, arena)
+}
+
+#[no_mangle]
+pub extern "C" fn slate_xtx_rust_vblank_count(count: u32, line: u32, start: u32, mask: u32) -> u32 {
+    slate_xtx::display::timing::vblank_count(count, line, start, mask)
+}
+
+#[no_mangle]
+pub extern "C" fn slate_xtx_rust_scanout_line(line: u32, start: u32, end: u32, total: u32) -> i32 {
+    slate_xtx::display::timing::scanout_line(line, start, end, total)
+}
+
+#[no_mangle]
+pub extern "C" fn slate_xtx_rust_restart_vblank(handle: u64, count: u32) -> i32 {
+    // SAFETY: the replay worker holds dc_lock and supplies its live display
+    // manager and CRTC count. Only bound outputs reach the last two calls.
+    let ready = unsafe {
+        slate_xtx::display::timing::restart_vblank(
+            count,
+            |index| match slate_xtx_bridge_replay_clock(handle, index) {
+                -1 => None,
+                clock => Some(clock),
+            },
+            |index| slate_xtx_bridge_replay_timing(handle, index),
+            |index| slate_xtx_bridge_replay_enable(handle, index),
+        )
+    };
+    if ready { 0 } else { Error::Io.to_errno() }
 }
 
 #[no_mangle]

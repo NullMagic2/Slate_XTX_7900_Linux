@@ -100,6 +100,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
         ClientId::from_raw(self.file(file)?.client).ok_or(Error::NoEntry)
     }
 
+    /// A deferred VM teardown may keep a ledger reference after the file
+    /// closed. Only open files keep the display owner's identity live.
+    pub fn closes_last_process_file(&self, file: FileId, key: u64) -> bool {
+        let Ok(id) = self.client_of(file) else { return false };
+        self.ledger.get(id).is_some_and(|client| client.key == key)
+            && !self.files.iter().enumerate().any(|(index, other)| {
+                index != file.index() && other.open && other.client == id.to_raw()
+            })
+    }
+
     /// A file took (on) or dropped DRM master: its client counts as desktop meanwhile.
     pub fn set_master(&mut self, file: FileId, on: bool) -> Result<()> {
         let client = self.client_of(file)?;
@@ -497,9 +507,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         if self.bos[slot].domain != Domain::Vram && self.bos[slot].preferred & DOMAIN_VRAM != 0 {
             self.bos[slot].evicted = true;
             self.bos[slot].restore_in_owner = charged;
-            self.restore_armed = true;
         }
 
+        // Even GTT-only evictions enter pressure. Keep the timer alive
+        // until the quiet-period check can clear it.
+        self.restore_armed = true;
         self.throttle.note_eviction(now);
     }
 

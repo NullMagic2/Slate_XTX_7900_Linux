@@ -11,7 +11,7 @@
 
 use crate::memory::bo::{BoId, BoState, Domain, DOMAIN_VRAM};
 use crate::memory::bridge::MemoryBridge;
-use crate::memory::fences::{FenceOps, Usage};
+use crate::memory::fences::FenceOps;
 use crate::memory::manager::{MemoryManager, MemoryStorage};
 use crate::memory::vram::VRAM_PAGE_SHIFT;
 use crate::reserve::ledger::ClientId;
@@ -30,7 +30,7 @@ const RESTORE_PICKS: usize = 8;
 pub struct RestoreOutcome {
     pub moved_buffers: u32,
     pub moved_bytes: u64,
-    /// True while buffers still wait, so the caller arms the timer again.
+    /// True while pressure or pending moves require another timer tick.
     pub pending: bool,
 }
 
@@ -50,7 +50,7 @@ struct Rank {
 }
 
 impl<S: MemoryStorage> MemoryManager<S> {
-    /// True while some buffer waits to go back to VRAM.
+    /// True while pressure needs a recheck or a buffer waits to return to VRAM.
     pub fn restore_wanted(&self) -> bool {
         self.restore_armed
     }
@@ -105,7 +105,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 continue;
             }
 
-            if !self.bos[slot].fences.is_idle(fences, Usage::Read) {
+            if !self.idle_for_move(fences, slot) {
                 continue;
             }
 

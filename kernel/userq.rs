@@ -561,18 +561,18 @@ fn find_queue(index: usize, file: FileId, queue_id: u32) -> Result<(usize, Optio
 
 /// Waits, holding no lock, for a user fence to signal; the device is polled between
 /// slices so a missed interrupt does not stall it.
-fn wait_user_fence(index: usize, driver: u16, seqno: u64, timeout_ms: u64) -> Result<()> {
+pub(crate) fn wait_user_fence(index: usize, driver: u16, seqno: u64, timeout_ms: u64) -> Result<()> {
     let hold = with_device(index, |_, device| {
-        device.userq.fences.pending_handle(driver, seqno).map(|handle| FenceHold::get(&mut KernelSync, handle))
+        device.userq.fences.pending_handle(driver, seqno).map(|handle| FenceHold::get(&mut KernelSync::Client, handle))
     })
-    .flatten()
+    .ok_or(Error::NoDevice)?
     .transpose()?;
 
     let Some(hold) = hold else {
         return Ok(());
     };
 
-    let mut sync = KernelSync;
+    let mut sync = KernelSync::Client;
     let deadline = match timeout_ms {
         u64::MAX => None,
         ms => Some(sync.now_ns().saturating_add(ms.saturating_mul(NS_PER_MS))),
@@ -630,7 +630,7 @@ fn signal_ioctl(index: usize, file: FileId, drm_file: u64, arg: &mut [u8]) -> Re
     require_enabled(index)?;
 
     let input = SignalArgs::parse(arg)?;
-    let mut sync = KernelSync;
+    let mut sync = KernelSync::Client;
     let syncobjs = input.num_syncobj_handles as usize;
     let mut handles = KernelSlice::<u32>::new(syncobjs.max(1))?;
     let mut points = KernelSlice::<u64>::new(syncobjs.max(1))?;
@@ -712,7 +712,7 @@ fn signal_locked(
         with_user_queues(bridge, device, |hw, _, userq, timeouts, objects| {
             let created = userq.signal(hw, objects, slot, wptr, now_ms(), timeouts)?;
             let hold = match created {
-                Created::Pending(handle) => Some(FenceHold::get(&mut KernelSync, handle)?),
+                Created::Pending(handle) => Some(FenceHold::get(&mut KernelSync::Client, handle)?),
                 Created::Signaled => None,
             };
             let driver = userq.queue(slot).map(|queue| queue.driver).ok_or(Error::NoEntry)?;
@@ -770,8 +770,8 @@ fn wait_ioctl(index: usize, file: FileId, drm_file: u64, arg: &mut [u8]) -> Resu
     let mut gathered = KernelSlice::<Gathered>::new(capacity.max(1))?;
     let mut count = 0usize;
     let mut total = 0usize;
-    let mut sync = KernelSync;
-    let mut fences = JobFences { index };
+    let mut sync = KernelSync::Client;
+    let mut fences = JobFences::unlocked(index);
 
     // amdgpu_userq_wait_add_fence: past the caller's room, a fence is waited for at once.
     let mut add = |entry: Gathered, count: &mut usize, total: &mut usize| -> Result<()> {
@@ -886,7 +886,7 @@ fn wait_gathered(index: usize, entry: &Gathered, fences: &mut JobFences) -> Resu
         Gathered::User(driver, seqno) => wait_user_fence(index, *driver, *seqno, u64::MAX),
         Gathered::Job(fence) => fences.wait(fence, u64::MAX),
         Gathered::Foreign(hold) => {
-            let mut sync = KernelSync;
+            let mut sync = KernelSync::Client;
             let holds = [Some(FenceHold::get(&mut sync, hold.handle())?)];
             cs::wait_holds(&mut sync, &holds, true, None, &mut || {}).map(|_| ())
         }
@@ -914,17 +914,10 @@ pub fn fence_signaled(index: usize, fence: &FenceRef) -> Option<bool> {
     Some(
         with_device(index, |bridge, device| {
             with_user_queues(bridge, device, |hw, _, userq, _, _| userq.fences.is_signaled(hw, driver, fence.seqno()))
-                .unwrap_or(true)
+                .unwrap_or(false)
         })
-        .unwrap_or(true),
+        .unwrap_or(false),
     )
-}
-
-/// Waits for a user-fence FenceRef; None for any other FenceRef.
-pub fn fence_wait(index: usize, fence: &FenceRef, timeout_ms: u64) -> Option<Result<()>> {
-    let driver = FenceDrivers::driver_of(fence)?;
-
-    Some(wait_user_fence(index, driver, fence.seqno(), timeout_ms))
 }
 
 /// The eviction fence's suspend worker: the queues' last fences are waited for

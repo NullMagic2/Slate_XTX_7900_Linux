@@ -396,9 +396,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
                 let chain = self.vram.alloc(&request)?;
 
-                // GEM_CREATE always asks for cleared VRAM (amdgpu_gem_create_ioctl); a move
-                // overwrites the whole placement, so it skips the clear.
-                if self.bos[id.slot as usize].flags & create::VRAM_CLEARED != 0 && !self.moving {
+                // New and discarded buffers need a clear. A move copies the entire
+                // old backing, even when obtaining space first moves another buffer.
+                let record = &self.bos[id.slot as usize];
+                if record.domain == Domain::None && record.flags & create::VRAM_CLEARED != 0 {
                     match self.fill_vram(bridge, &chain, 0) {
                         Ok(Some(fence)) => {
                             // The clear runs on the engine; jobs and CPU faults wait for it.
@@ -589,6 +590,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         self.record_mut(id)?.fences.wait(fences, Usage::Read, MOVE_IDLE_WAIT_MS)?;
 
+        self.wait_mapped_vms(fences, id)?;
+
         // A GART window (amdgpu_ttm_alloc_gart) follows the pages only while they are
         // GTT: leaving GTT unbinds it; whoever needs the MC address binds it again.
         if current == Domain::Gtt {
@@ -598,7 +601,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         // CPU <-> GTT keeps the same pages: only the budget and GPU reachability change.
         if matches!((current, target), (Domain::Cpu, Domain::Gtt) | (Domain::Gtt, Domain::Cpu)) {
-            return self.switch_system_domain(bridge, fences, id, target);
+            return self.switch_system_domain(bridge, id, target);
         }
 
         if let Some(gem) = self.record(id)?.gem.as_ref() {
@@ -610,15 +613,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let old_dmem = self.bos[id.slot as usize].dmem.take();
         let old_domain = current;
 
-        self.moving = old_domain != Domain::None;
         let placed =
             if EVICT { self.place_evicting(bridge, fences, id, target) } else { self.place_in(bridge, id, target) };
-        self.moving = false;
 
         // A discarded buffer has nothing to copy: its new backing is already zeroed.
         if old_domain == Domain::None {
             placed?;
-            return self.after_move(bridge, fences, id);
+            return self.after_move(bridge, id);
         }
 
         let copied = placed.and_then(|_| {
@@ -664,16 +665,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         drop(old_pages);
-        self.after_move(bridge, fences, id)
+        self.after_move(bridge, id)
     }
 
-    fn switch_system_domain<B: MemoryBridge, F: FenceOps>(
-        &mut self,
-        bridge: &mut B,
-        fences: &mut F,
-        id: BoId,
-        target: Domain,
-    ) -> Result<()> {
+    fn switch_system_domain<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId, target: Domain) -> Result<()> {
         let pages = self.record(id)?.pages_count();
 
         if target == Domain::Gtt {
@@ -683,13 +678,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         self.record_mut(id)?.domain = target;
-        self.after_move(bridge, fences, id)
+        self.after_move(bridge, id)
     }
 
     /// Bumps the move counter and rewrites the buffer's PTEs in every VM.
-    fn after_move<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, id: BoId) -> Result<()> {
+    fn after_move<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) -> Result<()> {
         self.record_mut(id)?.moves += 1;
-        self.remap_bo(bridge, fences, id)
+        self.remap_bo(bridge, id)
     }
 
     /// Copies the old backing into the new one on the copy engine (amdgpu_move_blit):
@@ -893,7 +888,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         // amdgpu_cs_bo_validate: past the move budget, or while the buffer is in its hold
         // time, an allowed placement is good enough (RS07).
-        if domain.bit() & allowed != 0 && self.hold_in_allowed(bridge, id) {
+        if domain.bit() & allowed != 0
+            && (self.hold_in_allowed(bridge, id)
+                || (domain == Domain::Gtt && preferred & DOMAIN_VRAM != 0 && !self.idle_for_move(fences, id.slot as usize)))
+        {
             return Ok(());
         }
 

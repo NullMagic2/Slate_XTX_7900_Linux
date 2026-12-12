@@ -1,0 +1,36 @@
+// Only count freshly created private GEM objects for the test process.
+// The GEM base is the first field of slate_xtx_ugem. Cleanup may run on a worker.
+BEGIN { printf("READY\n"); }
+kprobe:slate_xtx_7900:slate_xtx_drm_open /comm == "gl_paths"/ {
+    @test[pid] = 1;
+}
+kprobe:slate_xtx_7900:slate_xtx_bridge_ugem_create /@test[pid]/ {
+    @out[tid] = arg4;
+    @bytes[tid] = arg2;
+}
+kretprobe:slate_xtx_7900:slate_xtx_bridge_ugem_create /@out[tid]/ {
+    if (retval == 0) {
+        $obj = *kptr((uint64 *)@out[tid]);
+        if ($obj) {
+            @live[$obj] = @bytes[tid];
+            @created = count();
+            @allocated = sum(@bytes[tid]);
+        } else {
+            @unreadable = count();
+        }
+    } else {
+        @failed = count();
+    }
+    if (!delete(@out, tid)) { @missing = count(); }
+    if (!delete(@bytes, tid)) { @missing = count(); }
+}
+kprobe:slate_xtx_7900:slate_xtx_ugem_free /@live[arg0]/ {
+    @freed = count();
+    @released = sum(@live[arg0]);
+    if (!delete(@live, arg0)) { @missing = count(); }
+}
+interval:s:15 { exit(); }
+END {
+    printf("Remaining objects: %d\n", len(@live));
+    clear(@test); clear(@live); clear(@out); clear(@bytes);
+}

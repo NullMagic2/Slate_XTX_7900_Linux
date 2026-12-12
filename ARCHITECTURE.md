@@ -143,10 +143,12 @@ or a second failed test still requires full recovery.
 
 After a successful GFX queue reset, a context can submit fresh work if the
 stall had no associated command or memory fault and its VRAM survived.
-It can recover again after 60 successful job retirements or one minute,
-whichever comes first. This bounds consecutive stalls without forcing an
-otherwise healthy desktop to wait a minute between recoveries. The driver
-keeps the hang count and reset status available to applications.
+Within the next minute, a queue that completed fresh work gets one extra
+retry if it belongs to the display owner or another context also stalled.
+Only the display owner can continue recovering after 60 successful jobs
+between stalls. Closing unrelated files preserves that identity. The last
+open file of the display owner, a DRM master transition or device removal
+clears it. Failed fences, the hang count and reset status remain visible.
 
 A full Mode1 reset runs the VBIOS ASIC_INIT command before the first IP
 resume phase, even if BIOS scratch 7 still reports that the card is posted.
@@ -190,7 +192,7 @@ layout. Update both when merging or moving code.
 
 ## Current state
 
-The current version is **0.4**. Milestones M01 to M15 are implemented; the port tracker holds the implementation percentage of
+The current version is **0.6**. Milestones M01 to M15 are implemented; the port tracker holds the implementation percentage of
 every contract.
 
 - `build.sh` builds the freestanding Rust archive with flags taken from the

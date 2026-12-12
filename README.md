@@ -19,19 +19,17 @@ firmware and command queues. For example, a test can erase the GPU’s
 completion counters during suspend and check that every queue works after
 resume.
 
-## Experimental desktop packages for 0.4
+## Experimental desktop packages for 0.6
 
 Each package includes the Slate XTX 7900 driver and Slate Display for GNOME.
-The driver tries to recover a stalled graphics queue while other applications
-keep using their existing contexts. If the GPU needs a full reset, the desktop
-session can still end. Save your work before testing and keep the standard
-Linux boot entry available for recovery.
+A graphics stall can still freeze the screen or end your session. Save your
+work before testing and keep the standard Linux boot entry available for recovery.
 
-Choose a distribution for installation instructions and checksums.
+Choose your distribution for installation instructions and checksums.
 
-- [Ubuntu 26.04](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-ubuntu26.04-19)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-mint-19)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.4-debian13-19)
+- [Ubuntu 26.04 LTS](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-ubuntu26.04-1)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-mint-1)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-debian13-1)
 
 The packages use DKMS to build the module locally. Automatic boot setup
 requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and
@@ -56,9 +54,8 @@ verification commands.
 
 ## Slate Display for GNOME
 
-Starting with packaging revision 9, the driver package also installs
-[Slate Display](tools/slate-display/) and replaces the earlier standalone
-package. Open **Slate Display** from the GNOME app menu or run `slate-display`.
+The driver package includes [Slate Display](tools/slate-display/) and
+replaces the earlier standalone package. Open **Slate Display** from the GNOME app menu or run `slate-display`.
 Use the panel to adjust brightness, contrast, gamma and RGB balance live,
 save presets and choose monitor ICC profiles. Its Super+P picker can switch,
 mirror or extend displays with a 30-second confirmation timer.

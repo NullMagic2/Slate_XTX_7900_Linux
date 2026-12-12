@@ -35,7 +35,7 @@ pub fn compute_ib_registers(
 }
 
 /// GFX queue state sampled in the same order as gfx_v11_ip_dump.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GfxIbSnapshot {
     pub base: u64,
     pub raw_size: u32,
@@ -81,6 +81,7 @@ const RING_DUMP_DWORDS: u32 = 128;
 pub struct CoredumpState {
     /// Graphics header snapshot already attempted for this incident.
     pub gfx_headers_attempted: bool,
+    pub gfx_headers: Option<GfxIbSnapshot>,
     /// True while a coredump has been captured and not yet freed/cleared.
     pub active: bool,
     pub captured: u64,
@@ -92,6 +93,7 @@ pub struct CoredumpState {
 impl CoredumpState {
     pub const EMPTY: CoredumpState = CoredumpState {
         gfx_headers_attempted: false,
+        gfx_headers: None,
         active: false,
         captured: 0,
         skipped_duplicates: 0,
@@ -151,7 +153,7 @@ pub fn capture_snapshot<H: Hardware + GpuMemory + ?Sized>(
     s: &SubmitState,
     state: &mut CoredumpState,
     header: &CoredumpHeader<'_>,
-    ip_summary: &str,
+    ip_summary: impl fmt::Display,
     out: &mut [u8],
 ) -> Option<usize> {
     if state.active {
@@ -170,12 +172,16 @@ pub fn capture_snapshot<H: Hardware + GpuMemory + ?Sized>(
         write_ring_section(&mut writer, hw, s, ring_id);
     }
 
+    if header.ring_id == Some(crate::submit::state::RING_GFX0) {
+        if let Some(gfx) = state.gfx_headers {
+            let _ = writeln!(writer, "\n[gfx]\nib1_base={:#x} raw_size={:#x}", gfx.base, gfx.raw_size);
+            let _ = writeln!(writer, "pfp_headers={:x?}", gfx.pfp_headers);
+            let _ = writeln!(writer, "me_headers={:x?}", gfx.me_headers);
+        }
+    }
     write_registers_section(&mut writer, hw);
 
-    if !ip_summary.is_empty() {
-        let _ = writeln!(writer, "\n[ip_state]");
-        let _ = writeln!(writer, "{}", ip_summary);
-    }
+    let _ = writeln!(writer, "\n[ip_state]\n{}", ip_summary);
 
     let bytes = writer.written();
     state.active = true;
@@ -219,15 +225,16 @@ fn write_ring_section<H: Hardware + GpuMemory + ?Sized>(
     }
 
     let _ = writeln!(out, "dwords:");
-    // GFX advances in 256-dword frames. With two jobs outstanding, a
-    // 64-word lookback can contain only padding and miss both IB headers.
-    let lookback = if ring_id == crate::submit::state::RING_GFX0 {
-        (ring.funcs.align_mask + 1) * crate::submit::sched::HW_SUBMISSION as u32
+    // The GFX read pointer is a periodic writeback and can still point
+    // into the previous frame's padding. Anchor on the submitted tail to
+    // capture both outstanding frames without growing the snapshot.
+    let (anchor, lookback) = if ring_id == crate::submit::state::RING_GFX0 {
+        (wptr as u32, (ring.funcs.align_mask + 1) * crate::submit::sched::HW_SUBMISSION as u32)
     } else {
-        RING_DUMP_DWORDS / 2
+        (rptr, RING_DUMP_DWORDS / 2)
     };
     let count = (lookback + RING_DUMP_DWORDS / 2).min(ring.buf_mask + 1);
-    let start = rptr.wrapping_sub(lookback) & ring.buf_mask;
+    let start = anchor.wrapping_sub(lookback) & ring.buf_mask;
     for step in 0..count {
         let index = (start + step) & ring.buf_mask;
         let word = read_vram32(hw, ring.vram_offset + index as u64 * 4).unwrap_or(0);

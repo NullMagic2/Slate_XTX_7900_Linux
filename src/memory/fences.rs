@@ -8,8 +8,55 @@
 //! Fences on one ring signal in order, so a set keeps only the newest per ring and the
 //! storage stays fixed.
 
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
 use crate::error::{Error, Result};
 use crate::submit::fence::FenceRef;
+
+/// One writer per device, serialized by the existing memory mutex. Recovery
+/// samples once without acquiring that mutex or touching a client mapping.
+pub struct MemoryWait {
+    generation: AtomicU64,
+    pid: AtomicU64,
+    timeline: AtomicU32,
+    seq: AtomicU64,
+}
+
+impl MemoryWait {
+    pub const fn idle() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            pid: AtomicU64::new(0),
+            timeline: AtomicU32::new(0),
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Odd generations cover the wait itself. Publish only after all fields are
+    /// ready and withdraw on every return, including interruption and timeout.
+    pub fn during<T>(&self, pid: u64, fence: FenceRef, wait: impl FnOnce() -> T) -> T {
+        let generation = self.generation.load(Ordering::Relaxed);
+        self.pid.store(pid, Ordering::Release);
+        self.timeline.store(fence.ring(), Ordering::Release);
+        self.seq.store(fence.seqno(), Ordering::Release);
+        self.generation.store(generation.wrapping_add(1), Ordering::Release);
+        let result = wait();
+        self.generation.store(generation.wrapping_add(2), Ordering::Release);
+        result
+    }
+
+    pub fn snapshot(&self) -> Option<(u64, FenceRef)> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation & 1 == 0 {
+            return None;
+        }
+        // Observing any field of the next wait also makes the previous
+        // withdrawal visible. Drop a racing sample instead of retrying.
+        let pid = self.pid.load(Ordering::Acquire);
+        let fence = FenceRef::new(self.timeline.load(Ordering::Acquire), self.seq.load(Ordering::Acquire));
+        (self.generation.load(Ordering::Acquire) == generation).then_some((pid, fence))
+    }
+}
 
 /// Fence slots per buffer or VM; one per ring that touched it recently.
 pub const FENCE_SLOTS: usize = 4;

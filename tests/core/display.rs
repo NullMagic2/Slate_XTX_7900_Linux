@@ -965,3 +965,37 @@ fn dp05_failed_freeze_still_thaws_on_reset_without_a_copy() {
     assert_eq!(context.steps[2], (DisplayOp::Replay, 0));
     assert_eq!(display.phase(), DisplayPhase::Running);
 }
+
+#[test]
+fn replay_checks_all_clocks_before_restoring_timing_then_enabling_outputs() {
+    use slate_xtx::display::timing::{restart_vblank, MAX_OUTPUTS};
+    use std::cell::RefCell;
+
+    let events = RefCell::new(Vec::new());
+    let replay = |clocks: &[Option<i32>]| {
+        restart_vblank(
+            clocks.len() as u32,
+            |i| clocks[i as usize],
+            |i| events.borrow_mut().push(("timing", i)),
+            |i| events.borrow_mut().push(("enable", i)),
+        )
+    };
+    assert!(!replay(&[Some(594000), Some(0)]));
+    assert!(!replay(&[Some(594000), Some(-5)]));
+    assert!(!replay(&[None; MAX_OUTPUTS + 1]));
+    assert!(events.borrow().is_empty());
+    assert!(replay(&[Some(594000), None, Some(148500)]));
+    assert_eq!(*events.borrow(), [("timing", 0), ("timing", 2), ("enable", 0), ("enable", 2)]);
+}
+
+#[test]
+fn blank_start_wraps_the_counter_and_extended_blanking_stays_negative() {
+    use slate_xtx::display::timing::{scanout_line, vblank_count};
+
+    assert_eq!(vblank_count(12, 100, 0, 0xffffff), 12);
+    assert_eq!(vblank_count(12, 2204, 2205, 0xffffff), 12);
+    assert_eq!(vblank_count(0xffffff, 2205, 2205, 0xffffff), 0);
+    assert_eq!(scanout_line(2205, 2205, 45, 2250), -90);
+    assert_eq!(scanout_line(2267, 2205, 45, 2250), -45);
+    assert_eq!(scanout_line(50, 2205, 45, 2250), 5);
+}
