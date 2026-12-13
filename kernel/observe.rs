@@ -602,27 +602,9 @@ pub(crate) fn ring_read(key: u64, position: u64, out: &mut [u8]) -> i64 {
     }
 }
 
-/// debugfs amdgpu_gpu_recover: the device stays awake while the reset runs; the reset's
-/// result goes to value, and the return is 0 or a negative errno.
-#[inline(never)]
-pub(crate) fn gpu_recover(cookie: u64, value: Option<&mut i64>) -> i32 {
-    let (Some(index), Some(value)) = (device_index(cookie), value) else {
-        return Error::NoDevice.to_errno();
-    };
-    let awake = match AwakeGuard::take(index) {
-        Ok(guard) => guard,
-        Err(error) => return error.to_errno(),
-    };
-    let result = crate::recovery::gpu_recover(index);
-    drop(awake);
-
-    match result {
-        Ok(reset_result) => {
-            *value = reset_result;
-            0
-        }
-        Err(error) => error.to_errno(),
-    }
+/// Reject manual adapter recovery without waking the GPU or queueing work.
+pub(crate) fn gpu_recover(_cookie: u64, _value: Option<&mut i64>) -> i32 {
+    Error::NotSupported.to_errno()
 }
 
 fn gate_inputs(device: &ProbedDevice) -> GateInputs {

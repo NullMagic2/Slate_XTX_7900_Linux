@@ -296,9 +296,6 @@ SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_dmem_protected(u64 handle);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_fence_reserve_create(u64 count);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_fence_reserve_destroy(void);
 SLATE_BRIDGE_CALLBACK u64 slate_xtx_bridge_fence_reserve_available(void);
-SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_pci_save_state(u64 pdev);
-SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_pci_clear_master(u64 pdev);
-SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_pci_restore_state(u64 pdev);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_drm_unmap_cpu(u64 drm);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_log_timeout_owner(u64 pid);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_drm_wedged(u64 drm, u32 needs_rebind, u64 pid);
@@ -311,7 +308,6 @@ SLATE_BRIDGE_CALLBACK u64 slate_xtx_bridge_param_lockup_timeout(u8 *buffer, u64 
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_param_user_queue(void);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_recovery_work_queue(u32 index);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_recovery_work_cancel(u32 index);
-SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_recovery_work_flush(u32 index);
 
 /* Observability (M14): the upstream debugfs files of the DRM minor, the reset_mask and
  * ras/ sysfs files, and the amdgpu RAS parameters (observe_bridge.c). */

@@ -4,7 +4,7 @@
 //! Created: 2026-12-09
 //! Ported from: smu_cmn.c (smu_msg_v1_send_msg, decode_response), smu_v13_0.c,
 //! smu_v13_0_0_ppt.c, smu_v13_0_0_ppsmc.h and smu13_driver_if_v13_0_0.h, Linux 7.4-rc6.
-//! Architecture: recovery::mode1 calls mode1_reset; submit::irq routes thermal, GPIO19
+//! Architecture: submit::irq routes thermal, GPIO19
 //! and MP1 vectors into handle_irq; power drives everything else through SmuMailbox.
 //! The mailbox is serialised by the device lock, as smu_msg_ctl's mutex is upstream.
 
@@ -701,6 +701,7 @@ pub fn send_debug_message<H: Hardware + ?Sized>(hw: &mut H, msg: u32, param: u32
 /// smu_v13_0_0_mode1_reset for MP1 13.0.0 (RC09): the Mode1 message goes through the
 /// debug mailbox with the fatal-error parameter rule. The caller checked the SMU's
 /// health first and waits MODE1_RESET_WAIT_MS afterwards.
+#[cfg(not(target_os = "none"))]
 pub fn mode1_reset<H: Hardware + ?Sized>(hw: &mut H, pmfw_version: u32, fatal_error: bool) -> Result<()> {
     send_debug_message(hw, DEBUGSMC_MSG_MODE1_RESET, mode1_reset_param(pmfw_version, fatal_error))
 }

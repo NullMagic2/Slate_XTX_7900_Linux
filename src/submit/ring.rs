@@ -336,6 +336,7 @@ impl Ring {
         mem.fill_vram64(self.vram_offset, nop | (nop << 32), self.ring_size as u64 / 8)?;
         self.wptr = 0;
         self.wptr_old = 0;
+        self.current_ctx = 0;
         self.staged_count = 0;
 
         Ok(())
@@ -395,6 +396,12 @@ impl Ring {
     /// amdgpu_ring_commit: pads to the alignment, copies the staged dwords into the
     /// ring buffer (wrapping once at most) and moves the hardware write pointer.
     pub fn commit(&mut self, hw: &mut dyn RingHardware) -> Result<()> {
+        self.stage(hw)?;
+        (self.funcs.set_wptr)(self, hw)
+    }
+
+    /// Up to this point the hardware still sees the previous write pointer.
+    pub(super) fn stage(&mut self, hw: &mut dyn RingHardware) -> Result<()> {
         let align = self.funcs.align_mask as u64 + 1;
         let pad = ((align - (self.wptr & self.funcs.align_mask as u64)) % align) as u32;
         (self.funcs.insert_nop)(self, pad);
@@ -406,7 +413,7 @@ impl Ring {
         if !self.coherent_queue() {
             crate::ip::soc21::flush_hdp(hw)?;
         }
-        (self.funcs.set_wptr)(self, hw)
+        Ok(())
     }
 
     /// Only skip CPU HDP posting when both the commands and the polled

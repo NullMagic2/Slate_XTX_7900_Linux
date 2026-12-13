@@ -19,7 +19,7 @@ firmware and command queues. For example, a test can erase the GPU’s
 completion counters during suspend and check that every queue works after
 resume.
 
-## Experimental desktop packages for 0.6
+## Experimental desktop packages for 0.6 revision 2
 
 Each package includes the Slate XTX 7900 driver and Slate Display for GNOME.
 A graphics stall can still freeze the screen or end your session. Save your
@@ -27,9 +27,9 @@ work before testing and keep the standard Linux boot entry available for recover
 
 Choose your distribution for installation instructions and checksums.
 
-- [Ubuntu 26.04 LTS](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-ubuntu26.04-1)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-mint-1)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-debian13-1)
+- [Ubuntu 26.04 LTS](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-ubuntu26.04-2)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-mint-2)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-debian13-2)
 
 The packages use DKMS to build the module locally. Automatic boot setup
 requires one detected 24 GB RX 7900 XTX, systemd, initramfs-tools and

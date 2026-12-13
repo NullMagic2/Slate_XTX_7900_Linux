@@ -5,11 +5,10 @@
 //! Architecture: freestanding.rs attaches one RecoverySlot per bound device at probe
 //! and detaches it before teardown at remove. Timer expiry, CP faults (IQ03) and fatal
 //! RAS interrupts (IQ06) queue the work item; the work item runs recovery::ladder under
-//! the device lock without general allocations (RC17). Memory rebuild runs outside the
-//! device lock to keep the lock order (memory, then device).
+//! the device lock without general allocations (RC17).
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use slate_xtx::device::probe::{
     recovery_parts, service_jobs, with_submission, ProbeBridge, ProbeStage, ProbedDevice, ResetBlocks,
@@ -17,12 +16,10 @@ use slate_xtx::device::probe::{
 use slate_xtx::error::{Error, Result};
 use slate_xtx::firmware::gates::GateInputs;
 use slate_xtx::ip::Hardware;
-use slate_xtx::kfd::smi;
 use slate_xtx::owners::objects::Timer;
 use slate_xtx::recovery::budget::{CoredumpGrant, RecoveryGrant};
 use slate_xtx::recovery::coredump::{self, CoredumpHeader, CoredumpState, COREDUMP_MAX_BYTES};
 use slate_xtx::recovery::ladder::{self, RecoveryOps, ResetSource, VideoRingKind};
-use slate_xtx::recovery::mode1::Mode1Bridge;
 use slate_xtx::recovery::timeout::parse_lockup_timeout;
 use slate_xtx::recovery::userq::{UserQueueParam, UserQueuePolicy};
 use slate_xtx::submit::fence::FenceRef;
@@ -38,9 +35,8 @@ use crate::objects::KernelObjects;
 use crate::{
     log, slate_xtx_bridge_coredump_submit, slate_xtx_bridge_coredump_write_page, slate_xtx_bridge_drm_unmap_cpu,
     slate_xtx_bridge_drm_wedged, slate_xtx_bridge_monotonic_ms, slate_xtx_bridge_param_lockup_timeout,
-    slate_xtx_bridge_param_user_queue, slate_xtx_bridge_pci_clear_master, slate_xtx_bridge_pci_restore_state,
-    slate_xtx_bridge_pci_save_state, slate_xtx_bridge_recovery_work_cancel, slate_xtx_bridge_recovery_work_flush,
-    slate_xtx_bridge_recovery_work_queue, slate_xtx_bridge_sleep_ms, with_device, KernelProbe, LOG_ERROR, LOG_INFO,
+    slate_xtx_bridge_param_user_queue, slate_xtx_bridge_recovery_work_cancel,
+    slate_xtx_bridge_recovery_work_queue, with_device, KernelProbe, LOG_ERROR, LOG_INFO,
     LOG_WARNING, MAX_DEVICES,
 };
 
@@ -52,14 +48,8 @@ const PARAM_BUF_BYTES: usize = 64;
 enum Pending {
     Watchdog,
     Fault(ResetSource),
-    Manual { force_psp: bool },
 }
 
-/// No injected hang is outstanding.
-const NO_INJECTED_SLOT: u32 = u32::MAX;
-
-/// Per-device recovery slot. Staging buffer lives in static BSS so coredump formatting
-/// uses zero kernel stack and zero dynamic allocation (RC02, RC17).
 struct RecoverySlot {
     timer: UnsafeCell<Option<Timer>>,
     /// The deadline the watchdog timer is armed for, in monotonic ms; 0 when it is not.
@@ -68,9 +58,6 @@ struct RecoverySlot {
     device_lost: AtomicBool,
     cpu_revoked: AtomicBool,
     pending: UnsafeCell<Option<Pending>>,
-    injected_slot: AtomicU32,
-    /// Result of the last recovery the work ran: 0 or a negative errno (reset_res).
-    last_result: AtomicI32,
     dump_released: AtomicBool,
     coredump_staging: UnsafeCell<[u8; COREDUMP_MAX_BYTES]>,
 }
@@ -83,7 +70,9 @@ impl RecoverySlot {
         unsafe {
             let flags = crate::slate_xtx_bridge_pending_lock();
             let cell = &mut *self.pending.get();
-            let accept = cell.is_none() || matches!(event, Pending::Fault(ResetSource::Ras(_)));
+            let accept = cell.is_none()
+                || matches!(event, Pending::Fault(ResetSource::Ras(_)))
+                || (matches!(cell, Some(Pending::Watchdog)) && matches!(event, Pending::Fault(_)));
             if accept {
                 *cell = Some(event);
             }
@@ -115,8 +104,6 @@ static RECOVERY_SLOTS: [RecoverySlot; MAX_DEVICES] = [const {
         device_lost: AtomicBool::new(false),
         cpu_revoked: AtomicBool::new(false),
         pending: UnsafeCell::new(None),
-        injected_slot: AtomicU32::new(NO_INJECTED_SLOT),
-        last_result: AtomicI32::new(0),
         dump_released: AtomicBool::new(false),
         coredump_staging: UnsafeCell::new([0u8; COREDUMP_MAX_BYTES]),
     }
@@ -155,29 +142,12 @@ pub fn is_cpu_revoked(index: usize) -> bool {
     RECOVERY_SLOTS.get(index).is_some_and(|slot| slot.cpu_revoked.load(Ordering::Acquire))
 }
 
-/// How often a CPU fault taken during a reset looks again for the reset to finish.
-const FAULT_WAIT_STEP_MS: u32 = 2;
-
-/// RC15 for a CPU fault on a device buffer: while a full reset has the mappings revoked,
-/// the fault waits (bounded by the recovery deadline) instead of inserting a page of
-/// VRAM that is about to vanish; a lost device answers with ENODEV (SIGBUS).
+/// Only a fatal hardware fault revokes CPU access.
 pub fn wait_cpu_access(index: usize) -> Result<()> {
-    let mut waited = 0u64;
-
-    loop {
-        if is_device_lost(index) {
-            return Err(Error::NoDevice);
-        }
-        if !is_cpu_revoked(index) {
-            return Ok(());
-        }
-        if waited >= ladder::DEFAULT_RECOVERY_DEADLINE_MS {
-            return Err(Error::NoDevice);
-        }
-
-        // SAFETY: page faults run in process context and may sleep.
-        unsafe { slate_xtx_bridge_sleep_ms(FAULT_WAIT_STEP_MS) };
-        waited += FAULT_WAIT_STEP_MS as u64;
+    if is_device_lost(index) || is_cpu_revoked(index) {
+        Err(Error::NoDevice)
+    } else {
+        Ok(())
     }
 }
 
@@ -202,7 +172,7 @@ fn queue_recovery_work(index: usize) {
     }
 }
 
-/// Schedules queue/full recovery for a CP error interrupt (IQ03).
+/// Schedules queue recovery for a CP error interrupt (IQ03).
 pub fn schedule_cp_fault(index: usize, fault: Fault) {
     request_fault(index, ResetSource::CpFault { ring: fault.ring, fault });
 }
@@ -252,7 +222,7 @@ pub(crate) fn capture_gfx_headers(index: usize, bridge: &mut KernelProbe, device
     }
 }
 
-/// Schedules RAS-driven full recovery for a fatal RLC GC FED or DF ECC interrupt (IQ06).
+/// Schedules containment for a fatal RLC GC FED or DF ECC interrupt (IQ06).
 pub fn schedule_ras_reset(index: usize, ras: RasFault) {
     request_fault(index, ResetSource::Ras(ras));
 }
@@ -422,56 +392,21 @@ impl core::fmt::Display for CommandTrace {
     }
 }
 
-/// RecoveryOps adapter for a bound kernel device. The IP blocks are borrowed apart from
-/// the state the ladder holds, so its halt and re-init states run the real lifecycle.
+/// Adapter for queue recovery and diagnostics on a bound device.
 struct KernelRecoveryOps<'a> {
     trace: &'a CommandTrace,
     index: usize,
     cookie: u64,
     pdev: u64,
     drm: u64,
-    pmfw_version: u32,
     gate_inputs: GateInputs,
-    need_memory_restore: bool,
-    force_psp: bool,
     blocks: ResetBlocks<'a>,
     userq: &'a mut UserQueues,
-    /// What started this recovery, for the cause KFD's SMI readers are told.
-    source: ResetSource,
-}
-
-impl Mode1Bridge for KernelRecoveryOps<'_> {
-    fn pci_save_state(&mut self) -> Result<()> {
-        // SAFETY: pdev is the bound pci_dev.
-        let code = unsafe { slate_xtx_bridge_pci_save_state(self.pdev) };
-        if code < 0 {
-            Err(Error::from_errno(code as i64))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn pci_clear_master(&mut self) -> Result<()> {
-        // SAFETY: pdev is the bound pci_dev.
-        unsafe { slate_xtx_bridge_pci_clear_master(self.pdev) };
-        Ok(())
-    }
-
-    fn pci_restore_state(&mut self) -> Result<()> {
-        // SAFETY: pdev is the bound pci_dev.
-        unsafe { slate_xtx_bridge_pci_restore_state(self.pdev) };
-        Ok(())
-    }
-
-    fn sleep_ms(&mut self, milliseconds: u32) {
-        // SAFETY: recovery runs in workqueue process context.
-        unsafe { slate_xtx_bridge_sleep_ms(milliseconds) };
-    }
 }
 
 impl RecoveryOps for KernelRecoveryOps<'_> {
-    fn display_owner(&self) -> Option<u64> {
-        crate::reserve::display_owner(self.index)
+    fn gfx_resources(&mut self) -> Option<(&slate_xtx::ip::gfx11::Gfx11, &mut UserQueues)> {
+        Some((&*self.blocks.gfx, &mut *self.userq))
     }
 
     fn trace(&mut self, message: core::fmt::Arguments<'_>) {
@@ -485,10 +420,6 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
 
     fn gate_inputs(&self) -> GateInputs {
         self.gate_inputs
-    }
-
-    fn pmfw_version(&self) -> u32 {
-        self.pmfw_version
     }
 
     fn acquire_recovery_grant(&mut self) -> Result<RecoveryGrant> {
@@ -572,18 +503,7 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
         }
     }
 
-    fn restore_cpu_mappings(&mut self) {
-        // The page-table rebuild takes the memory lock outside the device lock.
-        // Keep faults and fresh ioctls waiting across that lock transition.
-        if !self.need_memory_restore {
-            RECOVERY_SLOTS[self.index].cpu_revoked.store(false, Ordering::Release);
-        }
-    }
-
     fn send_wedged(&mut self, needs_rebind: bool, guilty_pid: u64) {
-        if self.need_memory_restore && !needs_rebind {
-            return;
-        }
         if needs_rebind {
             RECOVERY_SLOTS[self.index].device_lost.store(true, Ordering::Release);
         }
@@ -593,25 +513,8 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
         }
     }
 
-    fn force_psp_mode1(&mut self) -> bool {
-        core::mem::take(&mut self.force_psp)
-    }
-
     fn set_irq_in_reset(&mut self, in_reset: bool) {
         self.blocks.set_irq_in_reset(in_reset);
-    }
-
-    fn user_queues_pre_reset(&mut self, hw: &mut (impl Hardware + GpuMemory), s: &mut SubmitState) {
-        // kgd2kfd_pre_reset: KFD's SMI readers hear of the full reset and its cause.
-        crate::kfd::reset_starting(self.index, reset_cause(&self.source, s));
-        let mut objects = KernelObjects { pdev: self.pdev, release: crate::release };
-        self.userq.pre_reset(hw, s, &mut objects);
-    }
-
-    fn user_queues_post_reset(&mut self, hw: &mut (impl Hardware + GpuMemory), s: &mut SubmitState, vram_lost: bool) {
-        if let Err(error) = self.userq.post_reset(hw, s, vram_lost) {
-            log(LOG_WARNING, format_args!("user queues not all mapped again after reset ({:?})", error));
-        }
     }
 
     fn reset_hung_user_queue(
@@ -648,16 +551,8 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
         self.userq.kfd_remove_by_doorbell(hw, s, doorbell)
     }
 
-    fn halt_blocks(&mut self, _hw: &mut (impl Hardware + GpuMemory), s: &mut SubmitState) -> Result<()> {
-        // The hardware is hung: a failed suspend is logged, never fatal to the reset.
-        if let Err(error) = self.blocks.halt(&mut KernelProbe { pdev: self.pdev }, s) {
-            log(LOG_WARNING, format_args!("halt before reset: a block failed to suspend ({:?})", error));
-        }
-        Ok(())
-    }
-
-    fn reinit_blocks(&mut self, _hw: &mut (impl Hardware + GpuMemory), s: &mut SubmitState) -> Result<()> {
-        self.blocks.reinit(&mut KernelProbe { pdev: self.pdev }, s)
+    fn pending_release(&self, doorbell: u32) -> Option<u32> {
+        self.userq.pending_release(doorbell)
     }
 
     /// RC14 through the display block (DP05): the frozen copy is freed and DCN is left
@@ -691,18 +586,6 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
         self.blocks.video_ring_reset(&mut KernelProbe { pdev: self.pdev }, s, kind, instance)
     }
 
-    fn verify_and_restore(
-        &mut self,
-        hw: &mut (impl Hardware + GpuMemory),
-        s: &mut SubmitState,
-        vram_lost: bool,
-    ) -> Result<()> {
-        slate_xtx::submit::ib::ring_tests(hw, s)?;
-        if vram_lost {
-            self.need_memory_restore = true;
-        }
-        Ok(())
-    }
 }
 
 /// Inspect one leading indirect target in the same VM. Do not follow chains
@@ -718,8 +601,8 @@ fn trace_nested(memory: &mut crate::memory::MemoryState, file: FileId, parent: u
     // Log the slot generation to disambiguate reuse without dumping contents.
     if let Ok(Some((Some(bo), offset, _))) = memory.manager.find_mapping(file, va) {
         log(LOG_WARNING, format_args!(
-            "CP nested target va={:#x} bo={}:{} offset={:#x} domain={:?} flags={:#x}",
-            va, bo.id.slot, bo.id.generation, offset, bo.placement().domain, bo.flags()
+            "CP nested target va={:#x} bo={}:{} offset={:#x} domain={:?} flags={:#x} moves={:?}",
+            va, bo.id.slot, bo.id.generation, offset, bo.placement().domain, bo.flags(), memory.manager.bo_moves(bo.id)
         ));
     }
     let first = memory.manager.check_vm_entries(&mut memory.bridge, file, va);
@@ -749,6 +632,7 @@ fn trace_ibs(index: usize, event: Pending) -> bool {
                 // SAFETY: monotonic clock read has no preconditions.
                 Pending::Watchdog => {
                     device.sched.find_timed_out(&device.submit, unsafe { slate_xtx_bridge_monotonic_ms() })
+                        .filter(|job| device.sched.watchdog_sampled(job.slot))
                 }
                 Pending::Fault(ResetSource::CpFault { ring: Some(ring), fault }) => device
                     .sched
@@ -762,6 +646,19 @@ fn trace_ibs(index: usize, event: Pending) -> bool {
             }
             let Some(file) = device.contexts.entity_file(job.entity) else { return };
             let file = FileId(file);
+            if let Ok(vm) = memory.manager.vm(file) {
+                let mut covered = false;
+                vm.fences.for_each(|f, _| {
+                    covered |= f.ring() == job.fence.ring() && f.seqno() >= job.fence.seqno();
+                });
+                log(
+                    LOG_WARNING,
+                    format_args!(
+                        "CP VM seq={} job_generation={:?} current_generation={} valid={} vm_fence_covers_job={}",
+                        job.hw_seq, device.sched.job_vm_generation(job.slot), vm.tlb_sequence, vm.valid, covered
+                    ),
+                );
+            }
             let usage = memory.manager.memory_info();
             let moves = &memory.manager.throttle().stats;
             log(
@@ -796,6 +693,15 @@ fn trace_ibs(index: usize, event: Pending) -> bool {
                     memory.manager.check_vm_entries(&mut memory.bridge, file, end)
                 };
                 let mapping = memory.manager.find_mapping(file, va).ok().flatten();
+                if let Some((Some(bo), offset, flags)) = mapping {
+                    log(
+                        LOG_WARNING,
+                        format_args!(
+                            "CP mapping seq={} ib[{}] bo={}.{} offset={:#x} map_flags={:#x} bo_flags={:#x}",
+                            job.hw_seq, i, bo.id.slot, bo.id.generation, offset, flags, bo.flags()
+                        ),
+                    );
+                }
                 let domain = mapping.and_then(|(bo, _, _)| bo.map(|bo| bo.placement().domain));
                 let mut first_opcode = None;
                 let walk = coredump::inspect_pm4(ib.length_dw, |dw| {
@@ -836,90 +742,44 @@ pub fn work_run(cookie: u64) {
     }
 
     let Some(event) = slot.take() else { return };
+    // An earlier one-shot timer may outlive the job that armed it. Check
+    // software deadlines before any memory inspection, PM or fence polling.
+    let inspect = match event {
+        Pending::Watchdog => {
+            let sampled = with_device(index, |_, device| {
+                // SAFETY: monotonic clock read has no preconditions.
+                let now = unsafe { slate_xtx_bridge_monotonic_ms() };
+                if device.sched.next_deadline().is_none_or(|due| due > now) {
+                    refresh_watchdog_locked(index, device);
+                    return None;
+                }
+                Some(device.sched.find_timed_out(&device.submit, now)
+                    .is_some_and(|job| device.sched.watchdog_sampled(job.slot)))
+            });
+            let Some(sampled) = sampled.flatten() else { return };
+            sampled
+        }
+        Pending::Fault(source) => matches!(source, ResetSource::CpFault { .. }),
+    };
     let mut trace = CommandTrace::default();
-    if matches!(event, Pending::Watchdog | Pending::Fault(ResetSource::CpFault { .. })) && !trace_ibs(index, event) {
+    if inspect && !trace_ibs(index, event) {
         trace.memory_busy = true;
         trace.waiter = crate::submit::MEMORY_WAIT[index].snapshot();
     }
 
     // SAFETY: reads the current task's tgid.
     RECOVERY_WORKER[index].store(unsafe { crate::slate_xtx_bridge_current_tgid() }, Ordering::Relaxed);
-    let need_restore = with_device(index, |bridge, device| {
+    let _ = with_device(index, |bridge, device| {
         run_recovery_locked(index, cookie, bridge, device, event, &mut trace)
-    }).unwrap_or(false);
+    });
     RECOVERY_WORKER[index].store(0, Ordering::Relaxed);
 
-    if need_restore {
-        finish_memory_restore(index);
-    }
-
-    // Bad pages a RAS reset found go to the EEPROM and are retired, off the deadline.
+    // Bad pages found by RAS go to the EEPROM and are retired, off the deadline.
     crate::observe::after_recovery(index);
 
-    // KFD processes hear of a full reset through their hardware exception events; the
-    // KFD lock comes before the device lock, so only after it was dropped (M15).
-    match KFD_RESET_NOTE[index].swap(KFD_RESET_NONE, Ordering::AcqRel) {
-        KFD_RESET_NONE => {}
-        note => crate::kfd::reset_done(index, note == KFD_RESET_VRAM_LOST),
-    }
     // Processes whose KFD queues MES reset hear of it the same way (kfd_signal_reset_event).
     crate::kfd::queues_reset(index);
 }
-
-/// Complete the full reset before reporting success to DRM, KFD or a
-/// synchronous reset caller. The memory lock can nest the device lock.
-#[inline(never)]
-fn finish_memory_restore(index: usize) {
-    let slot = &RECOVERY_SLOTS[index];
-    let result = crate::memory::restore_after_reset(index);
-    let _ = with_device(index, |bridge, device| {
-        let pid = device.recovery.last_wedged.map_or(0, |(_, pid)| pid);
-        if let Err(error) = result {
-            slot.last_result.store(error.to_errno(), Ordering::Release);
-            slot.device_lost.store(true, Ordering::Release);
-            device.recovery.device_lost = true;
-            device.recovery.cpu_mappings_revoked = true;
-            device.recovery.state = ladder::ResetState::DeviceLost;
-            device.recovery.last_trace.failed_state = Some(ladder::ResetState::Resume);
-            device.recovery.last_trace.failed_error = Some(error);
-            device.recovery.last_wedged = Some((true, pid));
-            let mut objects = bridge.objects();
-            device.sched.shutdown(&mut objects, Error::NoDevice, &mut |_| {});
-            log(LOG_ERROR, format_args!("GPU page table rebuild failed ({:?}), device lost", error));
-        } else {
-            device.contexts.counters.in_reset = false;
-            slot.cpu_revoked.store(false, Ordering::Release);
-            log(LOG_INFO, format_args!("Mode1 memory mappings restored"));
-        }
-        if let Some(drm) = device.objects.handle(ProbeStage::DrmRegistered) {
-            // SAFETY: the bound device owns the DRM handle under the device lock.
-            let _ = unsafe { slate_xtx_bridge_drm_wedged(drm, result.is_err() as u32, pid) };
-        }
-    });
-}
-
-/// amdgpu_reset_get_desc for a recovery's source: the ring a job hung on, by its name.
-fn reset_cause<'a>(source: &ResetSource, s: &'a SubmitState) -> smi::ResetCause<'a> {
-    let ring_name = |ring: Option<u32>| ring.and_then(|id| s.ring(id)).map(|ring| ring.name);
-    match *source {
-        ResetSource::JobTimeout { ring, .. } => smi::ResetCause::Job(ring_name(Some(ring))),
-        ResetSource::CpFault { ring, .. } => smi::ResetCause::Job(ring_name(ring)),
-        ResetSource::VideoTimeout { kind, instance, .. } => {
-            smi::ResetCause::Job(ring_name(ladder::video_ring_id(kind, instance)))
-        }
-        ResetSource::UserQueue { .. } => smi::ResetCause::UserQueue,
-        ResetSource::KfdQueue { .. } => smi::ResetCause::Hws,
-        ResetSource::Ras(_) => smi::ResetCause::Ras,
-        ResetSource::Manual => smi::ResetCause::User,
-        ResetSource::Resume => smi::ResetCause::Unknown,
-    }
-}
-
-/// A full reset the KFD processes have not been told about yet (none, VRAM kept or lost).
-const KFD_RESET_NONE: u8 = 0;
-const KFD_RESET_KEPT: u8 = 1;
-const KFD_RESET_VRAM_LOST: u8 = 2;
-static KFD_RESET_NOTE: [AtomicU8; MAX_DEVICES] = [const { AtomicU8::new(KFD_RESET_NONE) }; MAX_DEVICES];
 
 // Snapshot the scheduled job before reset, using its software descriptors only.
 #[inline(never)]
@@ -947,6 +807,31 @@ fn log_pending_ibs(device: &ProbedDevice, job: &TimedOutJob) {
     }
 }
 
+/// Called with the device locked, only after normal fence retirement.
+fn watchdog_ib(index: usize, bridge: &mut KernelProbe, device: &mut ProbedDevice, now: u64) -> Option<(u64, u32)> {
+    use slate_xtx::ip::smu13::{FwState, SmuMailbox};
+    let job = device.sched.find_timed_out(&device.submit, now)?;
+    if !device.sched.watch_gfx_ib(&device.submit, &job) {
+        return None;
+    }
+    let _awake = crate::power::AwakeGuard::if_active(index, bridge.pdev).ok()?;
+    let place = device.submit.gfx[0].place;
+    let sample = slate_xtx::device::probe::with_power(bridge, device, |hw, _, gfxoff| {
+        let mut mailbox = SmuMailbox { fw_state: FwState::Runtime, ..SmuMailbox::EMPTY };
+        gfxoff.request(hw, &mut mailbox)?;
+        let position = coredump::gfx_ib_position(hw, place);
+        gfxoff.release()?;
+        position
+    });
+    crate::power::poll(index, device);
+    let (base, size) = sample.ok()?.ok()??;
+    log(LOG_INFO, format_args!(
+        "GFX watchdog seq={} ib1_base={:#x} raw_size={:#x} observed_fence={}",
+        job.hw_seq, base, size, device.submit.observed_seq(job.ring),
+    ));
+    Some((base, size))
+}
+
 #[inline(never)]
 fn run_recovery_locked(
     index: usize,
@@ -955,9 +840,9 @@ fn run_recovery_locked(
     device: &mut ProbedDevice,
     event: Pending,
     trace: &mut CommandTrace,
-) -> bool {
+) {
     if device.recovery.device_lost {
-        return false;
+        return;
     }
 
     // First poll fences so a job that just completed is retired rather than timed out.
@@ -970,11 +855,14 @@ fn run_recovery_locked(
             }
             source
         }
-        Pending::Manual { .. } => ResetSource::Manual,
         Pending::Watchdog => {
             // SAFETY: reads monotonic clock.
             let now_ms = unsafe { slate_xtx_bridge_monotonic_ms() };
-            match device.sched.find_timed_out(&device.submit, now_ms) {
+            let position = watchdog_ib(index, bridge, device, now_ms);
+            let due = with_submission(bridge, device, |hw, s, sched, _, _| {
+                sched.watchdog_timeout(hw, s, now_ms, position)
+            }).unwrap_or_else(|_| device.sched.find_timed_out(&device.submit, now_ms));
+            match due {
                 Some(job) => {
                     trace.record(device, &job);
                     log_pending_ibs(device, &job);
@@ -988,7 +876,7 @@ fn run_recovery_locked(
                 }
                 None => {
                     refresh_watchdog_locked(index, device);
-                    return false;
+                    return;
                 }
             }
         }
@@ -1004,27 +892,23 @@ fn run_recovery_locked(
     }
     log(LOG_WARNING, format_args!("GPU recovery started: {:?}", source));
 
-    // A fatal ECC error: the UMC error addresses are read before Mode1 clears them (OB03).
+    // Read the UMC error addresses before isolating a fatal ECC fault.
     if matches!(source, ResetSource::Ras(_)) {
         crate::observe::before_ras_reset(index, bridge, device);
     }
 
-    let force_psp = matches!(event, Pending::Manual { force_psp: true });
     // GFX stays powered while the ladder dumps and resets it, as gfx_v11_ip_dump holds a
     // GFXOFF request (M09 PM03); the release afterwards re-arms the delayed enable.
     let _ = slate_xtx::device::probe::gfxoff_control(bridge, device, false);
-    let (result, need_memory_restore) = run_ladder_on_device(index, cookie, bridge, device, source, force_psp, trace);
+    let result = run_ladder_on_device(index, cookie, bridge, device, source, trace);
     let _ = slate_xtx::device::probe::gfxoff_control(bridge, device, true);
     crate::power::poll(index, device);
 
-    let errno = match &result {
-        Ok(_) => 0,
-        Err(error) => error.to_errno(),
-    };
-    RECOVERY_SLOTS[index].last_result.store(errno, Ordering::Release);
-
     match result {
-        Ok(ladder::ResetOutcome::JobAlreadySignaled) => {}
+        Ok(ladder::ResetOutcome::JobAlreadySignaled) => {
+            // A missed IRQ should not leave a completed fence waiting on the next timer.
+            let _ = service_jobs(bridge, device, &mut |_| {});
+        }
         Ok(ladder::ResetOutcome::QueueReset { ring, reemitted }) => {
             log(LOG_INFO, format_args!("per-queue reset ok (ring {:?}, re-emitted {} jobs)", ring, reemitted));
             if let ResetSource::JobTimeout { entity, is_kernel: false, .. } = source {
@@ -1033,11 +917,6 @@ fn run_recovery_locked(
                     format_args!("post-reset entity={} error={:?}", entity, device.sched.entity_error(entity)),
                 );
             }
-        }
-        Ok(ladder::ResetOutcome::FullReset { method, vram_lost }) => {
-            log(LOG_WARNING, format_args!("Mode1 hardware reinitialized ({:?}, vram_lost={})", method, vram_lost));
-            let note = if vram_lost { KFD_RESET_VRAM_LOST } else { KFD_RESET_KEPT };
-            KFD_RESET_NOTE[index].store(note, Ordering::Release);
         }
         Err(error) => {
             RECOVERY_SLOTS[index].device_lost.store(device.recovery.device_lost, Ordering::Release);
@@ -1048,45 +927,21 @@ fn run_recovery_locked(
         }
     }
 
-    // An injected hang's writeback slot goes back once a recovery has run.
-    let injected = RECOVERY_SLOTS[index].injected_slot.swap(NO_INJECTED_SLOT, Ordering::AcqRel);
-    if injected != NO_INJECTED_SLOT {
-        device.submit.wb.free(injected);
+    if matches!(result, Ok(ladder::ResetOutcome::QueueReset { .. })) && device.userq.restore_pending().next().is_some() {
+        crate::userq::arm_resume(index, 0);
     }
 
+    // A different queue may have recovered while the injected job still runs.
+    if let Some((slot, fence)) = device.recovery.injected {
+        if device.sched.is_signaled(&fence) {
+            device.submit.wb.free(slot);
+            device.recovery.injected = None;
+        }
+    }
     refresh_watchdog_locked(index, device);
-    // The ladder finished hardware work under the device lock. Mesa reads
-    // QUERY_STATE2 to decide whether it can reconstruct the renderer. Keep
-    // RESET_IN_PROGRESS set across the unlocked page-table rebuild as well.
-    let rebuilding = need_memory_restore && result.is_ok();
-    if rebuilding {
-        device.contexts.counters.in_reset = true;
-    }
-    rebuilding
 }
 
-/// debugfs amdgpu_gpu_recover (gpu_recover_get): a full reset as a user request, waited
-/// for, then the result of the last recovery (0 or a negative errno, as reset_res).
-pub fn gpu_recover(index: usize) -> Result<i64> {
-    let slot = RECOVERY_SLOTS.get(index).ok_or(Error::NoDevice)?;
-    if !slot.attached.load(Ordering::Acquire) {
-        return Err(Error::NoDevice);
-    }
-    if slot.device_lost.load(Ordering::Acquire) {
-        return Ok(Error::NoDevice.to_errno() as i64);
-    }
-
-    // A recovery already pending serves this request too, as a busy reset domain does.
-    slot.offer(Pending::Manual { force_psp: false });
-    queue_recovery_work(index);
-    // SAFETY: index is below MAX_DEVICES; debugfs reads run in process context.
-    unsafe { slate_xtx_bridge_recovery_work_flush(index as u32) };
-    Ok(slot.last_result.load(Ordering::Acquire) as i64)
-}
-
-/// A write to the debugfs recovery file: one fault-injection command for the recovery
-/// suites (recovery::inject): reset, reset-psp, halt-mes, hang-gfx, hang-compute or
-/// hang-sdma. Root only; never runs unless written.
+/// Only queue-level fault injection is supported.
 pub fn inject(index: usize, text: &[u8]) -> Result<()> {
     use slate_xtx::recovery::inject::{self, Injection};
 
@@ -1098,25 +953,18 @@ pub fn inject(index: usize, text: &[u8]) -> Result<()> {
     log(LOG_WARNING, format_args!("recovery fault injection: {:?}", command));
 
     match command {
-        Injection::Reset | Injection::ResetThroughPsp => {
-            if !slot.offer(Pending::Manual { force_psp: command == Injection::ResetThroughPsp }) {
-                return Err(Error::Busy);
-            }
-            queue_recovery_work(index);
-            Ok(())
-        }
         Injection::HaltMes => with_device(index, |bridge, device| {
             with_submission(bridge, device, |hw, s, _, _, _| inject::halt_mes(hw, s))?
         })
         .unwrap_or(Err(Error::NoDevice)),
         Injection::Hang(class) => with_device(index, |bridge, device| {
-            if slot.injected_slot.load(Ordering::Acquire) != NO_INJECTED_SLOT {
+            if device.recovery.injected.is_some() {
                 return Err(Error::Busy);
             }
             let wb_slot = with_submission(bridge, device, |hw, s, sched, _, objects| {
                 inject::push_hang(hw, s, sched, objects, class)
             })??;
-            slot.injected_slot.store(wb_slot, Ordering::Release);
+            device.recovery.injected = Some(wb_slot);
             let _ = service_jobs(bridge, device, &mut |_| {});
             refresh_watchdog_locked(index, device);
             Ok(())
@@ -1132,12 +980,10 @@ fn run_ladder_on_device(
     bridge: &mut KernelProbe,
     device: &mut ProbedDevice,
     source: ResetSource,
-    force_psp: bool,
     trace: &CommandTrace,
-) -> (Result<ladder::ResetOutcome>, bool) {
+) -> Result<ladder::ResetOutcome> {
     let pdev = device.objects.handle(ProbeStage::PciEnabled).unwrap_or(0);
     let drm = device.objects.handle(ProbeStage::DrmRegistered).unwrap_or(0);
-    let pmfw_version = device.psp.firmware.versions.smc;
     let gate_inputs = GateInputs {
         files: device.psp.firmware.versions,
         mes_sched_version: if device.submit.mes.sched_version != 0 {
@@ -1152,7 +998,7 @@ fn run_ladder_on_device(
 
     let parts = match recovery_parts(device) {
         Some(parts) => parts,
-        None => return (Err(Error::NoDevice), false),
+        None => return Err(Error::NoDevice),
     };
     let mut hw = RecoveryHardware {
         bridge,
@@ -1169,13 +1015,9 @@ fn run_ladder_on_device(
         cookie,
         pdev,
         drm,
-        pmfw_version,
         gate_inputs,
-        need_memory_restore: false,
-        force_psp,
         blocks: parts.blocks,
         userq: parts.userq,
-        source,
     };
 
     if let Some((ring_id, ring)) = source.ring_id().and_then(|id| parts.submit.ring(id).map(|ring| (id, ring))) {
@@ -1267,7 +1109,7 @@ fn run_ladder_on_device(
     parts.recovery.coredump.gfx_headers_attempted = false;
     parts.recovery.coredump.gfx_headers = None;
 
-    (outcome, ops.need_memory_restore)
+    outcome
 }
 
 /// Lightweight Hardware + GpuMemory view for the recovery ladder without aliasing ProbedDevice.

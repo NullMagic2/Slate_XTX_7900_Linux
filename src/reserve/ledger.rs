@@ -335,15 +335,30 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
         client.reserved_pages > 0 && client.vram_pages <= client.reserved_pages
     }
 
-    /// Every protected client, by the rule of is_protected.
+    /// Every protected client for the victim scan. A reservation protects its client
+    /// while it exists, even once VRAM use runs over it (dmem.min semantics): the
+    /// excess goes first, the minimum last. is_protected keeps the within-reservation
+    /// rule for promotion and telemetry.
     pub fn protected_set(&self) -> ProtectedSet {
         let desktop_within = self.desktop_usage().1 <= self.desktop_floor_pages();
         let mut set = ProtectedSet::default();
 
         for (index, client) in self.clients.iter().enumerate().filter(|(_, client)| client.in_use) {
-            let own = client.reserved_pages > 0 && client.vram_pages <= client.reserved_pages;
+            if client.reserved_pages > 0 || (client.is_desktop() && desktop_within) {
+                set.insert(index);
+            }
+        }
 
-            if own || (client.is_desktop() && desktop_within) {
+        set
+    }
+
+    /// The protected clients whose VRAM use is over their protection. Their buffers
+    /// are victims only after every unprotected and within-reservation one is gone.
+    pub fn over_set(&self) -> ProtectedSet {
+        let mut set = ProtectedSet::default();
+
+        for (index, client) in self.clients.iter().enumerate().filter(|(_, client)| client.in_use) {
+            if client.reserved_pages > 0 && client.vram_pages > client.reserved_pages {
                 set.insert(index);
             }
         }

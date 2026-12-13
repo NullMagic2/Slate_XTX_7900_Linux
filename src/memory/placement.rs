@@ -355,9 +355,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
         id: BoId,
         domain: Domain,
     ) -> Result<()> {
+        let before = self.evictions;
         loop {
             let error = match self.place_in(bridge, id, domain) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // Measure after the request consumes the space freed by its victims.
+                    if domain == Domain::Vram && self.evictions != before {
+                        self.note_vram_pressure(bridge);
+                    }
+                    return Ok(());
+                }
                 Err(error) => error,
             };
 

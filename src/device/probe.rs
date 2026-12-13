@@ -39,11 +39,8 @@ use crate::power::gfxoff::GfxoffControl;
 use crate::power::{gfx_off_ctrl, PowerContext, PowerManager, PowerParams, Smu13Block};
 use crate::recovery::ladder::RecoveryState;
 use crate::recovery::ladder::VideoRingKind;
-use crate::recovery::mode1::{self, Mode1Bridge};
 use crate::recovery::vram_magic::VramResetMagic;
 use crate::regs::gc_11_0_0::GRBM_STATUS;
-use crate::regs::mp0_13_0_0::{MP0_SMN_C2PMSG_33, MP0_SMN_C2PMSG_35, MP0_SMN_C2PMSG_64, MP0_SMN_C2PMSG_81};
-use crate::regs::mp1_13_0_0::{MP1_SMN_C2PMSG_54, MP1_SMN_C2PMSG_90};
 use crate::regs::nbio_4_3_0::{BIF_BX_PF0_RSMU_DATA, BIF_BX_PF0_RSMU_INDEX};
 use crate::regs::resolve;
 use crate::submit::ctx::ContextManager;
@@ -181,14 +178,6 @@ pub trait ProbeBridge {
     fn mmio_set_indirect(&mut self, _bar: u64, _index_dword: u32, _data_dword: u32) -> Result<(), Error> {
         Ok(())
     }
-    /// pci_save_state, pci_clear_master and pci_restore_state around the Mode1 reset a
-    /// probe runs when firmware is still alive from an earlier driver. A bridge without
-    /// them (the hardware-free models) skips that reset.
-    fn pci_save_state(&mut self) -> Result<(), Error> {
-        Err(Error::NotSupported)
-    }
-    fn pci_clear_master(&mut self) {}
-    fn pci_restore_state(&mut self) {}
     /// A KERN_INFO line for bring-up diagnostics; the models drop it.
     fn log_info(&mut self, _message: core::fmt::Arguments<'_>) {}
     /// Optional power transition checkpoints. These require no register reads.
@@ -619,8 +608,8 @@ fn run_probe<B: ProbeBridge>(
     device.vram_size = bars::vram_bytes(memsize);
 
     load_vbios(bridge, device, bar)?;
-    let was_reset = reset_on_init(bridge, device, bar)?;
-    post_if_needed(bridge, device, bar, was_reset)?;
+    // Leave a running adapter intact. Only POST when the VBIOS requires it.
+    post_if_needed(bridge, device, bar)?;
     load_power_vbios_facts(bridge, device);
     crate::device::info::load_vbios_facts(bridge, device, bar);
 
@@ -827,108 +816,7 @@ fn load_vbios<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice, bar: u6
 
 /// Allocates the ATOM fb scratch area and posts the card when BIOS scratch 7 says asic_init
 /// has not run, as amdgpu_device_init does. The workspace pool is freed afterwards.
-/// The probe's bridge as both the registers and the PCI ops of the Mode1 reset on init.
-struct InitReset<'a, B: ProbeBridge> {
-    bridge: &'a mut B,
-    bar: u64,
-    ip_map: &'a IpMap,
-}
-
-impl<B: ProbeBridge> Hardware for InitReset<'_, B> {
-    fn ip_map(&self) -> &IpMap {
-        self.ip_map
-    }
-
-    fn read_dword(&mut self, dword: u32) -> Result<u32, Error> {
-        self.bridge.mmio_read32(self.bar, dword)
-    }
-
-    fn write_dword(&mut self, dword: u32, value: u32) -> Result<(), Error> {
-        self.bridge.mmio_write32(self.bar, dword, value)
-    }
-
-    fn delay_us(&mut self, microseconds: u32) {
-        self.bridge.atom_card(self.bar).delay_us(microseconds);
-    }
-
-    fn vram_fill64(&mut self, _offset: u64, _value: u64, _count: u64) -> Result<(), Error> {
-        Err(Error::NotSupported)
-    }
-}
-
-impl<B: ProbeBridge> Mode1Bridge for InitReset<'_, B> {
-    fn pci_save_state(&mut self) -> Result<(), Error> {
-        self.bridge.pci_save_state()
-    }
-
-    fn pci_clear_master(&mut self) -> Result<(), Error> {
-        self.bridge.pci_clear_master();
-        Ok(())
-    }
-
-    fn pci_restore_state(&mut self) -> Result<(), Error> {
-        self.bridge.pci_restore_state();
-        Ok(())
-    }
-
-    fn sleep_ms(&mut self, milliseconds: u32) {
-        self.bridge.atom_card(self.bar).sleep_ms(milliseconds);
-    }
-}
-
-/// soc21_need_reset_on_init plus amdgpu_device_init's reset: when the PSP sOS still
-/// shows a sign of life (an earlier driver, amdgpu at boot, left the firmware running),
-/// a Mode1 reset returns the ASIC to its power-on state, and the caller posts it again
-/// (adev->has_hw_reset). Returns true when the reset ran.
-fn reset_on_init<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice, bar: u64) -> Result<bool, ProbeFailure> {
-    let failure = |error| ProbeFailure::Bridge(ProbeStage::VbiosLoaded, error);
-    let sol_register = resolve(&device.ip_map, MP0_SMN_C2PMSG_81, 0).map_err(|_| failure(Error::NoDevice))?;
-    if bridge.mmio_read32(bar, sol_register).map_err(failure)? == 0 {
-        return Ok(false);
-    }
-
-    // The hardware-free models have no PCI state to save; they skip the reset.
-    match bridge.pci_save_state() {
-        Err(Error::NotSupported) => return Ok(false),
-        other => other.map_err(failure)?,
-    }
-
-    let mut reset = InitReset { bridge, bar, ip_map: &device.ip_map };
-    log_reset_registers(&mut reset, "before");
-
-    // amdgpu_device_init's reset: amdgpu_device_mode1_reset through the SMU debug mailbox.
-    if let Err(error) = mode1::mode1_reset_device(&mut reset, false, false) {
-        reset.bridge.log_info(format_args!("reset on init failed: {:?}", error));
-        log_reset_registers(&mut reset, "after failure");
-        return Err(failure(error));
-    }
-    log_reset_registers(&mut reset, "after");
-    Ok(true)
-}
-
-/// The firmware handshake registers the reset on init depends on, for the kernel log.
-fn log_reset_registers<B: ProbeBridge>(reset: &mut InitReset<'_, B>, when: &str) {
-    let mut value = |reg| reset.read(reg).unwrap_or(u32::MAX);
-    let (sol, psp64, psp35, psp33, smu90, smu54) = (
-        value(MP0_SMN_C2PMSG_81),
-        value(MP0_SMN_C2PMSG_64),
-        value(MP0_SMN_C2PMSG_35),
-        value(MP0_SMN_C2PMSG_33),
-        value(MP1_SMN_C2PMSG_90),
-        value(MP1_SMN_C2PMSG_54),
-    );
-    reset.bridge.log_info(format_args!(
-        "reset on init {}: sol {:#x} psp64 {:#x} psp35 {:#x} psp33 {:#x} smu90 {:#x} smu54 {:#x}",
-        when, sol, psp64, psp35, psp33, smu90, smu54
-    ));
-}
-
-fn post_if_needed<B: ProbeBridge>(
-    bridge: &mut B,
-    device: &mut ProbedDevice,
-    bar: u64,
-    force: bool,
-) -> Result<(), ProbeFailure> {
+fn post_if_needed<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice, bar: u64) -> Result<(), ProbeFailure> {
     let image = device.vbios.ok_or(ProbeFailure::Vbios(VbiosError::NotFound))?;
     let vbios_handle =
         device.objects.handle(ProbeStage::VbiosLoaded).ok_or(ProbeFailure::Vbios(VbiosError::NotFound))?;
@@ -953,11 +841,11 @@ fn post_if_needed<B: ProbeBridge>(
     let scratch = bridge.alloc_buffer(scratch_bytes);
     run_stage(&mut device.objects, ProbeStage::AtomScratch, scratch, bridge)?;
 
-    // Mode1 recovery cannot allocate, even if firmware had already posted at boot.
+    // Keep a workspace available for resume even on an already posted card.
     let workspace = bridge.alloc_buffer(WS_POOL_DWORDS * DWORD_BYTES);
     run_stage(&mut device.objects, ProbeStage::AtomWorkspace, workspace, bridge)?;
 
-    if force || vbios_post::need_post(&mut bridge.atom_card(bar), &info).map_err(ProbeFailure::Post)? {
+    if vbios_post::need_post(&mut bridge.atom_card(bar), &info).map_err(ProbeFailure::Post)? {
         post_card(bridge, &device.objects, image, &device.ip_map, bar)?;
         device.posted = true;
     }
@@ -1100,11 +988,6 @@ impl<B: ProbeBridge> CommonContext for DeviceHardware<'_, B> {
         self.bridge.atom_card(self.registers).sleep_ms(milliseconds);
     }
 
-    /// The Mode1 reset comes with the recovery ladder; until then an aborted S3
-    /// suspend fails resume instead of running on a half-suspended card.
-    fn reset_asic(&mut self) -> Result<(), Error> {
-        Err(Error::NoDevice)
-    }
 }
 
 impl<B: ProbeBridge> GmcContext for DeviceHardware<'_, B> {
@@ -1846,13 +1729,16 @@ pub fn service_jobs_at<B: ProbeBridge>(
 ) -> Result<u32, Error> {
     let retired = with_submission(bridge, device, |hw, s, sched, _contexts, objects| {
         for ring in 0..NUM_RINGS {
+            if sched.quarantined(ring) {
+                continue;
+            }
             if let Some(ring) = s.ring_mut(ring).filter(|ring| ring.fence.is_initialized()) {
                 let seq = ring.fence.sync_seq();
                 ring.fence.signaled(hw, seq)?;
             }
         }
 
-        let retired = sched.retire(s, objects, done);
+        let retired = sched.retire_at(s, objects, now_ms, done);
         sched.run_at(hw, s, objects, now_ms)?;
         Ok::<u32, Error>(retired)
     })??;
@@ -1864,9 +1750,11 @@ pub fn service_jobs_at<B: ProbeBridge>(
 
 /// The IP blocks of a bound device and the hardware facts their lifecycle needs, borrowed
 /// apart from the submission state, scheduler and recovery state, so the recovery
-/// ladder's halt and re-init steps can run the blocks while the ladder holds the rest.
+/// queue recovery can call the video hooks under the device lock.
 pub struct ResetBlocks<'a> {
+    #[cfg(not(target_os = "none"))]
     objects: &'a DeviceObjects,
+    #[cfg(not(target_os = "none"))]
     vbios: Option<VbiosImage>,
     pub common: &'a mut Soc21Common,
     pub gmc: &'a mut Gmc11,
@@ -2093,6 +1981,7 @@ impl ResetBlocks<'_> {
         })
     }
 
+    #[cfg(not(target_os = "none"))]
     /// The Halt state (amdgpu_device_ip_suspend before an ASIC reset): every running block
     /// is suspended in reverse and marked down even when its suspend fails, since the
     /// hardware is hung; nothing resumes on failure. Returns the first failure.
@@ -2100,6 +1989,7 @@ impl ResetBlocks<'_> {
         self.run(bridge, s, BlockStep::SuspendForReset)
     }
 
+    #[cfg(not(target_os = "none"))]
     /// The ReInit state (amdgpu_device_reinit_after_reset): MES and the rings forget their
     /// running state, then the blocks resume in the upstream phases with queues restarting.
     pub fn reinit<B: ProbeBridge>(&mut self, bridge: &mut B, s: &mut SubmitState) -> Result<(), Error> {
@@ -2214,7 +2104,9 @@ pub fn recovery_parts(device: &mut ProbedDevice) -> Option<RecoveryParts<'_>> {
         sched: &mut device.sched,
         contexts: &mut device.contexts,
         blocks: ResetBlocks {
+            #[cfg(not(target_os = "none"))]
             objects: &device.objects,
+            #[cfg(not(target_os = "none"))]
             vbios: device.vbios,
             common: &mut device.common,
             gmc: &mut device.gmc,
@@ -2524,6 +2416,7 @@ pub fn resume_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) 
     let mut parts = recovery_parts(device).ok_or(Error::NoDevice)?;
     bridge.trace_pm("resume IP blocks");
     parts.blocks.system_resume(bridge, parts.submit)?;
+    parts.sched.invalidate_vmids();
     bridge.trace_pm("resume ring tests");
     with_submission(bridge, device, |hw, s, _, _, _| {
         let ready = s.ready;

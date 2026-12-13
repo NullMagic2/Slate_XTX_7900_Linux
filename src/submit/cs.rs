@@ -554,7 +554,7 @@ pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
     for entry in entries {
         let mut overflow = false;
         let mut collect = |fence| {
-            overflow |= !add_fence(&mut prepared.implicit, &mut implicit, fence);
+            overflow |= !add_fence(&mut prepared.implicit, &mut implicit, fence, fences);
         };
         let result = if entry.bo.flags() & create::EXPLICIT_SYNC != 0 {
             mm.record(entry.bo.id).map(|bo| {
@@ -702,7 +702,12 @@ fn vm_binding(file: FileId, root_physical: u64, tlb_sequence: u64) -> VmBinding 
 }
 
 /// Keep only the newest per timeline. Never discard a distinct dependency.
-fn add_fence(list: &mut [Option<FenceRef>], count: &mut usize, fence: FenceRef) -> bool {
+fn add_fence(
+    list: &mut [Option<FenceRef>],
+    count: &mut usize,
+    fence: FenceRef,
+    fences: &mut impl FenceOps,
+) -> bool {
     for held in list.iter_mut().flatten() {
         if held.ring() == fence.ring() {
             if fence.seqno() > held.seqno() {
@@ -711,10 +716,21 @@ fn add_fence(list: &mut [Option<FenceRef>], count: &mut usize, fence: FenceRef) 
             return true;
         }
     }
-    let Some(slot) = list.get_mut(*count) else { return false };
-    *slot = Some(fence);
-    *count += 1;
-    true
+    if let Some(slot) = list.get_mut(*count) {
+        *slot = Some(fence);
+        *count += 1;
+        return true;
+    }
+
+    // Only poll on overflow. A completed timeline must never crowd out a live one.
+    if fences.is_signaled(&fence) {
+        return true;
+    }
+    if let Some(done) = list.iter_mut().flatten().find(|held| fences.is_signaled(held)) {
+        *done = fence;
+        return true;
+    }
+    false
 }
 
 /// The engines and dependencies of a submit, decided under the device lock.
@@ -871,8 +887,9 @@ pub fn plan_submit<B: ObjectBridge>(
     let mut kept = 0;
     let mut waits = vcn_instance_limit(sched, prepared, plan)?;
     for (fence, scheduled) in candidates.iter().flatten() {
-        let own =
-            Scheduler::fence_entity(fence).is_some_and(|entity| plan.gang.iter().flatten().any(|m| m.0 == entity));
+        // FIFO order protects only this entity. Another engine in a gang
+        // still needs the dependency on the first engine's previous job.
+        let own = plan.gang_size == 1 && Scheduler::fence_entity(fence) == plan.gang[0].map(|m| m.0);
         if own || sched.is_signaled(fence) {
             continue;
         }
@@ -967,7 +984,7 @@ pub fn push_submit<B: ObjectBridge>(
     prepared: &Prepared,
     plan: &Plan,
 ) -> Result<Submitted> {
-    push_submit_with_fences(sched, ctx, s, hw, bridge, caller, parsed, bufs, prepared, plan, &mut |_, _| {})
+    push_submit_with_fences(sched, ctx, s, hw, bridge, caller, parsed, bufs, prepared, plan, &mut |_, _, _| Ok(()))
 }
 
 /// Publish each accepted job while the scheduler owns its fence, before hardware
@@ -986,7 +1003,7 @@ pub fn push_submit_with_fences<B: ObjectBridge>(
     bufs: &mut CsBuffers<'_>,
     prepared: &Prepared,
     plan: &Plan,
-    publish: &mut impl FnMut(u64, Usage),
+    publish: &mut impl FnMut(&FenceRef, u64, Usage) -> Result<()>,
 ) -> Result<Submitted> {
     // A plan can outlive the lock while waiting on a fence. Never submit an
     // IB from erased VRAM, even if the same context ID has since been reused.
@@ -1084,7 +1101,7 @@ pub fn push_submit_with_fences<B: ObjectBridge>(
             );
             if let Ok(fence) = &pushed {
                 if let Some(dma) = sched.dma_fence(fence) {
-                    publish(dma, if member == plan.leader { Usage::Write } else { Usage::Read });
+                    publish(fence, dma, if member == plan.leader { Usage::Write } else { Usage::Read })?;
                 }
             }
             let fence = match (pushed, copies) {
@@ -1210,29 +1227,38 @@ fn push_job<B: ObjectBridge>(
     sched.push(bridge, entity, &desc, Some(prepared.vm), &mut deps, 0)
 }
 
-/// amdgpu_cs_submit's fences on the buffers: other members read, the leader writes.
-#[inline(never)]
-pub fn attach_submit<S: MemoryStorage, F: FenceOps>(
+/// Reserve the exact timelines of this submission, including the VM even
+/// for empty BO lists. The memory lock stays held until publication.
+pub fn reserve_submit<S: MemoryStorage, F: FenceOps>(
     mm: &mut MemoryManager<S>,
-    fences: &mut F,
+    fences: Option<&mut F>,
     reservation: &Reservation,
-    entries: &mut [ReserveEntry],
+    entries: &[ReserveEntry],
     file: FileId,
     plan: &Plan,
-    submitted: &Submitted,
 ) -> Result<()> {
-    for (member, fence) in submitted.members.iter().enumerate() {
-        let fence = match (member == plan.leader, fence) {
-            (false, Some(fence)) => fence,
-            _ => continue,
-        };
-        entries.iter_mut().for_each(|entry| entry.usage = Usage::Read);
-        mm.attach_fence(fences, reservation, entries, file, fence)?;
+    let mut timelines = [0; GANG_SIZE];
+    for (i, member) in plan.gang[..plan.gang_size].iter().enumerate() {
+        let (entity, _) = member.ok_or(Error::InvalidArgument)?;
+        timelines[i] = Scheduler::fence_ref(entity, 0).ring();
     }
+    mm.reserve_fences(reservation, entries, file, &timelines[..plan.gang_size], fences)
+}
 
-    let leader = submitted.leader.ok_or(Error::InvalidArgument)?;
-    entries.iter_mut().for_each(|entry| entry.usage = Usage::Write);
-    mm.attach_fence(fences, reservation, entries, file, &leader)
+/// Mirror the Linux reservation publication for every accepted job, even
+/// when a later gang member or the initial ring dispatch fails.
+pub fn publish_fence<S: MemoryStorage>(
+    mm: &mut MemoryManager<S>,
+    entries: &[ReserveEntry],
+    file: FileId,
+    fence: &FenceRef,
+    usage: Usage,
+) -> Result<()> {
+    mm.file_mut(file)?.vm.fences.add_reserved(fence, Usage::Read)?;
+    for entry in entries {
+        mm.record_mut(entry.bo.id)?.fences.add_reserved(fence, usage)?;
+    }
+    Ok(())
 }
 
 /// Writes union drm_amdgpu_cs out.handle: the leader's sequence.

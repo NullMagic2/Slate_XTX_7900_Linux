@@ -609,20 +609,13 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
             log_boot_cp_ibs(state, FileId(file), &bufs.ibs[..parsed.num_ibs]);
         }
 
-        let submitted = plan_and_push(&caller, &parsed, &mut bufs, prepared, plan, &mut state.fences, &reservations)
-            .map_err(|error| note_no_memory("plan and push", None, error));
-        let result = submitted.and_then(|(submitted, hold)| {
-            cs::attach_submit(
-                &mut state.manager,
-                &mut state.fences,
-                &reservation,
-                entries,
-                FileId(file),
-                plan,
-                &submitted,
-            )?;
+        let submitted = plan_and_push(
+            &caller, &parsed, &mut bufs, prepared, plan, state, &reservation, entries, &reservations,
+        )
+        .map_err(|error| note_no_memory("plan and push", None, error));
+        let result = submitted.map(|(submitted, hold)| {
             cs::write_cs_out(arg, &submitted);
-            Ok(hold)
+            hold
         });
 
         state.manager.release(reservation);
@@ -659,16 +652,21 @@ fn jpeg_staging(parsed: &cs::CsParsed, ibs: &[CsIb]) -> Result<Option<KernelSlic
 /// Plans and pushes under the device lock and takes a reference to the leader's
 /// dma_fence. Dependencies beyond the kept ones are waited for without the lock, between
 /// the plan and a push under it again.
+#[allow(clippy::too_many_arguments)]
 fn plan_and_push(
     caller: &Caller,
     parsed: &cs::CsParsed,
     bufs: &mut CsBuffers<'_>,
     prepared: &cs::Prepared,
     plan: &mut cs::Plan,
-    fences: &mut JobFences,
+    state: &mut MemoryState,
+    reservation: &slate_xtx::memory::manager::Reservation,
+    entries: &[ReserveEntry],
     reservations: &CsReservations,
 ) -> Result<(cs::Submitted, Option<FenceHold>)> {
+    let fences = &mut state.fences;
     let index = fences.index;
+    let file = FileId(caller.file);
     // User-queue fences on the buffers are no scheduler dependency: CS waits for them on
     // the CPU first (amdgpu_sync_resv would add them as foreign fences).
     for fence in prepared.implicit.iter().flatten() {
@@ -680,14 +678,17 @@ fn plan_and_push(
     let push = |bridge: &mut crate::KernelProbe,
                 device: &mut slate_xtx::device::probe::ProbedDevice,
                 bufs: &mut CsBuffers<'_>,
-                plan: &cs::Plan| {
+                plan: &cs::Plan,
+                state: &mut MemoryState| {
         let submitted = with_submission(bridge, device, |hw, s, sched, contexts, objects| {
             let submitted = cs::push_submit_with_fences(
                 sched, contexts, s, hw, objects, caller, parsed, bufs, prepared, plan,
-                &mut |dma, usage| {
+                &mut |fence, dma, usage| {
+                    cs::publish_fence(&mut state.manager, entries, file, fence, usage)?;
                     let write = usage == slate_xtx::memory::fences::Usage::Write;
                     // SAFETY: the job owns dma; every locked reservation has a slot for this timeline.
                     unsafe { crate::slate_xtx_bridge_cs_batch_publish(reservations.0, dma, write as u32) };
+                    Ok(())
                 },
             )?;
             // The scheduler still owns this reference while the device lock is held.
@@ -713,7 +714,13 @@ fn plan_and_push(
         if plan.waits.iter().any(Option::is_some) {
             return Ok(None);
         }
-        push(bridge, device, bufs, plan).map(Some)
+        // Fast path only checks capacity. Fence polling takes this same
+        // device lock, so drop it first when a full set needs pruning.
+        match cs::reserve_submit::<_, JobFences>(&mut state.manager, None, reservation, entries, file, plan) {
+            Ok(()) => push(bridge, device, bufs, plan, state).map(Some),
+            Err(Error::Again) => Ok(None),
+            Err(error) => Err(error),
+        }
     })
     .ok_or(Error::NoDevice)??;
     if let Some(submitted) = pushed {
@@ -721,10 +728,11 @@ fn plan_and_push(
     }
 
     for fence in plan.waits.iter().flatten() {
-        fences.wait(fence, u64::MAX)?;
+        state.fences.wait(fence, u64::MAX)?;
     }
 
-    with_device(index, |bridge, device| push(bridge, device, bufs, plan)).ok_or(Error::NoDevice)?
+    cs::reserve_submit(&mut state.manager, Some(&mut state.fences), reservation, entries, file, plan)?;
+    with_device(index, |bridge, device| push(bridge, device, bufs, plan, state)).ok_or(Error::NoDevice)?
 }
 
 fn get32(arg: &[u8], offset: usize) -> u32 {

@@ -827,7 +827,7 @@ pub fn query_sched_status<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitSta
 
 /// Short-deadline MES health probe used before recovery trusts MES (RC07).
 /// Returns NoDevice when MES is not running, or TimedOut when MES does not answer
-/// within HEALTH_CHECK_TIMEOUT_US so recovery skips straight to Mode1.
+/// within HEALTH_CHECK_TIMEOUT_US so recovery leaves the unconfirmed queue alone.
 pub fn health_check<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState) -> Result<()> {
     if !s.mes.sched_ready {
         return Err(Error::NoDevice);
@@ -894,16 +894,21 @@ pub fn reset_queue_mmio<H: Hardware + GpuMemory>(
     ring_id: u32,
     vmid: u32,
 ) -> Result<()> {
-    reset_queue_mmio_traced(hw, s, ring_id, vmid, |_| {})
+    if reset_queue_mmio_traced(hw, s, ring_id, vmid, |_| {})? {
+        Ok(())
+    } else {
+        Err(Error::TimedOut)
+    }
 }
 
+/// False only after a confirmed direct request failed both release polls.
 pub(super) fn reset_queue_mmio_traced<H: Hardware + GpuMemory>(
     hw: &mut H,
     s: &mut SubmitState,
     ring_id: u32,
     vmid: u32,
     mut trace: impl FnMut(core::fmt::Arguments<'_>),
-) -> Result<()> {
+) -> Result<bool> {
     let ring = s.ring(ring_id).ok_or(Error::InvalidArgument)?;
     let (ring_type, place) = (ring.funcs.ring_type, ring.place);
 
@@ -913,32 +918,69 @@ pub(super) fn reset_queue_mmio_traced<H: Hardware + GpuMemory>(
             let reset = reset_cp_queue_mmio(hw, ring_type, place, vmid, &mut trace);
             let deselect = grbm_select(hw, 0, 0, 0, 0);
             let exit = super::gfx11::Gfx11::unset_safe_mode(hw);
-            reset.and(deselect).and(exit)
+            let pending = reset?;
+            deselect.and(exit)?;
+            if let Some(mask) = pending {
+                // A direct GFX reset may finish after RLC leaves safe mode.
+                // Observe the original request only. Never send a second reset
+                // or let MES reuse the queue while either indicator is busy.
+                grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+                let released = wait_late_gfx_release(hw, mask);
+                let deselect = grbm_select(hw, 0, 0, 0, 0);
+                deselect?;
+                match released {
+                    Err(Error::TimedOut) => {
+                        // An inactive queue with a pending VMID request is
+                        // ambiguous. Do not issue a competing engine reset.
+                        grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+                        let active = hw.read(gc::CP_GFX_HQD_ACTIVE);
+                        grbm_select(hw, 0, 0, 0, 0)?;
+                        if active? & HQD_ACTIVE == 0 {
+                            return Err(Error::TimedOut);
+                        }
+                        return Ok(false);
+                    }
+                    other => other?,
+                }
+                trace(format_args!("graphics reset: queue released after safe mode"));
+            }
+            Ok(true)
         }
         RingType::Sdma => {
             let register = if place.instance == 0 { gc::SDMA0_QUEUE_RESET_REQ } else { gc::SDMA1_QUEUE_RESET_REQ };
             let dword = hw.reg_offset(register, 0)?;
             let request = 1 << place.queue;
             hw.write_dword(dword, request)?;
-            wait_clear(hw, dword, request)
+            wait_clear(hw, dword, request).map(|()| true)
         }
         _ => Err(Error::InvalidArgument),
     }
 }
 
+fn wait_late_gfx_release<H: Hardware + ?Sized>(hw: &mut H, mask: u32) -> Result<()> {
+    for _ in 0..10_000 {
+        if hw.read(gc::CP_VMID_RESET)? & mask == 0 && hw.read(gc::CP_GFX_HQD_ACTIVE)? & HQD_ACTIVE == 0 {
+            return Ok(());
+        }
+        hw.delay_us(1);
+    }
+    Err(Error::TimedOut)
+}
+
+/// Return a queue mask only when a direct reset was issued but HQD is still active.
 fn reset_cp_queue_mmio<H: Hardware + ?Sized>(
     hw: &mut H,
     ring_type: RingType,
     place: RingPlace,
     vmid: u32,
     trace: &mut impl FnMut(core::fmt::Arguments<'_>),
-) -> Result<()> {
+) -> Result<Option<u32>> {
     if ring_type == RingType::Compute {
         grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
         hw.write(gc::CP_HQD_DEQUEUE_REQUEST, DEQUEUE_REQUEST_RESET)?;
         hw.write(gc::SPI_COMPUTE_QUEUE_RESET, SPI_QUEUE_RESET)?;
         let active = hw.reg_offset(gc::CP_HQD_ACTIVE, 0)?;
-        return wait_clear(hw, active, HQD_ACTIVE);
+        return wait_clear(hw, active, HQD_ACTIVE).map(|()| None);
     }
 
     if !(1..16).contains(&vmid) || place.pipe > 1 || place.queue >= 8 {
@@ -964,15 +1006,20 @@ fn reset_cp_queue_mmio<H: Hardware + ?Sized>(
 
     grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
     let active = hw.reg_offset(gc::CP_GFX_HQD_ACTIVE, 0)?;
-    wait_clear(hw, active, HQD_ACTIVE).inspect_err(|_| {
-        let pending = hw.read(gc::CP_VMID_RESET);
-        trace(format_args!("graphics reset: HQD release failed, CP_VMID_RESET={:x?}", pending));
-    })
+    match wait_clear(hw, active, HQD_ACTIVE) {
+        Ok(()) => Ok(None),
+        Err(Error::TimedOut) => {
+            let pending = hw.read(gc::CP_VMID_RESET)?;
+            trace(format_args!("graphics reset: HQD release pending, CP_VMID_RESET={:x}", pending));
+            Ok(Some(queue.set(0, 1 << place.queue)))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Serialize indexed graphics writes with firmware (ME 2, pipe 0).
 /// On release firmware may have already taken ownership.
-fn gfx_index_mutex<H: Hardware + ?Sized>(hw: &mut H, acquire: bool) -> Result<()> {
+pub(super) fn gfx_index_mutex<H: Hardware + ?Sized>(hw: &mut H, acquire: bool) -> Result<()> {
     use gc::cp_gfx_index_mutex as mutex;
     let client = mutex::CLIENTID.set(0, 4);
     let owned = client | mutex::REQUEST.mask;
@@ -1266,6 +1313,7 @@ pub fn suspend_gang<H: Hardware + GpuMemory>(
     gang_context_addr: u64,
     fence_addr: u64,
     fence_value: u32,
+    timeout_us: u32,
 ) -> Result<()> {
     use api::suspend as f;
 
@@ -1278,11 +1326,16 @@ pub fn suspend_gang<H: Hardware + GpuMemory>(
     put64(&mut dw, f::SUSPEND_FENCE_ADDR, fence_addr);
     put32(&mut dw, f::SUSPEND_FENCE_VALUE, fence_value);
 
-    submit_and_poll(hw, s, &mut dw, f::API_STATUS)
+    submit_and_poll_timeout(hw, s, &mut dw, f::API_STATUS, timeout_us)
 }
 
 /// mes_v11_0_resume_gang for one gang.
-pub fn resume_gang<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState, gang_context_addr: u64) -> Result<()> {
+pub fn resume_gang<H: Hardware + GpuMemory>(
+    hw: &mut H,
+    s: &mut SubmitState,
+    gang_context_addr: u64,
+    timeout_us: u32,
+) -> Result<()> {
     use api::resume as f;
 
     if !s.mes.sched_ready {
@@ -1292,7 +1345,7 @@ pub fn resume_gang<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState, gan
     let mut dw = frame(OP_RESUME);
     put64(&mut dw, f::GANG_CONTEXT_ADDR, gang_context_addr);
 
-    submit_and_poll(hw, s, &mut dw, f::API_STATUS)
+    submit_and_poll_timeout(hw, s, &mut dw, f::API_STATUS, timeout_us)
 }
 
 /// mes_userq_reset_hw: mes_v11_0_reset_hw_queue for a user queue (reset_queue_only by

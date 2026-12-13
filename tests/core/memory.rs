@@ -2235,3 +2235,131 @@ fn unsuccessful_cpu_fault_must_retain_the_clear_fence() {
     assert!(manager.fault(&mut bridge, &mut fences, id, 0).is_ok());
     manager.file_close(&mut bridge, &mut fences, file);
 }
+
+#[test]
+fn failing_vm_fence_wait_cannot_partially_publish_a_new_job() {
+    let _guard = serial();
+    let (mut mm, mut bridge, mut fences, file) = setup();
+    let (id, _) = mm.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_GTT, 0)).unwrap();
+    let empty = mm.reserve(&[]).unwrap();
+    for timeline in 1..=4 {
+        mm.attach_fence(&mut fences, &empty, &[], file, &FenceRef::new(timeline, 1)).unwrap();
+        fences.hung.push(timeline);
+    }
+    mm.release(empty);
+    let entries = [ReserveEntry { bo: mm.bo_ref(id).unwrap(), usage: Usage::Write }];
+    let reservation = mm.reserve(&entries).unwrap();
+    let new_job = FenceRef::new(5, 1);
+    let result = mm.attach_fence(&mut fences, &reservation, &entries, file, &new_job);
+    assert_eq!(result, Err(Error::TimedOut));
+    let mut seen = Vec::new();
+    mm.for_each_fence(id, |f, _| seen.push(*f)).unwrap();
+    assert!(seen.is_empty(), "failed submission left a buffer fence {seen:?}");
+    mm.release(reservation);
+    fences.hung.clear();
+    mm.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn gang_reserves_vm_and_buffer_slots_before_publication() {
+    use slate_xtx::submit::cs;
+    let _guard = serial();
+    let (mut mm, mut bridge, mut fences, file) = setup();
+    let (id, _) = mm.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_GTT, 0)).unwrap();
+    let entries = [ReserveEntry { bo: mm.bo_ref(id).unwrap(), usage: Usage::Write }];
+    let reservation = mm.reserve(&entries).unwrap();
+    for timeline in 1..=4 {
+        mm.attach_fence(&mut fences, &reservation, &entries, file, &FenceRef::new(timeline, 1)).unwrap();
+    }
+    let mut plan = Box::new(cs::Plan::default());
+    plan.gang_size = 2;
+    plan.gang[0] = Some((0, 0));
+    plan.gang[1] = Some((4, 1));
+    assert_eq!(
+        cs::reserve_submit::<_, ModelFences>(&mut mm, None, &reservation, &entries, file, &plan),
+        Err(Error::Again)
+    );
+    assert_eq!(fences.waits, 0);
+    // Timeline 1 will be replaced in order. Only an unrelated timeline needs to retire.
+    fences.hung.push(1);
+    cs::reserve_submit(&mut mm, Some(&mut fences), &reservation, &entries, file, &plan).unwrap();
+    assert_eq!(fences.waits, 1);
+    let reader = FenceRef::new(1, 2);
+    let writer = FenceRef::new(5, 1);
+    cs::publish_fence(&mut mm, &entries, file, &reader, Usage::Read).unwrap();
+    cs::publish_fence(&mut mm, &entries, file, &writer, Usage::Write).unwrap();
+    let mut seen = Vec::new();
+    mm.for_each_fence(id, |f, write| seen.push((*f, write))).unwrap();
+    assert!(seen.contains(&(reader, true)), "must preserve earlier writes");
+    assert!(seen.contains(&(writer, true)));
+    let mut vm = Vec::new();
+    mm.vm(file).unwrap().fences.for_each(|f, _| vm.push(*f));
+    assert!(vm.contains(&reader) && vm.contains(&writer));
+    mm.release(reservation);
+    fences.hung.clear();
+    mm.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn completed_buffer_fences_do_not_exhaust_submit_dependencies() {
+    use slate_xtx::submit::cs::{prepare_resolved_buffers, CsParsed, Prepared, MAX_PLAN_DEPS};
+    let _guard = serial();
+    let (mut mm, mut bridge, mut fences, file) = setup();
+    let mut entries = Vec::new();
+    for timeline in 1..=MAX_PLAN_DEPS as u32 + 1 {
+        let (id, _) = mm.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_GTT, 0)).unwrap();
+        let one = [ReserveEntry { bo: mm.bo_ref(id).unwrap(), usage: Usage::Write }];
+        let reservation = mm.reserve(&one).unwrap();
+        mm.attach_fence(&mut fences, &reservation, &one, file, &FenceRef::new(timeline, 1)).unwrap();
+        mm.release(reservation);
+        if timeline <= MAX_PLAN_DEPS as u32 {
+            fences.completed.insert(timeline, 1);
+        }
+        entries.extend(one);
+    }
+    let mut prepared = Prepared::default();
+    let reservation = prepare_resolved_buffers(
+        &mut mm,
+        &mut bridge,
+        &mut fences,
+        file,
+        &CsParsed::default(),
+        &entries,
+        &mut prepared,
+    )
+    .unwrap();
+    assert!(prepared.implicit.contains(&Some(FenceRef::new(MAX_PLAN_DEPS as u32 + 1, 1))));
+    mm.release(reservation);
+
+    // Simulate a second set of counters with all timelines still live.
+    fences.completed.clear();
+    assert!(matches!(
+        prepare_resolved_buffers(
+            &mut mm,
+            &mut bridge,
+            &mut fences,
+            file,
+            &CsParsed::default(),
+            &entries,
+            &mut prepared,
+        ),
+        Err(Error::Busy)
+    ));
+    // If the incoming fence alone has finished, keep all 32 pending ones.
+    fences.completed.insert(MAX_PLAN_DEPS as u32 + 1, 1);
+    let reservation = prepare_resolved_buffers(
+        &mut mm,
+        &mut bridge,
+        &mut fences,
+        file,
+        &CsParsed::default(),
+        &entries,
+        &mut prepared,
+    )
+    .unwrap();
+    for timeline in 1..=MAX_PLAN_DEPS as u32 {
+        assert!(prepared.implicit.contains(&Some(FenceRef::new(timeline, 1))));
+    }
+    mm.release(reservation);
+    mm.file_close(&mut bridge, &mut fences, file);
+}

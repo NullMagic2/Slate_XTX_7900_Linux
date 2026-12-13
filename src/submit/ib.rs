@@ -137,7 +137,27 @@ impl IbPool {
         self.count += 1;
         self.tail = offset + size;
 
-        Ok(IbAlloc { vram: self.vram + offset, gpu: self.gpu + offset, size_dw: (size / 4) as u32, slot })
+        Ok(self.allocation(slot))
+    }
+
+    fn allocation(&self, slot: usize) -> IbAlloc {
+        let PoolEntry { offset, size, .. } = self.entries[slot];
+        IbAlloc { vram: self.vram + offset, gpu: self.gpu + offset, size_dw: (size / 4) as u32, slot }
+    }
+
+    /// A queue reset advances writeback past discarded commands. Take back
+    /// the scheduled job's allocation before replay so that the old fence
+    /// cannot reclaim it. Search only live slots, and only during recovery.
+    pub(super) fn hold_for_replay(&mut self, ring: u32, seq: u32) -> Option<IbAlloc> {
+        for index in 0..self.count {
+            let slot = (self.first + index) % POOL_ENTRIES;
+            let entry = &mut self.entries[slot];
+            if entry.submitted && !entry.freed && entry.ring == ring && entry.seq == seq {
+                entry.submitted = false;
+                return Some(self.allocation(slot));
+            }
+        }
+        None
     }
 
     /// Ties a piece to the fence of the job that used it (amdgpu_ib_free with a fence).
@@ -253,6 +273,7 @@ pub(super) fn schedule_traced(
     }
     ring.alloc(funcs.emit_frame_size + job.num_ibs as u32 * funcs.emit_ib_size)?;
 
+    let previous_seq = ring.fence.sync_seq();
     let need_ctx_switch = ring.current_ctx != job.fence_context;
     let need_pipe_sync = job.explicit_sync || need_ctx_switch || job.vm_flush.is_some();
 
@@ -330,8 +351,15 @@ pub(super) fn schedule_traced(
     if let Some(end) = funcs.insert_end {
         end(ring);
     }
+    if let Err(error) = ring.stage(hw) {
+        ring.undo();
+        ring.fence.restore_unpublished(previous_seq);
+        return Err(error);
+    }
+    // The CP can poll the pointer even before the doorbell. Never rewind
+    // after publication has started.
+    (funcs.set_wptr)(ring, hw)?;
     ring.current_ctx = job.fence_context;
-    ring.commit(hw)?;
     trace.end_dw = ring.wptr as u32 & ring.buf_mask;
     Ok((seq, trace))
 }

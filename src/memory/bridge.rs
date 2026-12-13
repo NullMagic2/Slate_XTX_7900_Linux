@@ -78,9 +78,9 @@ pub trait MemoryBridge {
         Err(Error::OutOfMemory)
     }
 
-    /// Whether a file's user queues still run, so its buffers may not move yet; a true
-    /// answer also schedules their eviction (UQ03). Without user queues it is false.
-    fn user_queues_evict(&mut self, _file: crate::uapi::file::FileId) -> bool {
+    /// Running queues prevent a move. Scans only probe. Request suspension for
+    /// a selected buffer only when no immediate alternative exists (UQ03).
+    fn user_queues_active(&mut self, _file: crate::uapi::file::FileId, _suspend: bool) -> bool {
         false
     }
 

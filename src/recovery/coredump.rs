@@ -43,21 +43,45 @@ pub struct GfxIbSnapshot {
     pub me_headers: [u32; 8],
 }
 
-/// The caller holds the device lock and a GFXOFF request across the indexed reads.
+/// Caller holds the device lock and a GFXOFF request across indexed reads.
+fn with_gfx_queue<H: Hardware, T>(
+    hw: &mut H,
+    place: crate::submit::ring::RingPlace,
+    read: impl FnOnce(&mut H) -> crate::error::Result<T>,
+) -> crate::error::Result<T> {
+    let previous = hw.read(gc::GRBM_GFX_CNTL)?;
+    crate::ip::soc21::grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+    let result = read(hw);
+    hw.write(gc::GRBM_GFX_CNTL, previous)?;
+    result
+}
+
+fn ib_base(hw: &mut impl Hardware) -> crate::error::Result<u64> {
+    let lo = hw.read(gc::CP_IB1_BASE_LO)?;
+    let hi = hw.read(gc::CP_IB1_BASE_HI)?;
+    Ok((u64::from(hi) << 32) | u64::from(lo))
+}
+
+/// Read only the active IB position, never consume the header histories.
+/// Discard a sample if the CP switched buffers during the read.
+pub fn gfx_ib_position(
+    hw: &mut impl Hardware,
+    place: crate::submit::ring::RingPlace,
+) -> crate::error::Result<Option<(u64, u32)>> {
+    with_gfx_queue(hw, place, |hw| {
+        let base = ib_base(hw)?;
+        let size = hw.read(gc::CP_IB1_BUFSZ)?;
+        Ok((base == ib_base(hw)?).then_some((base, size)))
+    })
+}
+
 pub fn gfx_ib_registers(
     hw: &mut impl Hardware,
     place: crate::submit::ring::RingPlace,
 ) -> crate::error::Result<GfxIbSnapshot> {
-    let previous = hw.read(gc::GRBM_GFX_CNTL)?;
-    crate::ip::soc21::grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
-    let snapshot = (|| {
-        let lo = hw.read(gc::CP_IB1_BASE_LO)?;
-        let hi = hw.read(gc::CP_IB1_BASE_HI)?;
-        let mut snapshot = GfxIbSnapshot {
-            base: (u64::from(hi) << 32) | u64::from(lo),
-            raw_size: hw.read(gc::CP_IB1_BUFSZ)?,
-            ..GfxIbSnapshot::default()
-        };
+    with_gfx_queue(hw, place, |hw| {
+        let mut snapshot =
+            GfxIbSnapshot { base: ib_base(hw)?, raw_size: hw.read(gc::CP_IB1_BUFSZ)?, ..GfxIbSnapshot::default() };
         for word in &mut snapshot.pfp_headers {
             *word = hw.read(gc::CP_PFP_HEADER_DUMP)?;
         }
@@ -65,9 +89,7 @@ pub fn gfx_ib_registers(
             *word = hw.read(gc::CP_ME_HEADER_DUMP)?;
         }
         Ok(snapshot)
-    })();
-    hw.write(gc::GRBM_GFX_CNTL, previous)?;
-    snapshot
+    })
 }
 
 /// Hard size cap matching COREDUMP_BUDGET_PAGES (16 * 4 KiB = 64 KiB, RC02).

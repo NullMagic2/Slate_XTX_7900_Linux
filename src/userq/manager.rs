@@ -56,7 +56,6 @@ pub const PRIORITY_HIGH: u32 = 3;
 /// mes_userq_preempt waits 2100 ms for the suspend fence, polling every microsecond.
 const PREEMPT_TIMEOUT_US: u32 = 2_100_000;
 const PREEMPT_POLL_US: u32 = 1;
-const SUSPEND_FENCE_VALUE: u32 = 1;
 
 /// The first PASID; zero means none (amdgpu_pasid_alloc never hands it out).
 const FIRST_PASID: u32 = 1;
@@ -157,6 +156,10 @@ pub struct UserQueue {
     pub wait_refs: [u16; MAX_WAIT_REFS],
     /// When the hang work checks this queue (amdgpu_userq_start_hang_detect_work).
     pub hang_deadline_ms: Option<u64>,
+    /// One preempt/resume attempt per stalled head, renewed only by a fence.
+    retried: bool,
+    /// MES has not confirmed release of this queue for a memory move.
+    release_pending: bool,
 }
 
 /// One process with user queues (struct amdgpu_userq_mgr and the eviction fence).
@@ -231,6 +234,7 @@ pub struct UserQueues {
     /// vm_manager.max_pfn, for each queue's VA range.
     pub max_pfn: u64,
     next_generation: u32,
+    suspend_seq: u32,
 }
 
 const EMPTY_QUEUE: UserQueue = UserQueue {
@@ -265,6 +269,8 @@ const EMPTY_QUEUE: UserQueue = UserQueue {
     last_fence: None,
     wait_refs: [NO_DRIVER; MAX_WAIT_REFS],
     hang_deadline_ms: None,
+    retried: false,
+    release_pending: false,
 };
 
 const EMPTY_PROCESS: Process = Process {
@@ -336,6 +342,7 @@ impl UserQueues {
         },
         max_pfn: 0,
         next_generation: 1,
+        suspend_seq: 0,
     };
 
     /// Clears the slot in place (remove); the kernel layer already returned the buffers.
@@ -354,6 +361,8 @@ impl UserQueues {
         self.policy = UserQueuePolicy::DEFAULT;
         self.max_pfn = 0;
         self.next_generation = 1;
+        self.suspend_seq = 0;
+        self.last_evict_failure = None;
     }
 
     /// amdgpu_userq_get_supported_ip_mask: the AMDGPU_HW_IP bits that take user queues,
@@ -410,7 +419,9 @@ impl UserQueues {
 
     /// Processes that wait for the resume work.
     pub fn restore_pending(&self) -> impl Iterator<Item = u32> + '_ {
-        self.processes.iter().filter(|process| process.used && process.restore_pending).map(|process| process.file)
+        self.processes.iter()
+            .filter(|p| p.used && p.restore_pending && p.eviction.is_signaled())
+            .map(|p| p.file)
     }
 
     // ---- queues
@@ -674,6 +685,9 @@ impl UserQueues {
     /// is removed; a failure leaves it hung.
     pub fn unmap<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState, slot: usize) -> Result<()> {
         let queue = *self.queue(slot).ok_or(Error::NoEntry)?;
+        if queue.release_pending {
+            return Err(Error::Busy);
+        }
         if transition(queue.state, Operation::Unmap, true).is_none() {
             return Ok(());
         }
@@ -686,14 +700,21 @@ impl UserQueues {
     /// mes_userq_preempt through the preempt helper: SUSPEND of the gang, then a poll
     /// of the suspend fence in a writeback slot for up to 2100 ms.
     pub fn preempt<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState, slot: usize) -> Result<()> {
+        self.preempt_for(hw, s, slot, PREEMPT_TIMEOUT_US)
+    }
+
+    fn preempt_for<H: Hardware + GpuMemory>(
+        &mut self, hw: &mut H, s: &mut SubmitState, slot: usize, timeout_us: u32,
+    ) -> Result<()> {
         let queue = *self.queue(slot).ok_or(Error::NoEntry)?;
         if transition(queue.state, Operation::Preempt, true).is_none() {
             return Ok(());
         }
 
-        let fence = s.wb.get()?;
-        let result = suspend_and_wait(hw, s, queue.desc.gang_ctx.gpu_addr, fence);
-        s.wb.free(fence);
+        // The device lock serializes gang suspends. MES owns this slot
+        // for its lifetime, so a late firmware write cannot hit a new user.
+        self.suspend_seq = self.suspend_seq.wrapping_add(1).max(1);
+        let result = suspend_and_wait(hw, s, queue.desc.gang_ctx.gpu_addr, self.suspend_seq, timeout_us);
 
         self.record(slot, Operation::Preempt, result.is_ok());
         result
@@ -701,12 +722,18 @@ impl UserQueues {
 
     /// mes_userq_restore through the restore helper: RESUME of a preempted gang.
     pub fn restore<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState, slot: usize) -> Result<()> {
+        self.restore_for(hw, s, slot, PREEMPT_TIMEOUT_US)
+    }
+
+    fn restore_for<H: Hardware + GpuMemory>(
+        &mut self, hw: &mut H, s: &mut SubmitState, slot: usize, timeout_us: u32,
+    ) -> Result<()> {
         let queue = *self.queue(slot).ok_or(Error::NoEntry)?;
         if transition(queue.state, Operation::Restore, true).is_none() {
             return Ok(());
         }
 
-        let result = mes11::resume_gang(hw, s, queue.desc.gang_ctx.gpu_addr);
+        let result = mes11::resume_gang(hw, s, queue.desc.gang_ctx.gpu_addr, timeout_us);
         self.record(slot, Operation::Restore, result.is_ok());
         result
     }
@@ -715,12 +742,19 @@ impl UserQueues {
     /// removes it and it stays hung so the restore worker never resubmits it.
     pub fn reset<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState, slot: usize) -> Result<()> {
         let queue = *self.queue(slot).ok_or(Error::NoEntry)?;
-        if queue.state == QueueState::Hung {
+        if queue.state == QueueState::Hung && !queue.release_pending {
             return Ok(());
         }
+        self.reset_on_mes(hw, s, slot)
+    }
 
+    // A failed preemption or removal also sets Hung. That is not a reset
+    // acknowledgement. Require both the RESET and REMOVE responses.
+    fn reset_on_mes<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState, slot: usize) -> Result<()> {
+        let queue = *self.queue(slot).ok_or(Error::NoEntry)?;
         mes11::reset_user_queue(hw, s, queue.desc.doorbell_index, queue.desc.gang_ctx.gpu_addr, queue.desc.hw_ip)?;
         self.record(slot, Operation::Reset, true);
+        self.confirm_release(slot);
 
         Ok(())
     }
@@ -1012,10 +1046,12 @@ impl UserQueues {
         match self.fences.process(mem, bridge, driver) {
             super::fence::Processed::Nothing => false,
             super::fence::Processed::Idle => {
+                self.queues[slot].retried = false;
                 self.queues[slot].hang_deadline_ms = None;
                 true
             }
             super::fence::Processed::MorePending => {
+                self.queues[slot].retried = false;
                 self.queues[slot].hang_deadline_ms = Some(now_ms.saturating_add(timeout_ms));
                 true
             }
@@ -1043,44 +1079,66 @@ impl UserQueues {
         self.queues.iter().filter(|queue| queue.used).filter_map(|queue| queue.hang_deadline_ms).min()
     }
 
-    /// amdgpu_userq_hang_detect_work for every queue past its deadline: a queue still
-    /// owing a fence is reset through MES and its fences complete with ECANCELED; when
-    /// MES cannot, the outcome asks for a full reset (amdgpu_userq_mgr_reset_work).
+    /// Poll missed interrupts first. A mapped DRM gang gets one bounded
+    /// preemption and a fresh interval to finish before a queue-only reset.
     pub fn check_hangs<H: Hardware + GpuMemory, B: ObjectBridge>(
         &mut self,
         hw: &mut H,
         s: &mut SubmitState,
         bridge: &mut B,
         now_ms: u64,
+        timeouts: &TimeoutConfig,
         out: &mut [Option<HangOutcome>],
     ) -> usize {
         let mut count = 0;
 
         for slot in 0..MAX_USER_QUEUES {
             let queue = self.queues[slot];
-            let due = queue.used && queue.hang_deadline_ms.is_some_and(|deadline| deadline <= now_ms);
-
-            if !due {
+            if !queue.used || queue.hang_deadline_ms.is_none_or(|deadline| deadline > now_ms) {
+                continue;
+            }
+            self.queues[slot].hang_deadline_ms = None;
+            if self.process_queue(hw, bridge, slot, now_ms, timeouts) || !self.fences.has_pending(queue.driver) {
+                continue;
+            }
+            let timeout = hang_timeout_ms(timeouts, queue.desc.hw_ip);
+            if queue.state != QueueState::Mapped || !s.mes.sched_ready
+                || s.wb.in_use() as usize == crate::submit::wb::MAX_WB
+            {
+                // A suspended gang or unavailable firmware scratch slot is
+                // not evidence of a hang.
+                if matches!(queue.state, QueueState::Mapped | QueueState::Unmapped | QueueState::Preempted) {
+                    self.queues[slot].hang_deadline_ms = Some(now_ms.saturating_add(timeout));
+                }
                 continue;
             }
 
-            self.queues[slot].hang_deadline_ms = None;
-
-            // The fence may have signalled without an interrupt.
-            if self.fences.process(hw, bridge, queue.driver) == super::fence::Processed::Idle
-                || !self.fences.has_pending(queue.driver)
-            {
-                continue;
+            if !queue.retried && queue.desc.kfd.is_none() {
+                let limit = mes11::HEALTH_CHECK_TIMEOUT_US;
+                if self.preempt_for(hw, s, slot, limit).is_ok() {
+                    // The preemption fence proves suspension only. Process
+                    // actual user completions separately, then resume the gang.
+                    self.process_queue(hw, bridge, slot, now_ms, timeouts);
+                    if self.restore_for(hw, s, slot, limit).is_ok() {
+                        self.process_queue(hw, bridge, slot, now_ms, timeouts);
+                        if self.fences.has_pending(queue.driver) && self.queues[slot].hang_deadline_ms.is_none() {
+                            self.queues[slot].retried = true;
+                            self.queues[slot].hang_deadline_ms = Some(now_ms.saturating_add(timeout));
+                        }
+                        continue;
+                    }
+                }
             }
 
             let (file, queue_id, owner_pid) = (queue.desc.file, queue.queue_id, queue.desc.owner_pid);
-            let outcome = match self.reset(hw, s, slot) {
+            let outcome = match self.reset_on_mes(hw, s, slot) {
                 Ok(()) => {
                     self.force_completion(hw, bridge, slot);
                     self.stats.queue_resets += 1;
                     HangOutcome::Reset { file, queue_id, owner_pid }
                 }
                 Err(_) => {
+                    self.queues[slot].release_pending = true;
                     self.stats.escalations += 1;
                     HangOutcome::Escalate { file, queue_id, owner_pid }
                 }
@@ -1168,6 +1226,7 @@ impl UserQueues {
             kfd.reset = true;
             self.queues[slot].desc.kfd = Some(kfd);
             self.set_state(slot, QueueState::Hung, Operation::Reset);
+            self.confirm_release(slot);
             self.stats.queue_resets += 1;
         }
         Ok(queue.desc.file)
@@ -1186,6 +1245,7 @@ impl UserQueues {
         queue.desc.kfd.ok_or(Error::InvalidArgument)?;
         mes11::remove_hw_queue(hw, s, doorbell_index, queue.desc.gang_ctx.gpu_addr)?;
         self.set_state(slot, QueueState::Unmapped, Operation::Unmap);
+        self.confirm_release(slot);
         Ok(())
     }
 
@@ -1266,20 +1326,45 @@ impl UserQueues {
 
     // ---- eviction (UQ03)
 
-    /// The eviction fence's suspend worker (amdgpu_eviction_fence_suspend_worker and
-    /// amdgpu_userq_evict_all): every queue of the process is unmapped and the fence
-    /// signals. The caller already waited for the queues' last fences. Returns whether
-    /// a queue failed to unmap, so the caller schedules a full reset.
-    pub fn evict_process<H: Hardware + GpuMemory>(
+    /// Unresolved eviction requests must not be left behind by a partial
+    /// local recovery (MES can report fewer queues than the process owns).
+    pub fn pending_release(&self, doorbell: u32) -> Option<u32> {
+        let file = self.queues[self.by_doorbell(doorbell)?].desc.file;
+        self.queues.iter()
+            .find(|q| q.used && q.desc.file == file && q.release_pending)
+            .map(|q| q.desc.doorbell_index)
+    }
+
+    /// Hung alone doesn't prove a queue stopped. Only the last confirmed
+    /// release may unblock a process whose eviction required recovery.
+    fn confirm_release(&mut self, slot: usize) {
+        if !self.queues[slot].release_pending {
+            return;
+        }
+        self.queues[slot].release_pending = false;
+        let file = self.queues[slot].desc.file;
+        if !self.slots_of(file).any(|i| self.queues[i].release_pending) {
+            if let Some(process) = self.process_mut(file).filter(|p| p.restore_pending) {
+                process.restore_pending = process.eviction.signal();
+            }
+        }
+    }
+
+    /// Try a local reset for a DRM queue MES could not unmap. KFD has
+    /// separate firmware gates and must use its own recovery path.
+    pub fn evict_process<H: Hardware + GpuMemory, B: ObjectBridge>(
         &mut self,
         hw: &mut H,
         s: &mut SubmitState,
+        bridge: &mut B,
         file: u32,
         now_ms: u64,
     ) -> bool {
-        let armed = self.process(file).is_some_and(|process| process.eviction.is_armed());
-        if !armed {
+        let Some(process) = self.process(file).filter(|p| p.eviction.is_armed()) else {
             return false;
+        };
+        if process.restore_pending {
+            return true;
         }
 
         let mut failed = false;
@@ -1287,19 +1372,26 @@ impl UserQueues {
             if !self.queues[slot].used || self.queues[slot].desc.file != file {
                 continue;
             }
-
             if let Err(error) = self.unmap(hw, s, slot) {
+                if self.queues[slot].desc.kfd.is_none() && mes11::health_check(hw, s).is_ok()
+                    && self.reset_on_mes(hw, s, slot).is_ok()
+                {
+                    self.force_completion(hw, bridge, slot);
+                    self.stats.queue_resets += 1;
+                    continue;
+                }
+                self.queues[slot].release_pending = true;
                 self.last_evict_failure = Some((self.queues[slot].desc.doorbell_index, error));
                 failed = true;
             }
         }
 
         if let Some(process) = self.process_mut(file) {
-            process.restore_pending = process.eviction.signal();
+            // Leave the eviction fence armed until recovery confirms release.
+            process.restore_pending = if failed { true } else { process.eviction.signal() };
             process.evicted_ms = now_ms;
         }
         self.stats.evictions += 1;
-
         failed
     }
 
@@ -1335,6 +1427,9 @@ impl UserQueues {
         }
 
         if let Some(process) = self.process_mut(file) {
+            if process.eviction.is_armed() {
+                return Err(Error::Busy);
+            }
             process.pd_addr = pd_addr;
             process.eviction.rearm();
         }
@@ -1375,6 +1470,57 @@ impl UserQueues {
     }
 
     // ---- suspend, resume and reset
+
+    /// MES will forget its mappings on CP restart. Remember only live queues.
+    /// Never use pre_reset here: user fences and evicted processes must survive.
+    pub fn park_for_cp_restart<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState) -> Result<u128> {
+        const { assert!(MAX_USER_QUEUES <= 128) };
+        if self
+            .queues
+            .iter()
+            .any(|q| q.used && (q.release_pending || matches!(q.state, QueueState::Preempted | QueueState::Hung)))
+        {
+            return Err(Error::Busy);
+        }
+        let mut parked = 0;
+        for slot in 0..MAX_USER_QUEUES {
+            if self.queues[slot].used && self.queues[slot].state == QueueState::Mapped {
+                if let Err(error) = self.unmap(hw, s, slot) {
+                    self.queues[slot].release_pending = true;
+                    self.restore_after_cp_restart(hw, s, parked)?;
+                    return Err(error);
+                }
+                parked |= 1u128 << slot;
+            }
+        }
+        Ok(parked)
+    }
+
+    pub fn restore_after_cp_restart<H: Hardware + GpuMemory>(
+        &mut self,
+        hw: &mut H,
+        s: &mut SubmitState,
+        mut parked: u128,
+    ) -> Result<()> {
+        let mut result = Ok(());
+        while parked != 0 {
+            let slot = parked.trailing_zeros() as usize;
+            parked &= parked - 1;
+            let queue = self.queue(slot).ok_or(Error::NoEntry)?;
+            if self.process(queue.desc.file).is_some_and(|p| p.restore_pending) {
+                continue;
+            }
+            if let Err(error) = self.map(hw, s, slot) {
+                self.queues[slot].release_pending = true;
+                // A lost firmware reply must not cost another timeout per gang.
+                if error == Error::TimedOut {
+                    return Err(error);
+                }
+                result = Err(error);
+            }
+        }
+        result
+    }
 
     /// amdgpu_userq_suspend: every queue is unmapped (preempted in s0ix).
     pub fn suspend<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState, s0ix: bool) -> Result<()> {
@@ -1443,6 +1589,16 @@ impl UserQueues {
     ) -> Result<()> {
         let mut result = Ok(());
 
+        // A completed adapter reset has detached even queues MES could
+        // not remove. Leave their remapping to the owner's VM validation.
+        for slot in 0..MAX_USER_QUEUES {
+            if self.queues[slot].release_pending {
+                if !vram_lost && self.process(self.queues[slot].desc.file).is_some_and(|p| p.restore_pending) {
+                    self.set_state(slot, QueueState::Unmapped, Operation::Unmap);
+                }
+                self.confirm_release(slot);
+            }
+        }
         if vram_lost {
             return result;
         }
@@ -1500,14 +1656,20 @@ impl UserQueues {
 }
 
 /// Suspends a gang and polls its suspend fence (mes_userq_preempt).
-fn suspend_and_wait<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState, gang: u64, fence: u32) -> Result<()> {
+fn suspend_and_wait<H: Hardware + GpuMemory>(
+    hw: &mut H, s: &mut SubmitState, gang: u64, seq: u32, timeout_us: u32,
+) -> Result<()> {
+    if !s.mes.sched_ready || !s.mes_ring.fence.is_initialized() {
+        return Err(Error::NoDevice);
+    }
+    let fence = s.mes_ring.slots.trail_fence;
     let vram = s.wb.vram_offset(fence);
     write_vram64(hw, vram, 0)?;
-    mes11::suspend_gang(hw, s, gang, s.wb.gpu_address(fence), SUSPEND_FENCE_VALUE)?;
+    mes11::suspend_gang(hw, s, gang, s.wb.gpu_address(fence), seq, timeout_us)?;
 
     let mut waited = 0;
-    while waited < PREEMPT_TIMEOUT_US {
-        if read_vram64(hw, vram)? == SUSPEND_FENCE_VALUE as u64 {
+    while waited < timeout_us {
+        if read_vram64(hw, vram)? == u64::from(seq) {
             return Ok(());
         }
         hw.delay_us(PREEMPT_POLL_US);

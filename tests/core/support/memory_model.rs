@@ -105,6 +105,7 @@ pub struct ModelBridge {
     pub fail_pages: bool,
     pub fail_flush: bool,
     pub desktop_pages: u64,
+    pub queue_suspensions: usize,
     pub running_queue: Option<slate_xtx::uapi::file::FileId>,
     pub fail_gem: bool,
     pub fail_publish: bool,
@@ -309,8 +310,12 @@ impl MemoryBridge for ModelBridge {
         self.dmem_protected.contains(&charge)
     }
 
-    fn user_queues_evict(&mut self, file: slate_xtx::uapi::file::FileId) -> bool {
-        self.running_queue == Some(file)
+    fn user_queues_active(&mut self, file: slate_xtx::uapi::file::FileId, suspend: bool) -> bool {
+        let running = self.running_queue == Some(file);
+        if running && suspend {
+            self.queue_suspensions += 1;
+        }
+        running
     }
 
     fn desktop_pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64> {

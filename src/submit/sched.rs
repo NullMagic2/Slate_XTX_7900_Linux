@@ -1,12 +1,13 @@
-//! Module: slate_xtx::submit::sched
-//! Purpose: the job scheduler: entities with priorities feed per-ring run queues, jobs
-//! wait for their dependencies, at most hw_submission jobs run per ring, finished jobs
-//! signal their fences, and VMIDs are handed out and flushed as jobs need them.
-//! Created: 2026-12-09
-//! Ported from: drivers/gpu/drm/scheduler (entity, run queue, job selection, credit
-//! limit, entity kill), amdgpu_job.c run_job and amdgpu_ids.c vmid_grab, 7.4-rc6.
-//! Architecture: fixed tables per device instead of allocations; a FenceRef names an
-//! entity timeline and its sequence, so jobs of one entity finish in order.
+//! Schedules GPU jobs and checks for stalls.
+//!
+//! Each hardware queue (ring) takes ready jobs in priority order. Clients
+//! at the same priority take turns. A fence tells the caller when a job ends.
+//!
+//! When a job misses its deadline, the watchdog checks for progress before
+//! reporting a stall. A graphics job can still be working through a command
+//! buffer even when the ring's read pointer hasn't moved.
+
+// Based on the Linux 7.4-rc6 DRM scheduler, amdgpu_job.c and amdgpu_ids.c.
 
 use super::fence::{seq_passed, FenceRef};
 use super::ib::{schedule_traced, DispatchTrace, IbAlloc, JobDesc};
@@ -20,7 +21,11 @@ use crate::owners::BridgeObject;
 
 /// Default job timeout on every ring class (RC01): 2,000 ms.
 pub const DEFAULT_LOCKUP_TIMEOUT_MS: u64 = 2_000;
-pub(crate) const GFX_RECOVERY_WINDOW: u8 = 60;
+
+/// Sample twice via the timer, never by sleeping with the device lock held.
+const CONFIRM_MS: u64 = 20;
+/// A live graphics IB may advance while its outer ring pointer stays fixed.
+const GFX_IB_CONFIRM_MS: u64 = 100;
 
 /// Per-class job timeouts in milliseconds; None means infinite (negative lockup_timeout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +136,13 @@ pub struct VmBinding {
     pub generation: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WatchdogSample {
+    ring_dw: Option<u32>,
+    ib_remaining: Option<u32>,
+    flush_done: bool,
+}
+
 #[derive(Debug, Default)]
 struct Job {
     in_use: bool,
@@ -147,12 +159,14 @@ struct Job {
     fence: Option<Fence>,
     /// An opaque cookie the submitter uses to release memory pins on completion.
     cookie: u64,
-    /// A kernel job's IB from the direct pool, freed by the ring fence once it runs.
+    /// Command storage held until initial submission or replay publishes a fence.
     pool_ib: Option<IbAlloc>,
     /// Set when the job's VMID took a GPU page fault; its fence fails with it.
     fault: Option<Error>,
     /// Monotonic millisecond deadline once the job is in flight; None means infinite.
     deadline_ms: Option<u64>,
+    /// Per-dispatch high water marks. No sample survives replay or a new head.
+    watchdog: Option<WatchdogSample>,
     /// True if this job triggered a hang or fault recovery (RC12).
     guilty: bool,
 }
@@ -172,8 +186,6 @@ struct Entity {
     len: usize,
     error: Option<Error>,
     fence_context: u64,
-    /// Successful hardware retirements since creation or the last GFX recovery.
-    successful_jobs: u8,
     /// Destroyed while jobs still ran; the slot frees when the last one retires.
     closing: bool,
 }
@@ -215,6 +227,9 @@ pub struct Scheduler {
     ready_rings: u32,
     /// Rings temporarily stopped for per-queue or full reset.
     paused_rings: u32,
+    /// A failed queue reset may leave DMA active or writeback unreliable.
+    /// Do not reuse these credits or buffer references until teardown.
+    quarantined: u32,
     /// Per-class job timeout settings (RC01).
     pub timeouts: TimeoutConfig,
     vmids: [Vmid; LAST_VMID + 1],
@@ -243,7 +258,6 @@ const EMPTY_ENTITY: Entity = Entity {
     len: 0,
     error: None,
     fence_context: 0,
-    successful_jobs: 0,
     closing: false,
 };
 
@@ -273,6 +287,7 @@ const EMPTY_JOB: Job = Job {
     pool_ib: None,
     fault: None,
     deadline_ms: None,
+    watchdog: None,
     guilty: false,
 };
 
@@ -299,6 +314,7 @@ impl Scheduler {
         round_robin: [[0; PRIORITIES.len()]; NUM_RINGS as usize],
         ready_rings: 0,
         paused_rings: 0,
+        quarantined: 0,
         timeouts: TimeoutConfig::DEFAULT,
         vmids: EMPTY_VMIDS,
         vmid_clock: 0,
@@ -318,7 +334,13 @@ impl Scheduler {
         self.unused_ibs = false;
         self.ready_rings = 0;
         self.paused_rings = 0;
+        self.quarantined = 0;
         self.timeouts = TimeoutConfig::DEFAULT;
+        self.invalidate_vmids();
+    }
+
+    /// VM hub registers do not survive power loss, even for unchanged page tables.
+    pub(crate) fn invalidate_vmids(&mut self) {
         self.vmids = EMPTY_VMIDS;
         self.vmid_clock = 0;
     }
@@ -504,6 +526,9 @@ impl Scheduler {
         if let Some(error) = state.error {
             return Err(error);
         }
+        if self.quarantined != 0 && state.ring.map_or(state.rings, |ring| 1 << ring) & !self.quarantined == 0 {
+            return Err(Error::Io);
+        }
         if state.len == ENTITY_JOBS {
             return Err(Error::Busy);
         }
@@ -529,6 +554,7 @@ impl Scheduler {
         job.pool_ib = None;
         job.fault = None;
         job.deadline_ms = None;
+        job.watchdog = None;
         job.guilty = false;
         for (target, dep) in job.deps.iter_mut().zip(deps.iter_mut().filter(|dep| dep.is_some())) {
             *target = dep.take();
@@ -669,7 +695,7 @@ impl Scheduler {
                 if previous == ring && id.owner == vm.vm_id && id.pd_address == vm.pd_address {
                     return Some((index as u32, id.generation != vm.generation));
                 }
-                if !seq_passed(s.observed_seq(previous), seq) {
+                if self.quarantined(previous) || !seq_passed(s.observed_seq(previous), seq) {
                     continue;
                 }
             }
@@ -721,7 +747,7 @@ impl Scheduler {
     ) -> Result<u32> {
         let mut started = 0;
         self.release_unrun_ibs(s);
-        self.ready_rings = s.ready & ((1 << NUM_RINGS) - 1);
+        self.ready_rings = s.ready & !self.quarantined & ((1 << NUM_RINGS) - 1);
 
         loop {
             // Only visit rings with queued work. Recompute after a dispatch so a
@@ -762,12 +788,7 @@ impl Scheduler {
         }
     }
 
-    fn select<B: ObjectBridge>(
-        &mut self,
-        bridge: &mut B,
-        s: &SubmitState,
-        ring: u32,
-    ) -> Option<(usize, (u32, bool))> {
+    fn select<B: ObjectBridge>(&mut self, bridge: &mut B, s: &SubmitState, ring: u32) -> Option<(usize, (u32, bool))> {
         for (level, priority) in PRIORITIES.iter().enumerate() {
             let start = self.round_robin[ring as usize][level];
 
@@ -867,9 +888,24 @@ impl Scheduler {
     /// Retires jobs whose hardware fences passed (drm_sched_job_done): the entity's
     /// completed sequence moves and the job's dma_fence signals. Calls done for each.
     pub fn retire<B: ObjectBridge>(&mut self, s: &SubmitState, bridge: &mut B, done: &mut dyn FnMut(Finished)) -> u32 {
+        let now_ms = bridge.monotonic_ms();
+        self.retire_at(s, bridge, now_ms, done)
+    }
+
+    pub fn retire_at<B: ObjectBridge>(
+        &mut self,
+        s: &SubmitState,
+        bridge: &mut B,
+        now_ms: u64,
+        done: &mut dyn FnMut(Finished),
+    ) -> u32 {
         let mut retired = 0;
 
         for ring in 0..NUM_RINGS as usize {
+            if self.quarantined(ring as u32) {
+                continue;
+            }
+            let before = retired;
             for place in 0..HW_SUBMISSION {
                 let slot = match self.inflight[ring][place] {
                     Some(slot) => slot as usize,
@@ -886,14 +922,23 @@ impl Scheduler {
 
                 self.inflight[ring][place] = None;
                 let fault = self.jobs[slot].fault.take();
-                // Canceled or failed fences also advance completed. Only a real
-                // hardware completion can establish progress after a timeout.
-                if fault.is_none() {
-                    let state = &mut self.entities[self.jobs[slot].entity as usize];
-                    state.successful_jobs = state.successful_jobs.saturating_add(1);
-                }
                 self.finish(bridge, slot, fault, done);
                 retired += 1;
+            }
+            // A queued successor may have spent its entire timeout behind
+            // the old head. A retiring fence proves progress on this ring only.
+            if retired != before {
+                for &slot in self.inflight[ring].iter().flatten() {
+                    let job = &mut self.jobs[slot as usize];
+                    if job.guilty || job.fault.is_some() {
+                        continue;
+                    }
+                    let timeout = s.ring(ring as u32).and_then(|r| self.timeouts.for_ring_type(r.funcs.ring_type));
+                    if let (Some(old), Some(ms)) = (job.deadline_ms, timeout) {
+                        job.deadline_ms = Some(old.max(now_ms.saturating_add(ms)));
+                        job.watchdog = None;
+                    }
+                }
             }
         }
 
@@ -1043,8 +1088,7 @@ impl Scheduler {
             }
         }
 
-        self.vmids = EMPTY_VMIDS;
-        self.vmid_clock = 0;
+        self.invalidate_vmids();
     }
 
     /// True when the entity can take count more jobs and the job table has room, so a
@@ -1081,7 +1125,48 @@ impl Scheduler {
         self.entities.get(entity).and_then(|entity| entity.ring)
     }
 
-    /// Stops new submissions to one ring while per-queue reset runs (RC03-RC05).
+    /// No reset reached hardware. Keep the original fences live and avoid
+    /// rearming an expired watchdog every millisecond during a firmware outage.
+    pub(crate) fn defer_watchdog(&mut self, ring: u32, now_ms: u64) {
+        let Some(inflight) = self.inflight.get(ring as usize) else { return };
+        for &slot in inflight.iter().flatten() {
+            if let Some(deadline) = &mut self.jobs[slot as usize].deadline_ms {
+                *deadline = (*deadline).max(now_ms.saturating_add(DEFAULT_LOCKUP_TIMEOUT_MS));
+            }
+        }
+    }
+
+    /// Rebind CP page directories on first use. Preserve last_use, including
+    /// outstanding SDMA dependencies, and all non-CP hardware bindings.
+    pub(crate) fn invalidate_cp_vmids(&mut self) {
+        for id in self.vmids.iter_mut().skip(FIRST_VMID) {
+            if id.last_use.is_some_and(|(ring, _)| ring < super::state::RING_KIQ) {
+                id.owner = 0;
+            }
+        }
+    }
+
+    /// A queue that could not be returned to service.
+    pub fn quarantined(&self, ring: u32) -> bool {
+        ring < NUM_RINGS && self.quarantined & (1 << ring) != 0
+    }
+
+    /// Stop one queue without signaling fences for commands that might still
+    /// be executing. Other queues must keep their own watchdog and credits.
+    pub(crate) fn quarantine(&mut self, s: &mut SubmitState, ring: u32) {
+        if ring >= NUM_RINGS {
+            return;
+        }
+        self.quarantined |= 1 << ring;
+        self.ready_rings &= !(1 << ring);
+        self.pause_ring(ring);
+        s.set_ready(ring, false);
+        s.set_resetting(ring, true);
+        if let Some(queue) = s.ring_mut(ring) {
+            queue.ready = false;
+        }
+    }
+
     pub fn pause_ring(&mut self, ring: u32) {
         if ring < NUM_RINGS {
             self.paused_rings |= 1 << ring;
@@ -1111,6 +1196,9 @@ impl Scheduler {
         let mut earliest: Option<u64> = None;
 
         for ring in 0..NUM_RINGS as usize {
+            if self.quarantined(ring as u32) {
+                continue;
+            }
             for slot in self.inflight[ring].iter().flatten() {
                 if let Some(deadline) = self.jobs[*slot as usize].deadline_ms {
                     earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
@@ -1127,6 +1215,9 @@ impl Scheduler {
         let mut best: Option<TimedOutJob> = None;
 
         for ring in 0..NUM_RINGS as usize {
+            if self.quarantined(ring as u32) {
+                continue;
+            }
             for slot in self.inflight[ring].iter().flatten() {
                 let slot = *slot as usize;
                 let job = &self.jobs[slot];
@@ -1167,6 +1258,91 @@ impl Scheduler {
         best
     }
 
+    /// Skip the expensive diagnostic buffer walk on the first timer sample.
+    pub fn watchdog_sampled(&self, slot: usize) -> bool {
+        self.jobs.get(slot).is_some_and(|job| job.in_use && job.watchdog.is_some())
+    }
+
+    /// Only an overdue, unfaulted, single-buffer GFX head is eligible for
+    /// indexed reads. A nested buffer or prefetched successor is ambiguous.
+    pub fn watch_gfx_ib(&self, s: &SubmitState, due: &TimedOutJob) -> bool {
+        let Some(head) = self.jobs.get(due.slot) else { return false };
+        due.ring == RING_GFX0
+            && !due.is_kernel
+            && !s.is_power_gated(due.ring)
+            && head.desc.num_ibs == 1
+            && !head.guilty
+            && head.fault.is_none()
+            && head.hw == Some((due.ring, due.hw_seq))
+            && self.oldest_inflight(s, due.ring).is_some_and(|j| j.slot == due.slot)
+    }
+
+    /// Called after polling completed fences. A command buffer may still
+    /// execute while the ring pointer stays on the INDIRECT_BUFFER packet.
+    pub fn watchdog_timeout(
+        &mut self,
+        hw: &mut (impl Hardware + GpuMemory),
+        s: &SubmitState,
+        now_ms: u64,
+        gfx_ib: Option<(u64, u32)>,
+    ) -> Option<TimedOutJob> {
+        let due = self.find_timed_out(s, now_ms)?;
+        let remaining = gfx_ib.and_then(|(base, size)| {
+            if !self.watch_gfx_ib(s, &due) {
+                return None;
+            }
+            let ib = self.jobs[due.slot].desc.ibs[0];
+            // Mesa sign-extends the 48-bit GPU VA. The CP reports 48 bits.
+            let address = ib.gpu_address & 0xffff_ffff_ffff;
+            (address != 0 && base == address && size > 0 && size <= ib.length_dw).then_some(size)
+        });
+        let ring = s.ring(due.ring)?;
+        let head = &mut self.jobs[due.slot];
+        let offset = |dw: u32| dw.wrapping_sub(head.dispatch.start_dw) & ring.buf_mask;
+        let cursor = if s.is_power_gated(due.ring) {
+            None
+        } else {
+            (ring.funcs.get_rptr)(ring, hw)
+                .ok()
+                .filter(|&raw| raw != u64::MAX && raw != u64::from(u32::MAX))
+                .map(|raw| offset(raw as u32))
+                .filter(|&dw| dw <= offset(head.dispatch.end_dw))
+        };
+
+        let flush_done = head.dispatch.flush_fence.is_some_and(|seq| seq_passed(s.observed_seq(due.ring), seq));
+        let mut sample = WatchdogSample { ring_dw: cursor, ib_remaining: remaining, flush_done };
+        let delay = if let Some(old) = head.watchdog {
+            let advanced = old.ring_dw.zip(cursor).is_some_and(|(a, b)| b > a)
+                || old.ib_remaining.zip(remaining).is_some_and(|(a, b)| b < a)
+                || (!old.flush_done && flush_done);
+            if head.guilty || head.fault.is_some() || !advanced {
+                return Some(due);
+            }
+            // Backtracking on one counter while another advances must never
+            // renew the deadline later for the same work.
+            sample.ring_dw = old.ring_dw.max(cursor);
+            sample.ib_remaining = match (old.ib_remaining, remaining) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (previous, current) => previous.or(current),
+            };
+            self.timeouts.for_ring_type(ring.funcs.ring_type).unwrap_or(CONFIRM_MS)
+        } else if remaining.is_some() {
+            GFX_IB_CONFIRM_MS
+        } else {
+            CONFIRM_MS
+        };
+        head.watchdog = Some(sample);
+        let deadline = now_ms.saturating_add(delay);
+        // Keep the second credit behind the hardware head during confirmation.
+        for &slot in self.inflight[due.ring as usize].iter().flatten() {
+            let job = &mut self.jobs[slot as usize];
+            if let Some(old) = job.deadline_ms {
+                job.deadline_ms = Some(old.max(deadline));
+            }
+        }
+        None
+    }
+
     /// drm_sched_fault: trigger the timeout check for the job currently on this ring.
     /// If its fence signals before the worker runs, its successor keeps its own timeout.
     pub fn fault_ring(&mut self, s: &SubmitState, ring: u32, vmid: u32) {
@@ -1174,7 +1350,7 @@ impl Scheduler {
             let head = &mut self.jobs[job.slot];
             // Late CP interrupts must not expire another VM's work. An
             // unmatched stall still has its normal watchdog deadline.
-            if head.desc.vmid == vmid {
+            if head.desc.vmid == vmid && !head.guilty {
                 head.guilty = true;
                 head.deadline_ms = Some(0);
             }
@@ -1251,18 +1427,12 @@ impl Scheduler {
             && !self.jobs.iter().any(|job| job.in_use && job.entity as usize == entity && job.fault.is_some())
     }
 
-    /// Only successful hardware retirements on this exact entity count.
-    pub(crate) fn successful_jobs(&self, entity: usize) -> u8 {
-        self.entities.get(entity).map_or(0, |state| state.successful_jobs)
-    }
-
     /// Only the timeout latch may be lifted. Never resurrect a closing entity.
     pub(crate) fn reopen_gfx_entity(&mut self, entity: usize) -> bool {
         let Some(state) = self.entities.get_mut(entity) else { return false };
         if !state.in_use || state.closing || state.ring != Some(RING_GFX0) || state.error != Some(Error::TimedOut) {
             return false;
         }
-        state.successful_jobs = 0;
         state.error = None;
         true
     }
@@ -1280,6 +1450,11 @@ impl Scheduler {
     /// Page directory requested by an in-flight user job.
     pub fn job_pd_address(&self, slot: usize) -> Option<u64> {
         self.jobs.get(slot).filter(|job| job.in_use)?.vm.map(|vm| vm.pd_address)
+    }
+
+    /// Page-table generation selected for the in-flight job.
+    pub fn job_vm_generation(&self, slot: usize) -> Option<u64> {
+        self.jobs.get(slot).filter(|job| job.in_use)?.vm.map(|vm| vm.generation)
     }
 
     /// Inspect the submitted descriptors before recovery discards them.
@@ -1337,7 +1512,7 @@ impl Scheduler {
 
         for place in 0..HW_SUBMISSION {
             // Keep each replay candidate on the in-flight list. If submission
-            // fails partway, the full reset must still be able to fail its fence.
+            // fails partway, retain its fence and memory until safe teardown.
             let slot = match self.inflight[ring_id as usize][place] {
                 Some(slot) => slot as usize,
                 None => continue,
@@ -1357,6 +1532,10 @@ impl Scheduler {
                 self.finish(bridge, slot, Some(error), done);
             } else if self.jobs[slot].in_use {
                 let (_, seq) = self.jobs[slot].hw.ok_or(Error::InvalidArgument)?;
+                // Keep the command bytes pinned even if a later replay fails.
+                if self.jobs[slot].pool_ib.is_none() {
+                    self.jobs[slot].pool_ib = s.ib_pool.hold_for_replay(ring_id, seq);
+                }
                 innocent[innocent_count] = (slot, last_emitted.wrapping_sub(seq));
                 innocent_count += 1;
             }
@@ -1378,7 +1557,11 @@ impl Scheduler {
             let ring = s.ring_mut(ring_id).ok_or(Error::InvalidArgument)?;
             let ring_type = ring.funcs.ring_type;
             let (seq, dispatch) = schedule_traced(hw, ring, &desc)?;
+            if let Some(ib) = self.jobs[slot].pool_ib.take() {
+                s.ib_pool.retire(&ib, ring_id, seq);
+            }
             self.record_vmid(slot, desc.vmid, ring_id, seq);
+            self.jobs[slot].watchdog = None;
             self.jobs[slot].dispatch = dispatch;
             self.jobs[slot].hw = Some((ring_id, seq));
             self.jobs[slot].deadline_ms = self.timeouts.for_ring_type(ring_type).map(|ms| now_ms.saturating_add(ms));
@@ -1388,6 +1571,7 @@ impl Scheduler {
         Ok(reemitted)
     }
 
+    #[cfg(not(target_os = "none"))]
     /// Pre-reset step for a full ASIC reset (RC08, RC12): marks the guilty user entity
     /// (when known), fails all in-flight jobs (TimedOut for guilty, Canceled for others),
     /// and clears VMIDs. Innocent entities remain usable if VRAM is preserved.
@@ -1438,8 +1622,7 @@ impl Scheduler {
             }
         }
 
-        self.vmids = EMPTY_VMIDS;
-        self.vmid_clock = 0;
+        self.invalidate_vmids();
         failed
     }
 }

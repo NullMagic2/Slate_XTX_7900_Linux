@@ -17,6 +17,7 @@ use crate::memory::manager::{MemoryManager, MemoryStorage};
 use crate::memory::vram::{VM_RESERVED_VRAM, VRAM_PAGE_SHIFT};
 use crate::reserve::dmem::DmemCharge;
 use crate::reserve::ledger::{ClientId, LedgerTotals, ProtectedSet};
+use crate::reserve::throttle::low_watermark;
 use crate::uapi::file::FileId;
 
 /// Copies on the copy engine, on the background entity while the restore work moves.
@@ -38,6 +39,9 @@ pub(crate) fn engine_copy<B: MemoryBridge>(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VictimFilter {
     protected: ProtectedSet,
+    /// Protected clients over their reservation: their buffers go last, after every
+    /// unprotected and within-reservation one, so the reserved minimum survives.
+    over: ProtectedSet,
     /// Buffers the desktop holds are protected (they fit the desktop floor).
     shared: bool,
     requester: Option<ClientId>,
@@ -459,6 +463,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         VictimFilter {
             protected: self.ledger.protected_set(),
+            over: self.ledger.over_set(),
             shared: self.ledger.shared_protected(),
             requester,
             now_ns: bridge.now_ns(),
@@ -467,8 +472,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// May eviction take the buffer in slot for the requester? Not a protected
     /// client's buffer (ledger or dmem) unless it is the requester's own, not one that
-    /// moved within the hold interval (RS03, RS07), and not one of running user queues.
-    pub(crate) fn may_evict<B: MemoryBridge>(&self, bridge: &mut B, slot: usize, filter: &VictimFilter) -> bool {
+    /// moved within the hold interval (RS03, RS07), with queue safety checked separately.
+    /// A client over its reservation is protected too, but only up to the minimum: its
+    /// buffers go in the last resort pass, after every other candidate.
+    pub(crate) fn may_evict<B: MemoryBridge>(
+        &self,
+        bridge: &mut B,
+        slot: usize,
+        filter: &VictimFilter,
+        last_resort: bool,
+    ) -> bool {
         let record = &self.bos[slot];
         let client = ClientId::from_raw(record.client);
 
@@ -485,34 +498,41 @@ impl<S: MemoryStorage> MemoryManager<S> {
             }) {
             return false;
         }
-        if !own && (filter.protected.contains(client) || (filter.shared && record.shared_charged)
+        if !own && filter.protected.contains(client) && !(filter.over.contains(client) && last_resort) {
+            return false;
+        }
+        if !own && ((filter.shared && record.shared_charged)
             || record.dmem.as_ref().is_some_and(|charge| charge.protected(bridge))) {
             return false;
         }
 
-        // UQ03: a buffer of a process whose user queues run stays until they are off the
-        // hardware; asking starts that, and a later eviction can take it.
-        !self.user_queues_running(bridge, BoId { slot: slot as u32, generation: record.generation })
+        true
     }
 
-    /// Records a finished eviction: the hold time starts and pressure is on; a buffer
-    /// that left VRAM but prefers it is marked for the restore work, and for its owner's
-    /// context when its VRAM was charged to a dmem cgroup (charged).
-    pub(crate) fn note_evicted<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId, charged: bool) {
-        let now = bridge.now_ns();
-        let slot = id.slot as usize;
+    /// Count every move, but only mark displaced VRAM for restoration. A later
+    /// GTT eviction must preserve the original owner's dmem charge requirement.
+    pub(crate) fn note_evicted<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId, from: Domain, charged: bool) {
+        self.throttle.stats.evictions += 1;
+        let record = &mut self.bos[id.slot as usize];
+        record.moved_ns = bridge.now_ns();
 
-        self.bos[slot].moved_ns = now;
-
-        if self.bos[slot].domain != Domain::Vram && self.bos[slot].preferred & DOMAIN_VRAM != 0 {
-            self.bos[slot].evicted = true;
-            self.bos[slot].restore_in_owner = charged;
+        if from == Domain::Vram && matches!(record.domain, Domain::Gtt | Domain::Cpu)
+            && record.preferred & DOMAIN_VRAM != 0
+        {
+            record.evicted = true;
+            record.restore_in_owner = charged;
         }
+    }
 
-        // Even GTT-only evictions enter pressure. Keep the timer alive
-        // until the quiet-period check can clear it.
+    /// Check usable space after placement. A large request can miss VRAM
+    /// even when there is plenty of room for other clients.
+    pub(crate) fn note_vram_pressure<B: MemoryBridge>(&mut self, bridge: &mut B) -> bool {
+        if self.promotion_space() > low_watermark(self.vram.total_pages() << VRAM_PAGE_SHIFT) {
+            return false;
+        }
+        self.throttle.note_pressure(bridge.now_ns());
         self.restore_armed = true;
-        self.throttle.note_eviction(now);
+        true
     }
 
     /// Records that every victim was protected or held, so the placement falls back.
@@ -520,15 +540,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.throttle.stats.refused += 1;
     }
 
-    /// A new buffer that prefers VRAM but did not get it is pressure too: restore it
-    /// once pressure ends.
+    /// Only schedule background promotion for a fallback caused by scarce VRAM.
     pub(crate) fn note_created<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) {
         let slot = id.slot as usize;
-
-        if self.bos[slot].preferred & DOMAIN_VRAM != 0 && self.bos[slot].domain != Domain::Vram && !self.prefer_shared(id) {
+        if self.bos[slot].preferred & DOMAIN_VRAM != 0 && self.bos[slot].domain != Domain::Vram
+            && !self.prefer_shared(id) && self.note_vram_pressure(bridge)
+        {
             self.bos[slot].evicted = true;
-            self.restore_armed = true;
-            self.throttle.note_pressure(bridge.now_ns());
         }
     }
 
@@ -561,13 +579,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// moving it to the preferred one: the budget is spent or the buffer is held.
     pub(crate) fn hold_in_allowed<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) -> bool {
         let record = &self.bos[id.slot as usize];
-        // Do not let a speculative promotion evict another app's working set
-        // just because the compositor's reserved space looks free.
+        // Avoid swapping a displaced buffer back at the expense of another
+        // resident when the only apparent room is reserved for the desktop.
         let held = record.is_pinned()
             || (record.domain == Domain::Gtt && self.prefer_shared(id))
             || self.moved_bytes >= self.validate_limit
             || self.throttle.recently_moved(record.moved_ns, bridge.now_ns())
-            || (record.domain == Domain::Gtt && self.throttle.under_pressure()
+            || (record.domain == Domain::Gtt && record.evicted
                 && (self.ledger.desktop_floor() != 0 || self.gtt.shared_gui_pages() != 0) && !self.desktop_buffer(id)
                 && !self.ledger.is_protected(ClientId::from_raw(record.client))
                 && record.size > self.promotion_space());

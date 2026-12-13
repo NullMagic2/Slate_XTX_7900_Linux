@@ -1,23 +1,17 @@
 //! Module: slate_xtx::recovery::ladder
-//! Purpose: escalate a hung job or fatal interrupt from per-queue reset to full adapter
-//! reset with a hard deadline, reserve-only memory and terminal device-lost state.
-//! Created: 2026-12-09
-//! Ported from: amdgpu_job.c amdgpu_job_timedout and amdgpu_device.c
-//! amdgpu_device_gpu_recover, pre_asic_reset, post_asic_reset, Linux 7.4-rc6.
-//! Architecture: owns the recovery state machine, trace and MES health cache per device.
-//! Queue resets run through GFX/SDMA/MES/video hooks; escalation walks the eight named
-//! full-reset states using RecoveryGrant from RS01 and Mode1 with PSP fallback.
+//! Purpose: recover a single hardware queue and preserve unrelated clients.
+//! A failed queue reset cannot prove DMA has stopped. Retain its buffers and
+//! stop scheduling that queue. There is no adapter reset fallback.
 
 use core::fmt::{self, Write};
 
 use super::budget::{CoredumpGrant, RecoveryGrant};
 use super::coredump::{CoredumpHeader, CoredumpState};
-use super::mode1::{self, Mode1Bridge, Mode1Method};
 use super::userq::UserQueuePolicy;
 use super::vram_magic::VramResetMagic;
 use crate::error::{Error, Result};
 use crate::firmware::gates::{self, GateId, GateInputs};
-use crate::ip::gfx11::Gfx11;
+use crate::ip::gfx11::{Gfx11, QueueRecovery};
 use crate::ip::{mes11, sdma6, Hardware};
 use crate::owners::objects::ObjectBridge;
 use crate::submit::ctx::{ContextManager, DeviceCounters};
@@ -32,13 +26,6 @@ use crate::submit::GpuMemory;
 
 /// Hard wall-clock deadline for an entire recovery sequence (RC14): 10 seconds.
 pub const DEFAULT_RECOVERY_DEADLINE_MS: u64 = 10_000;
-
-/// Mode1 always counts as losing VRAM, as amdgpu_device_check_vram_lost assumes for
-/// Mode1 and BACO resets.
-pub const MODE1_LOSES_VRAM: bool = true;
-
-/// Maximum states recorded in one ResetTrace.
-pub const TRACE_CAPACITY: usize = 16;
 
 /// Video engine ring kind for RC06 per-ring reset (VCN 4.0 and JPEG 4.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,69 +110,11 @@ impl ResetSource {
     }
 }
 
-/// Named states of the full reset state machine (RC08).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResetState {
     #[default]
     Idle,
-    LockDomain,
-    RevokeCpuMappings,
-    Halt,
-    PreReset,
-    AsicReset,
-    ReInit,
-    Verify,
-    Resume,
-    Done,
     DeviceLost,
-}
-
-/// Recorded execution trace of the most recent full reset (RC08).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResetTrace {
-    pub source: Option<ResetSource>,
-    pub states: [Option<ResetState>; TRACE_CAPACITY],
-    pub len: usize,
-    pub started_ms: u64,
-    pub finished_ms: u64,
-    pub failed_state: Option<ResetState>,
-    pub failed_error: Option<Error>,
-    pub mode1_method: Option<Mode1Method>,
-    pub vram_lost: bool,
-    /// Whether the reset magic itself changed (VRAM counts as lost after Mode1 anyway).
-    pub magic_changed: bool,
-    pub rings_realigned: u32,
-}
-
-impl ResetTrace {
-    pub const EMPTY: ResetTrace = ResetTrace {
-        source: None,
-        states: [None; TRACE_CAPACITY],
-        len: 0,
-        started_ms: 0,
-        finished_ms: 0,
-        failed_state: None,
-        failed_error: None,
-        mode1_method: None,
-        vram_lost: false,
-        magic_changed: false,
-        rings_realigned: 0,
-    };
-
-    fn begin(&mut self, source: ResetSource, now_ms: u64) {
-        *self = ResetTrace { source: Some(source), started_ms: now_ms, ..ResetTrace::EMPTY };
-    }
-
-    fn push(&mut self, state: ResetState) {
-        if self.len < TRACE_CAPACITY {
-            self.states[self.len] = Some(state);
-            self.len += 1;
-        }
-    }
-
-    pub fn visited(&self) -> &[Option<ResetState>] {
-        &self.states[..self.len]
-    }
 }
 
 /// Result returned to the caller of recovery::ladder.
@@ -195,30 +124,21 @@ pub enum ResetOutcome {
     JobAlreadySignaled,
     /// A per-queue reset cleared the hang without a full ASIC reset (RC03-RC06).
     QueueReset { ring: Option<u32>, reemitted: u32 },
-    /// A full Mode1 reset succeeded and the GPU is usable again (RC08-RC12).
-    FullReset { method: Mode1Method, vram_lost: bool },
 }
 
 /// Hardware, bridge and IP lifecycle operations the recovery ladder drives.
-pub trait RecoveryOps: Mode1Bridge {
-    /// Emit live breadcrumbs before a potentially blocking recovery step.
-    fn trace(&mut self, _message: core::fmt::Arguments<'_>) {}
-    /// Last process observed committing the display, if known.
-    fn display_owner(&self) -> Option<u64> {
+pub trait RecoveryOps {
+    fn gfx_resources(&mut self) -> Option<(&Gfx11, &mut crate::userq::manager::UserQueues)> {
         None
     }
+
+    /// Emit live breadcrumbs before a potentially blocking recovery step.
+    fn trace(&mut self, _message: core::fmt::Arguments<'_>) {}
     /// Monotonic clock in milliseconds, used for the RC14 hard recovery deadline.
     fn now_ms(&mut self) -> u64;
     /// Firmware gate inputs (ME/PFP/MEC/MES versions) for FW06 per-queue reset checks.
     fn gate_inputs(&self) -> GateInputs;
-    /// PMFW version from the firmware files, for reports; Mode1 reads the live version
-    /// through the SMU health check.
-    fn pmfw_version(&self) -> u32;
-    /// Fault injection: the next Mode1 skips the SMU and goes through the PSP (RC09).
-    fn force_psp_mode1(&mut self) -> bool {
-        false
-    }
-    /// Marks interrupt processing as stopped (or running again) around a full reset.
+    /// Marks interrupt processing as stopped (or running again) for fatal hardware errors.
     fn set_irq_in_reset(&mut self, in_reset: bool);
     /// Takes scratch pages from the RS01 recovery sub-budget (RC17).
     fn acquire_recovery_grant(&mut self) -> Result<RecoveryGrant>;
@@ -242,21 +162,8 @@ pub trait RecoveryOps: Mode1Bridge {
     ) -> bool;
     /// Revokes all userspace CPU mappings of device memory (unmap_mapping_range, RC15).
     fn revoke_cpu_mappings(&mut self);
-    /// Re-enables CPU mapping faults after a successful reset (RC15).
-    fn restore_cpu_mappings(&mut self);
     /// Sends the DRM wedged uevent (NONE on success, REBIND on device lost, RC13).
     fn send_wedged(&mut self, needs_rebind: bool, guilty_pid: u64);
-    /// Halts IP blocks before Mode1 reset (suspend phases, RC08 Halt).
-    fn halt_blocks(&mut self, hw: &mut (impl Hardware + GpuMemory), s: &mut SubmitState) -> Result<()>;
-    /// Re-initializes IP blocks after Mode1 reset (resume phases, RC08 ReInit).
-    fn reinit_blocks(&mut self, hw: &mut (impl Hardware + GpuMemory), s: &mut SubmitState) -> Result<()>;
-    /// Runs post-reset ring/IB verification and restores page tables if VRAM was lost.
-    fn verify_and_restore(
-        &mut self,
-        hw: &mut (impl Hardware + GpuMemory),
-        s: &mut SubmitState,
-        vram_lost: bool,
-    ) -> Result<()>;
     /// RC14: the device is lost; keep the display on its last frame if one is shown. The
     /// display block (M10, DP05) leaves the current scanout and its pinned buffer in place
     /// and stops touching DCN; without display there is nothing to hold.
@@ -293,20 +200,13 @@ pub trait RecoveryOps: Mode1Bridge {
     ) -> Result<()> {
         Err(Error::NotSupported)
     }
-    /// amdgpu_userq_pre_reset: mapped user queues come off MES (best effort) and are
-    /// marked hung, and every user fence completes, before the blocks halt.
-    fn user_queues_pre_reset(&mut self, _hw: &mut (impl Hardware + GpuMemory), _s: &mut SubmitState) {}
-    /// amdgpu_userq_post_reset: hung user queues are mapped again when VRAM survived.
-    fn user_queues_post_reset(
-        &mut self,
-        _hw: &mut (impl Hardware + GpuMemory),
-        _s: &mut SubmitState,
-        _vram_lost: bool,
-    ) {
+    /// Any doorbell still waiting for confirmed removal.
+    fn pending_release(&self, _doorbell: u32) -> Option<u32> {
+        None
     }
     /// VCN/JPEG per-ring reset hooks (RC06): whether the instance is power gated, its
     /// power gating, and vcn_v4_0_ring_reset or jpeg_v4_0_ring_reset (stop, start, ring
-    /// test). The defaults have no video block, so a video timeout escalates to Mode1.
+    /// test). The defaults have no video block, so a video timeout returns an error.
     fn video_is_power_gated(&mut self, _kind: VideoRingKind, _instance: u32) -> bool {
         false
     }
@@ -336,9 +236,9 @@ pub trait RecoveryOps: Mode1Bridge {
 pub struct RecoveryState {
     pub state: ResetState,
     pub in_progress: bool,
-    /// Terminal state after a failed reset or deadline expiry; cleared only on remove.
+    /// Terminal state after a fatal hardware error; cleared only on remove.
     pub device_lost: bool,
-    /// True while userspace CPU mappings are revoked (during full reset or device lost).
+    /// True while userspace CPU mappings are revoked (device lost).
     pub cpu_mappings_revoked: bool,
     /// Hard wall-clock deadline per recovery attempt (RC14).
     pub deadline_ms: u64,
@@ -348,13 +248,16 @@ pub struct RecoveryState {
     pub coredump: CoredumpState,
     /// The user_queue parameter as the engines resolved it (RC16).
     pub user_queues: UserQueuePolicy,
-    /// Most recent full-reset state trace (RC08).
-    pub last_trace: ResetTrace,
+    /// Most recent failed recovery attempt.
+    pub last_failure: Option<(ResetSource, Error)>,
     /// Cached MES health result for the active recovery attempt (RC07).
     pub mes_health_cached: Option<bool>,
+    /// Writeback word and software fence of an outstanding debugfs test.
+    pub injected: Option<(u32, crate::submit::fence::FenceRef)>,
     pub total_queue_resets: u64,
-    pub total_full_resets: u64,
-    pub total_escalations: u64,
+    pub cp_attempts: u64,
+    pub cp_restarts: u64,
+    pub failed_attempts: u64,
     pub coalesced_requests: u64,
     pub wedged_events_sent: u64,
     pub last_wedged: Option<(bool, u64)>,
@@ -370,11 +273,13 @@ impl RecoveryState {
         vram_magic: VramResetMagic::EMPTY,
         coredump: CoredumpState::EMPTY,
         user_queues: UserQueuePolicy::DEFAULT,
-        last_trace: ResetTrace::EMPTY,
+        last_failure: None,
         mes_health_cached: None,
+        injected: None,
         total_queue_resets: 0,
-        total_full_resets: 0,
-        total_escalations: 0,
+        cp_attempts: 0,
+        cp_restarts: 0,
+        failed_attempts: 0,
         coalesced_requests: 0,
         wedged_events_sent: 0,
         last_wedged: None,
@@ -389,11 +294,13 @@ impl RecoveryState {
         self.vram_magic.clear();
         self.coredump = CoredumpState::EMPTY;
         self.user_queues = UserQueuePolicy::DEFAULT;
-        self.last_trace = ResetTrace::EMPTY;
+        self.last_failure = None;
         self.mes_health_cached = None;
+        self.injected = None;
         self.total_queue_resets = 0;
-        self.total_full_resets = 0;
-        self.total_escalations = 0;
+        self.cp_attempts = 0;
+        self.cp_restarts = 0;
+        self.failed_attempts = 0;
         self.coalesced_requests = 0;
         self.wedged_events_sent = 0;
         self.last_wedged = None;
@@ -411,8 +318,7 @@ impl RecoveryState {
     }
 }
 
-/// Top-level recovery entry point (RC01-RC17): tries a per-queue reset when eligible,
-/// and escalates to the full reset state machine when a lower rung fails or cannot run.
+/// Recover only the affected queue. Unscoped faults never authorize a reset.
 #[allow(clippy::too_many_arguments)]
 pub fn recover<H, B, O>(
     recovery: &mut RecoveryState,
@@ -439,19 +345,19 @@ where
         return Err(Error::Busy);
     }
 
+    if matches!(source, ResetSource::Manual | ResetSource::Resume) {
+        return Err(Error::NotSupported);
+    }
+    let target = match source {
+        ResetSource::VideoTimeout { kind, instance, .. } => video_ring_id(kind, instance),
+        _ => source.ring_id(),
+    };
+    if target.is_some_and(|ring| sched.quarantined(ring)) {
+        return Err(Error::Io);
+    }
     if source.job_finished(hw, s) {
         return Ok(ResetOutcome::JobAlreadySignaled);
     }
-
-    // RC17: recovery must obtain its scratch budget exclusively from the RS01 pool.
-    let grant = match ops.acquire_recovery_grant() {
-        Ok(grant) => grant,
-        Err(error) => {
-            let guilty_pid = guilty_pid_of(&source, contexts);
-            enter_device_lost(recovery, hw, s, sched, contexts, objects, ops, guilty_pid, done);
-            return Err(error);
-        }
-    };
 
     let start_ms = ops.now_ms();
     let deadline = start_ms.saturating_add(recovery.deadline_ms);
@@ -463,91 +369,113 @@ where
     // RC02: capture devcoredump before any reset mutates hardware state.
     capture_coredump_from_reserve(recovery, hw, s, contexts, ops, &source, start_ms, guilty_pid);
 
-    // Capture eligibility before the reset consumes the job. CP faults, VM
-    // faults and non-graphics resets retain their normal cancellation policy.
+    // An uncorrectable hardware error cannot be contained to a queue.
+    // Stop access, leave scanout alone and retain all DMA references.
+    if source.is_ras() {
+        recovery.state = ResetState::DeviceLost;
+        recovery.device_lost = true;
+        recovery.cpu_mappings_revoked = true;
+        recovery.in_progress = false;
+        ops.set_irq_in_reset(true);
+        sched.pause_all();
+        ops.hold_display_static_frame();
+        ops.revoke_cpu_mappings();
+        send_wedged(recovery, ops, true, guilty_pid);
+        return Err(Error::NoDevice);
+    }
+
+    // A successful queue reset and ring test suffice for fresh submissions.
+    // An explicitly faulted or previously blocked context stays blocked.
     let resume_gfx = match source {
         ResetSource::JobTimeout { ring: RING_GFX0, slot, entity, hw_seq, is_kernel: false }
-            if sched.clean_gfx_timeout(slot, entity, hw_seq) =>
+            if sched.clean_gfx_timeout(slot, entity, hw_seq) && contexts.can_resume_gfx(entity) =>
         {
-            let desktop = guilty_pid != 0 && ops.display_owner() == Some(guilty_pid);
-            let jobs = sched.successful_jobs(entity);
-            let resume = contexts.can_resume_gfx(entity, start_ms, jobs, desktop);
-            ops.trace(format_args!(
-                "GFX entity={} completed_since_open_or_reset={} desktop={} eligible={}",
-                entity, jobs, desktop, resume
-            ));
-            resume.then_some(entity)
+            Some(entity)
         }
         _ => None,
     };
 
+    let grant = ops.acquire_recovery_grant();
     // Attempt per-queue reset for job timeouts, CP faults with a known ring, or video.
-    let queue_attempt = match source {
-        // Hardware kept running during the dump. This is the last check
-        // before any reset request can invalidate the fence writeback.
-        ResetSource::JobTimeout { .. } if source.job_finished(hw, s) => Some(Ok(ResetOutcome::JobAlreadySignaled)),
-        ResetSource::JobTimeout { ring, slot, entity, is_kernel, .. } => try_queue_reset(
-            recovery,
-            hw,
-            s,
-            sched,
-            contexts,
-            objects,
-            ops,
-            ring,
-            Some(slot),
-            Some(entity),
-            is_kernel,
-            deadline,
-            done,
-        ),
-        ResetSource::CpFault { ring: Some(ring), .. } => {
-            let oldest = sched.oldest_inflight(s, ring);
-            let slot = oldest.map(|job| job.slot);
-            let entity = oldest.map(|job| job.entity);
-            let is_kernel = oldest.is_some_and(|job| job.is_kernel);
-            try_queue_reset(
-                recovery, hw, s, sched, contexts, objects, ops, ring, slot, entity, is_kernel, deadline, done,
-            )
-        }
-        ResetSource::VideoTimeout { kind, instance, entity } => match video_ring_id(kind, instance) {
-            Some(ring) => {
+    let queue_attempt = match &grant {
+        Err(error) => Some(Err(*error)),
+        Ok(_) => match source {
+            // Hardware kept running during the dump. Check even on old firmware.
+            ResetSource::JobTimeout { .. } if source.job_finished(hw, s) => Some(Ok(ResetOutcome::JobAlreadySignaled)),
+            ResetSource::JobTimeout { ring, slot, entity, is_kernel, .. } => try_queue_reset(
+                &source,
+                recovery,
+                hw,
+                s,
+                sched,
+                contexts,
+                objects,
+                ops,
+                ring,
+                Some(slot),
+                Some(entity),
+                is_kernel,
+                deadline,
+                done,
+            ),
+            ResetSource::CpFault { ring: Some(ring), .. } => {
                 let oldest = sched.oldest_inflight(s, ring);
                 let slot = oldest.map(|job| job.slot);
-                let entity = entity.or(oldest.map(|job| job.entity));
+                let entity = oldest.map(|job| job.entity);
                 let is_kernel = oldest.is_some_and(|job| job.is_kernel);
                 try_queue_reset(
-                    recovery, hw, s, sched, contexts, objects, ops, ring, slot, entity, is_kernel, deadline, done,
+                    &source, recovery, hw, s, sched, contexts, objects, ops, ring, slot, entity, is_kernel, deadline,
+                    done,
                 )
             }
-            None => None,
+            ResetSource::VideoTimeout { kind, instance, entity } => match video_ring_id(kind, instance) {
+                Some(ring) => {
+                    let oldest = sched.oldest_inflight(s, ring);
+                    let slot = oldest.map(|job| job.slot);
+                    let entity = entity.or(oldest.map(|job| job.entity));
+                    let is_kernel = oldest.is_some_and(|job| job.is_kernel);
+                    try_queue_reset(
+                        &source, recovery, hw, s, sched, contexts, objects, ops, ring, slot, entity, is_kernel,
+                        deadline, done,
+                    )
+                }
+                None => None,
+            },
+            ResetSource::KfdQueue { doorbell, owner_pid } => {
+                try_kfd_queue_reset(recovery, hw, s, sched, contexts, objects, ops, doorbell, owner_pid, deadline, done)
+            }
+            _ => None,
         },
-        ResetSource::KfdQueue { doorbell, owner_pid } => {
-            try_kfd_queue_reset(recovery, hw, s, sched, contexts, objects, ops, doorbell, owner_pid, deadline, done)
-        }
-        _ => None,
     };
 
-    if let Some(Ok(outcome)) = queue_attempt {
-        if let (ResetOutcome::QueueReset { .. }, Some(entity)) = (outcome, resume_gfx) {
-            contexts.resume_gfx_context(sched, entity, ops.now_ms());
+    let result = queue_attempt.unwrap_or(Err(Error::NotSupported));
+    match result {
+        Ok(ResetOutcome::QueueReset { .. }) => {
+            if let Some(entity) = resume_gfx {
+                contexts.resume_gfx_context(sched, entity);
+            }
         }
-        recovery.in_progress = false;
-        recovery.state = ResetState::Idle;
-        recovery.mes_health_cached = None;
+        Ok(ResetOutcome::JobAlreadySignaled) => {}
+        Err(error) => {
+            if let Some(ring) = target {
+                // A reset attempt pauses dispatch before touching the queue.
+                // Preflight failures leave its original writeback trustworthy.
+                if sched.is_ring_paused(ring) {
+                    sched.quarantine(s, ring);
+                    ops.trace(format_args!("queue {} offline, retaining in-flight buffers", ring));
+                } else {
+                    sched.defer_watchdog(ring, ops.now_ms());
+                }
+            }
+            recovery.failed_attempts += 1;
+            recovery.last_failure = Some((source, error));
+        }
+    }
+    recovery.in_progress = false;
+    recovery.mes_health_cached = None;
+    if let Ok(grant) = grant {
         ops.release_recovery_grant(grant);
-        return Ok(outcome);
     }
-
-    if queue_attempt.is_some() {
-        recovery.total_escalations += 1;
-    }
-
-    let result = run_full_reset_with_grant(
-        recovery, hw, s, sched, contexts, objects, ops, source, start_ms, deadline, guilty_pid, done,
-    );
-
-    ops.release_recovery_grant(grant);
     result
 }
 
@@ -597,9 +525,10 @@ fn capture_coredump_from_reserve<H: Hardware + GpuMemory, O: RecoveryOps>(
 }
 
 /// Attempts per-queue reset for GFX (RC03), Compute (RC04) or SDMA (RC05).
-/// Returns None when this rung is skipped/escalated, or Some(Ok(QueueReset)) on success.
+/// Returns None when no supported queue reset is available.
 #[allow(clippy::too_many_arguments)]
 fn try_queue_reset<H, B, O>(
+    source: &ResetSource,
     recovery: &mut RecoveryState,
     hw: &mut H,
     s: &mut SubmitState,
@@ -654,10 +583,23 @@ where
         return None;
     }
 
-    // RC07: probe MES with a short deadline first; an unresponsive MES skips straight to Mode1.
-    if !recovery.check_mes_health(hw, s) {
+    // The health query itself can take 250 ms. Trust an exact hardware
+    // completion even when MES missed its own response deadline.
+    let healthy = recovery.check_mes_health(hw, s);
+    if source.job_finished(hw, s) {
+        return Some(Ok(ResetOutcome::JobAlreadySignaled));
+    }
+    if !healthy {
         ops.trace(format_args!("queue reset unavailable: MES health check failed"));
         return None;
+    }
+
+    // The compute recovery path already preempts MES gangs. Check again
+    // before any reset can change writeback. Resume on every exit.
+    let compute = (RING_COMPUTE0..RING_KIQ).contains(&ring_id) && ring_type == RingType::Compute;
+    let suspended = compute && mes11::suspend_all(hw, s).is_ok();
+    if compute && source.job_finished(hw, s) {
+        return Some(mes11::resume_all(hw, s).map(|()| ResetOutcome::JobAlreadySignaled));
     }
 
     sched.pause_ring(ring_id);
@@ -667,10 +609,26 @@ where
         RingType::Gfx if ring_id == RING_GFX0 => {
             let vmid = guilty_slot.map_or(0, |slot| sched.job_vmid(slot));
             let cp_fault = !is_kernel && guilty_slot.is_some_and(|slot| sched.gfx_cp_fault(s, slot));
-            Gfx11::reset_kgq(hw, s, vmid, cp_fault, |msg| ops.trace(msg))
+            match Gfx11::try_reset_kgq(hw, s, vmid, cp_fault, |msg| ops.trace(msg)) {
+                Ok(QueueRecovery::Ready) => Ok(()),
+                Ok(QueueRecovery::Stalled(reason)) => {
+                    if ops.now_ms() >= deadline {
+                        Err(Error::TimedOut)
+                    } else {
+                        restart_gfx(recovery, hw, s, sched, contexts, ops, reason)
+                    }
+                }
+                Err(error) => Err(error),
+            }
         }
-        RingType::Compute if (RING_COMPUTE0..RING_KIQ).contains(&ring_id) => {
-            reset_mes_compute(hw, s, sched, objects, ops, ring_id, done)
+        RingType::Compute if compute => {
+            let hung = if suspended {
+                mes11::HungQueues::default()
+            } else {
+                mes11::detect_hung_queues(hw, s, RingType::Compute).unwrap_or_default()
+            };
+            let result = reset_mes_compute(hw, s, sched, objects, ops, ring_id, &hung, done);
+            result.and(mes11::resume_all(hw, s))
         }
         RingType::Sdma if (RING_SDMA0..RING_MES).contains(&ring_id) => sdma6::reset_queue(hw, s, ring_id - RING_SDMA0),
         _ => Err(Error::InvalidArgument),
@@ -692,6 +650,47 @@ where
         reset_res,
         done,
     )
+}
+
+/// The device lock excludes submissions. Only idle kernel compute queues
+/// can be rebuilt without dropping a job or advancing somebody else's fence.
+#[inline(never)]
+fn restart_gfx<H: Hardware + GpuMemory, O: RecoveryOps>(
+    recovery: &mut RecoveryState,
+    hw: &mut H,
+    s: &mut SubmitState,
+    sched: &mut Scheduler,
+    contexts: &mut ContextManager,
+    ops: &mut O,
+    reason: Error,
+) -> Result<()> {
+    for (index, ring) in s.compute.iter_mut().enumerate() {
+        let seq = ring.fence.sync_seq();
+        if sched.quarantined(RING_COMPUTE0 + index as u32) || !ring.fence.signaled(hw, seq)? {
+            ops.trace(format_args!("CP restart deferred: compute {} not drained", index));
+            return Err(Error::Busy);
+        }
+    }
+    ops.trace(format_args!("graphics queue stalled: parking MES queues for CP restart"));
+    let (gfx, queues) = ops.gfx_resources().ok_or(reason)?;
+    let parked = queues.park_for_cp_restart(hw, s)?;
+    recovery.cp_attempts += 1;
+    let result = gfx.restart_cp(hw, s);
+    if result.is_err() && !s.mes.sched_ready {
+        // CP state is unknown. Keep mappings pinned and stop all affected
+        // queues. The outer recovery path already handles GFX.
+        for id in (RING_COMPUTE0..=RING_KIQ).chain(core::iter::once(RING_MES)) {
+            sched.quarantine(s, id);
+        }
+    } else if let Err(error) = queues.restore_after_cp_restart(hw, s, parked) {
+        ops.trace(format_args!("failed to restore user queue after CP restart: {:?}", error));
+    }
+    ops.trace(format_args!("graphics CP restart result {:?}", result));
+    result?;
+    sched.invalidate_cp_vmids();
+    contexts.invalidate_cp_preambles();
+    recovery.cp_restarts += 1;
+    Ok(())
 }
 
 /// After a queue reset: the guilty job fails, innocent jobs are re-emitted with fresh
@@ -717,9 +716,8 @@ where
     O: RecoveryOps,
 {
     ops.trace(format_args!("ring {} queue reset result {:?}", ring_id, reset_res));
-    if reset_res.is_err() {
-        sched.resume_ring(ring_id);
-        return None;
+    if let Err(error) = reset_res {
+        return Some(Err(error));
     }
 
     let now_ms = ops.now_ms();
@@ -727,8 +725,7 @@ where
         Ok(count) => count,
         Err(error) => {
             ops.trace(format_args!("ring {} job replay failed {:?}", ring_id, error));
-            sched.resume_ring(ring_id);
-            return None;
+            return Some(Err(error));
         }
     };
 
@@ -742,10 +739,33 @@ where
     Some(Ok(ResetOutcome::QueueReset { ring: Some(ring_id), reemitted }))
 }
 
+/// A second compute queue identified by MES has independent ownership.
+fn recover_other_compute(
+    hw: &mut (impl Hardware + GpuMemory),
+    s: &mut SubmitState,
+    sched: &mut Scheduler,
+    objects: &mut impl ObjectBridge,
+    ring: u32,
+    now_ms: u64,
+    done: &mut dyn FnMut(Finished),
+) -> Result<()> {
+    if sched.quarantined(ring) {
+        return Err(Error::Io);
+    }
+    let guilty = sched.oldest_inflight(s, ring).map(|job| job.slot);
+    let result = Gfx11::reset_kcq(hw, s, ring)
+        .and_then(|()| sched.recover_ring_after_queue_reset(hw, s, objects, ring, guilty, now_ms, done).map(|_| ()));
+    if result.is_err() {
+        sched.quarantine(s, ring);
+    }
+    result
+}
+
 /// amdgpu_gfx_reset_mes_compute (RC04): MES suspends every gang; if one would not let go,
 /// MES names the hung compute queues. The guilty kernel queue is reset; any other kernel
 /// compute queue MES found hung is reset too and its jobs re-emitted; a hung user queue
 /// sharing the pipe goes to the user queue manager. Every other gang resumes at the end.
+#[allow(clippy::too_many_arguments)]
 fn reset_mes_compute<H, B, O>(
     hw: &mut H,
     s: &mut SubmitState,
@@ -753,6 +773,7 @@ fn reset_mes_compute<H, B, O>(
     objects: &mut B,
     ops: &mut O,
     ring_id: u32,
+    hung: &mes11::HungQueues,
     done: &mut dyn FnMut(Finished),
 ) -> Result<()>
 where
@@ -760,32 +781,21 @@ where
     B: ObjectBridge,
     O: RecoveryOps,
 {
-    let hung = match mes11::suspend_all(hw, s) {
-        Ok(()) => mes11::HungQueues::default(),
-        Err(_) => mes11::detect_hung_queues(hw, s, RingType::Compute).unwrap_or_default(),
-    };
-
-    let mut result = Gfx11::reset_kcq(hw, s, ring_id);
+    let result = Gfx11::reset_kcq(hw, s, ring_id);
 
     for doorbell in hung.doorbells[..hung.count].iter().copied() {
         let other = (RING_COMPUTE0..RING_KIQ)
             .find(|id| *id != ring_id && s.ring(*id).and_then(|ring| ring.place.doorbell_index) == Some(doorbell));
 
         let reset = match other {
-            Some(other) => {
-                let guilty = sched.oldest_inflight(s, other).map(|job| job.slot);
-                Gfx11::reset_kcq(hw, s, other).and_then(|()| {
-                    sched.recover_ring_after_queue_reset(hw, s, objects, other, guilty, ops.now_ms(), done).map(|_| ())
-                })
-            }
+            Some(other) => recover_other_compute(hw, s, sched, objects, other, ops.now_ms(), done),
             None => ops.reset_hung_user_queue(hw, s, doorbell),
         };
-        if result.is_ok() {
-            result = reset;
+        if let Err(error) = reset {
+            ops.trace(format_args!("secondary compute queue {} failed: {:?}", doorbell, error));
         }
     }
 
-    let _ = mes11::resume_all(hw, s);
     result
 }
 
@@ -801,7 +811,7 @@ pub fn kfd_queue_reset_supported(mes_sched_version: Option<u32>) -> bool {
 /// reset_queues_mes for a KFD queue MES would not take off: with the firmware gate open,
 /// amdgpu_gfx_reset_mes_compute suspends every gang; MES names the hung compute queues,
 /// each is reset (kernel ones with their jobs re-emitted, KFD ones kept off MES), and the
-/// rest resume. Nothing hung: the bad queue is removed instead. A closed gate escalates.
+/// rest resume. Nothing hung: the bad queue is removed instead. An unsupported queue stays pinned.
 #[allow(clippy::too_many_arguments)]
 fn try_kfd_queue_reset<H, B, O>(
     recovery: &mut RecoveryState,
@@ -825,7 +835,6 @@ where
         return Some(Err(Error::TimedOut));
     }
     if !kfd_queue_reset_supported(ops.gate_inputs().mes_sched_version) {
-        // -ENOTRECOVERABLE, then kfd_hws_hang: the whole GPU is reset.
         return Some(Err(Error::NotSupported));
     }
     if !recovery.check_mes_health(hw, s) {
@@ -849,12 +858,7 @@ where
         let kernel = (RING_COMPUTE0..RING_KIQ)
             .find(|id| s.ring(*id).and_then(|ring| ring.place.doorbell_index) == Some(hung_doorbell));
         let reset = match kernel {
-            Some(ring) => {
-                let guilty = sched.oldest_inflight(s, ring).map(|job| job.slot);
-                Gfx11::reset_kcq(hw, s, ring).and_then(|()| {
-                    sched.recover_ring_after_queue_reset(hw, s, objects, ring, guilty, ops.now_ms(), done).map(|_| ())
-                })
-            }
+            Some(ring) => recover_other_compute(hw, s, sched, objects, ring, ops.now_ms(), done),
             None if ops.is_kfd_queue(hung_doorbell) => ops.reset_kfd_queue(hw, s, hung_doorbell),
             None => ops.reset_hung_user_queue(hw, s, hung_doorbell),
         };
@@ -865,7 +869,20 @@ where
     if hung.count == 0 && suspended {
         result = ops.remove_kfd_queue(hw, s, doorbell);
     }
-    let _ = mes11::resume_all(hw, s);
+    // A successful SUSPEND_ALL also stopped other queues of this
+    // eviction. Remove them before RESUME_ALL, or report a failure if still owned.
+    while result.is_ok() {
+        let Some(next) = ops.pending_release(doorbell) else { break };
+        if !suspended || !ops.is_kfd_queue(next) || next == doorbell || ops.now_ms() >= deadline {
+            result = Err(Error::Busy);
+            break;
+        }
+        result = ops.remove_kfd_queue(hw, s, next);
+        if ops.pending_release(doorbell) == Some(next) {
+            result = Err(Error::Busy);
+        }
+    }
+    result = result.and(mes11::resume_all(hw, s));
 
     if let Err(error) = result {
         return Some(Err(error));
@@ -919,187 +936,10 @@ fn video_ring_reset<H: Hardware + GpuMemory, O: RecoveryOps>(
     result
 }
 
-/// Runs the eight-state full reset state machine (RC08-RC15, RC17).
-#[allow(clippy::too_many_arguments)]
-fn run_full_reset_with_grant<H, B, O>(
-    recovery: &mut RecoveryState,
-    hw: &mut H,
-    s: &mut SubmitState,
-    sched: &mut Scheduler,
-    contexts: &mut ContextManager,
-    objects: &mut B,
-    ops: &mut O,
-    source: ResetSource,
-    start_ms: u64,
-    deadline: u64,
-    guilty_pid: u64,
-    done: &mut dyn FnMut(Finished),
-) -> Result<ResetOutcome>
-where
-    H: Hardware + GpuMemory,
-    B: ObjectBridge,
-    O: RecoveryOps,
-{
-    recovery.last_trace.begin(source, start_ms);
-
-    let step_result = execute_full_reset_states(recovery, hw, s, sched, contexts, objects, ops, source, deadline, done);
-
-    match step_result {
-        Ok((method, vram_lost)) => {
-            recovery.state = ResetState::Done;
-            recovery.in_progress = false;
-            recovery.mes_health_cached = None;
-            recovery.last_trace.finished_ms = ops.now_ms();
-            recovery.last_trace.mode1_method = Some(method);
-            recovery.last_trace.vram_lost = vram_lost;
-            recovery.total_full_resets += 1;
-            send_wedged(recovery, ops, false, guilty_pid);
-            Ok(ResetOutcome::FullReset { method, vram_lost })
-        }
-        Err((failed_state, error)) => {
-            recovery.last_trace.failed_state = Some(failed_state);
-            recovery.last_trace.failed_error = Some(error);
-            recovery.last_trace.finished_ms = ops.now_ms();
-            enter_device_lost(recovery, hw, s, sched, contexts, objects, ops, guilty_pid, done);
-            Err(error)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_full_reset_states<H, B, O>(
-    recovery: &mut RecoveryState,
-    hw: &mut H,
-    s: &mut SubmitState,
-    sched: &mut Scheduler,
-    contexts: &mut ContextManager,
-    objects: &mut B,
-    ops: &mut O,
-    source: ResetSource,
-    deadline: u64,
-    done: &mut dyn FnMut(Finished),
-) -> core::result::Result<(Mode1Method, bool), (ResetState, Error)>
-where
-    H: Hardware + GpuMemory,
-    B: ObjectBridge,
-    O: RecoveryOps,
-{
-    let check_deadline = |ops: &mut O, state: ResetState| -> core::result::Result<(), (ResetState, Error)> {
-        ops.trace(format_args!("Mode1 stage {:?}", state));
-        if ops.now_ms() >= deadline {
-            Err((state, Error::TimedOut))
-        } else {
-            Ok(())
-        }
-    };
-
-    // 1. LockDomain: mark reset active across contexts and IH.
-    enter_state(recovery, ResetState::LockDomain);
-    check_deadline(ops, ResetState::LockDomain)?;
-    contexts.counters.in_reset = true;
-    ops.set_irq_in_reset(true);
-
-    // 2. RevokeCpuMappings (RC15): block new faults first, then unmap userspace mappings.
-    enter_state(recovery, ResetState::RevokeCpuMappings);
-    check_deadline(ops, ResetState::RevokeCpuMappings)?;
-    recovery.cpu_mappings_revoked = true;
-    ops.revoke_cpu_mappings();
-
-    // 3. Halt: pause scheduler and stop IP blocks cleanly.
-    enter_state(recovery, ResetState::Halt);
-    check_deadline(ops, ResetState::Halt)?;
-    sched.pause_all();
-    ops.user_queues_pre_reset(hw, s);
-    ops.halt_blocks(hw, s).map_err(|error| (ResetState::Halt, error))?;
-
-    // 4. PreReset (RC10): force-complete every ring in RING_TABLE, including MES and KIQ.
-    enter_state(recovery, ResetState::PreReset);
-    check_deadline(ops, ResetState::PreReset)?;
-    let realigned = s.force_complete_all_rings(hw, objects, Some(Error::Canceled));
-    recovery.last_trace.rings_realigned = realigned;
-
-    // 5. AsicReset (RC09): Mode1 via SMU (0x004e4d00 on PMFW 78.77+) with PSP fallback.
-    enter_state(recovery, ResetState::AsicReset);
-    check_deadline(ops, ResetState::AsicReset)?;
-    let force_psp = ops.force_psp_mode1();
-    let method =
-        mode1::mode1_reset(hw, ops, source.is_ras(), force_psp).map_err(|error| (ResetState::AsicReset, error))?;
-
-    // 6. ReInit: bring IP blocks back and realign every ring's VRAM fence writeback.
-    enter_state(recovery, ResetState::ReInit);
-    check_deadline(ops, ResetState::ReInit)?;
-    ops.reinit_blocks(hw, s).map_err(|error| (ResetState::ReInit, error))?;
-    s.realign_fences_after_reset(hw).map_err(|error| (ResetState::ReInit, error))?;
-
-    // 7. Verify (RC11, RC12): check VRAM reset magic, abort in-flight jobs, verify rings.
-    enter_state(recovery, ResetState::Verify);
-    check_deadline(ops, ResetState::Verify)?;
-    // Mode1 invalidates VRAM by policy. The sentinel is diagnostic only:
-    // neither a match nor a failed sample establishes the state of other buffers.
-    let sample = recovery.vram_magic.check_and_rewrite(hw);
-    recovery.last_trace.magic_changed = sample.unwrap_or(true);
-    ops.trace(format_args!("Mode1 assumes VRAM loss, sentinel changed={:?}", sample));
-    let vram_lost = MODE1_LOSES_VRAM;
-    let guilty_entity = source.guilty_entity().filter(|&e| e >= FIRST_CONTEXT_ENTITY);
-    sched.abort_inflight_for_full_reset(objects, guilty_entity, vram_lost, done);
-    ops.verify_and_restore(hw, s, vram_lost).map_err(|error| (ResetState::Verify, error))?;
-
-    // 8. Resume (RC12, RC15): update context guilt/counters, restore mappings, restart sched.
-    enter_state(recovery, ResetState::Resume);
-    check_deadline(ops, ResetState::Resume)?;
-    contexts.record_reset(guilty_entity, vram_lost, source.is_ras());
-    recovery.cpu_mappings_revoked = false;
-    ops.restore_cpu_mappings();
-    ops.user_queues_post_reset(hw, s, vram_lost);
-    sched.resume_all();
-    ops.set_irq_in_reset(false);
-    contexts.counters.in_reset = false;
-
-    Ok((method, vram_lost))
-}
-
-fn enter_state(recovery: &mut RecoveryState, state: ResetState) {
-    recovery.state = state;
-    recovery.last_trace.push(state);
-}
-
 fn send_wedged<O: RecoveryOps>(recovery: &mut RecoveryState, ops: &mut O, needs_rebind: bool, guilty_pid: u64) {
     ops.send_wedged(needs_rebind, guilty_pid);
     recovery.wedged_events_sent += 1;
     recovery.last_wedged = Some((needs_rebind, guilty_pid));
-}
-
-/// Terminal device-lost transition (RC14): every fence fails with ENODEV, CPU mappings
-/// stay revoked, the wedged uevent asks for REBIND, and display scanout is left untouched.
-#[allow(clippy::too_many_arguments)]
-fn enter_device_lost<H, B, O>(
-    recovery: &mut RecoveryState,
-    hw: &mut H,
-    s: &mut SubmitState,
-    sched: &mut Scheduler,
-    contexts: &mut ContextManager,
-    objects: &mut B,
-    ops: &mut O,
-    guilty_pid: u64,
-    done: &mut dyn FnMut(Finished),
-) where
-    H: Hardware + GpuMemory,
-    B: ObjectBridge,
-    O: RecoveryOps,
-{
-    enter_state(recovery, ResetState::DeviceLost);
-    recovery.device_lost = true;
-    recovery.in_progress = false;
-    recovery.cpu_mappings_revoked = true;
-    recovery.mes_health_cached = None;
-    contexts.counters.in_reset = false;
-    ops.set_irq_in_reset(true);
-
-    ops.hold_display_static_frame();
-    ops.revoke_cpu_mappings();
-    s.force_complete_all_rings(hw, objects, Some(Error::NoDevice));
-    sched.shutdown(objects, Error::NoDevice, done);
-    send_wedged(recovery, ops, true, guilty_pid);
 }
 
 /// Formats the debugfs recovery status file.
@@ -1127,15 +967,15 @@ pub fn write_report<W: Write + ?Sized>(
     )?;
     writeln!(
         out,
-        "counters: gpu_reset={} vram_lost={} queue_resets={} full_resets={} escalations={} coalesced={} wedged={}",
+        "counters: gpu_reset={} vram_lost={} queue_resets={} full_resets=0 queue_failures={} coalesced={} wedged={}",
         counters.gpu_reset,
         counters.vram_lost,
         recovery.total_queue_resets,
-        recovery.total_full_resets,
-        recovery.total_escalations,
+        recovery.failed_attempts,
         recovery.coalesced_requests,
         recovery.wedged_events_sent
     )?;
+    writeln!(out, "gfx_cp: attempts={} restarted={}", recovery.cp_attempts, recovery.cp_restarts)?;
     writeln!(
         out,
         "coredump: active={} captured={} skipped_duplicates={} last_bytes={}",
@@ -1145,22 +985,8 @@ pub fn write_report<W: Write + ?Sized>(
         recovery.coredump.last_bytes
     )?;
 
-    if let Some(source) = recovery.last_trace.source {
-        write!(
-            out,
-            "last_full_reset: source={} method={:?} vram_lost={} rings_realigned={} states=[",
-            source.label(),
-            recovery.last_trace.mode1_method,
-            recovery.last_trace.vram_lost,
-            recovery.last_trace.rings_realigned
-        )?;
-        for (index, state) in recovery.last_trace.visited().iter().flatten().enumerate() {
-            if index > 0 {
-                write!(out, ",")?;
-            }
-            write!(out, "{:?}", state)?;
-        }
-        writeln!(out, "]")?;
+    if let Some((source, error)) = recovery.last_failure {
+        writeln!(out, "last_failure: {:?} error={:?}", source, error)?;
     }
 
     Ok(())

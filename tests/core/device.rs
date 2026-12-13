@@ -336,7 +336,8 @@ impl ObjectBridge for FakeObjects {
     }
 
     fn alloc_fence_context(&mut self) -> u64 {
-        0
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn create_fence(&mut self, _context: u64, _seqno: u64) -> Result<u64, Error> {
@@ -1102,7 +1103,10 @@ fn submit_cs(
         let mut published = Vec::new();
         let submitted = cs::push_submit_with_fences(
             sched, contexts, s, hw, objects, caller, &parsed, &mut bufs, prepared, &plan,
-            &mut |fence, usage| published.push((fence, usage)),
+            &mut |_, fence, usage| {
+                published.push((fence, usage));
+                Ok(())
+            },
         )?;
         use slate_xtx::memory::fences::Usage;
         for (member, last) in submitted.members.iter().enumerate() {
@@ -1681,34 +1685,25 @@ impl slate_xtx::submit::GpuMemory for ModelHw<'_> {
 
 /// RecoveryOps for the model: grants from a real emergency pool, a fixed clock, and no
 /// full reset (these cases stay on the queue-reset rung).
-struct ModelOps {
+struct ModelOps<'a> {
+    gfx: Option<(&'a slate_xtx::ip::gfx11::Gfx11, &'a mut slate_xtx::userq::manager::UserQueues)>,
     pool: slate_xtx::reserve::pool::EmergencyPool<Vec<u64>>,
     gates: slate_xtx::firmware::gates::GateInputs,
     wedged: Vec<(bool, u64)>,
 }
 
-impl slate_xtx::recovery::mode1::Mode1Bridge for ModelOps {
-    fn pci_save_state(&mut self) -> Result<(), Error> {
-        Ok(())
+impl slate_xtx::recovery::ladder::RecoveryOps for ModelOps<'_> {
+    fn gfx_resources(&mut self) -> Option<(&slate_xtx::ip::gfx11::Gfx11, &mut slate_xtx::userq::manager::UserQueues)> {
+        self.gfx.as_mut().map(|(gfx, queues)| (*gfx, &mut **queues))
     }
-    fn pci_clear_master(&mut self) -> Result<(), Error> {
-        Ok(())
+    fn trace(&mut self, msg: core::fmt::Arguments<'_>) {
+        eprintln!("{msg}");
     }
-    fn pci_restore_state(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-    fn sleep_ms(&mut self, _milliseconds: u32) {}
-}
-
-impl slate_xtx::recovery::ladder::RecoveryOps for ModelOps {
     fn now_ms(&mut self) -> u64 {
         1_000
     }
     fn gate_inputs(&self) -> slate_xtx::firmware::gates::GateInputs {
         self.gates
-    }
-    fn pmfw_version(&self) -> u32 {
-        0
     }
     fn set_irq_in_reset(&mut self, _in_reset: bool) {}
     fn acquire_recovery_grant(&mut self) -> Result<slate_xtx::recovery::budget::RecoveryGrant, Error> {
@@ -1737,36 +1732,58 @@ impl slate_xtx::recovery::ladder::RecoveryOps for ModelOps {
         false
     }
     fn revoke_cpu_mappings(&mut self) {}
-    fn restore_cpu_mappings(&mut self) {}
     fn send_wedged(&mut self, needs_rebind: bool, guilty_pid: u64) {
         self.wedged.push((needs_rebind, guilty_pid));
-    }
-    fn halt_blocks(
-        &mut self,
-        _hw: &mut (impl slate_xtx::ip::Hardware + slate_xtx::submit::GpuMemory),
-        _s: &mut slate_xtx::submit::state::SubmitState,
-    ) -> Result<(), Error> {
-        Err(Error::Busy)
-    }
-    fn reinit_blocks(
-        &mut self,
-        _hw: &mut (impl slate_xtx::ip::Hardware + slate_xtx::submit::GpuMemory),
-        _s: &mut slate_xtx::submit::state::SubmitState,
-    ) -> Result<(), Error> {
-        Err(Error::Busy)
-    }
-    fn verify_and_restore(
-        &mut self,
-        _hw: &mut (impl slate_xtx::ip::Hardware + slate_xtx::submit::GpuMemory),
-        _s: &mut slate_xtx::submit::state::SubmitState,
-        _vram_lost: bool,
-    ) -> Result<(), Error> {
-        Ok(())
     }
 }
 
 #[test]
 fn a_hung_gfx_job_on_the_model_is_reset_through_mes_and_the_innocent_job_runs_again() {
+    exercise_gfx_recovery(GfxCase::Queue);
+}
+
+#[derive(PartialEq)]
+enum GfxCase {
+    Queue,
+    Restart,
+    DirectFault,
+    BusyCompute,
+    StuckHqd,
+    MissingAck,
+    FailedTest,
+}
+
+#[test]
+fn gfx_cp_restart_recovers_direct_fault_when_single_queue_dequeue_sticks() {
+    exercise_gfx_recovery(GfxCase::DirectFault);
+}
+
+#[test]
+fn gfx_cp_restart_never_follows_an_unacknowledged_mes_request() {
+    exercise_gfx_recovery(GfxCase::MissingAck);
+}
+
+#[test]
+fn gfx_cp_restart_does_not_replay_on_failed_scratch_test() {
+    exercise_gfx_recovery(GfxCase::FailedTest);
+}
+
+#[test]
+fn gfx_cp_restart_preserves_other_clients_and_copy_fences() {
+    exercise_gfx_recovery(GfxCase::Restart);
+}
+
+#[test]
+fn gfx_cp_restart_refuses_to_discard_compute_work() {
+    exercise_gfx_recovery(GfxCase::BusyCompute);
+}
+
+#[test]
+fn gfx_cp_restart_never_pulses_reset_with_active_hardware() {
+    exercise_gfx_recovery(GfxCase::StuckHqd);
+}
+
+fn exercise_gfx_recovery(case: GfxCase) {
     use slate_xtx::device::probe::{recovery_parts, service_jobs};
     use slate_xtx::firmware::gates::GateInputs;
     use slate_xtx::recovery::ladder::{recover, ResetOutcome, ResetSource};
@@ -1788,8 +1805,11 @@ fn a_hung_gfx_job_on_the_model_is_reset_through_mes_and_the_innocent_job_runs_ag
 
     // The gfx queue stops executing; both clients' jobs sit on the ring.
     bridge.gpu.hung.insert(bound.submit.gfx[0].place.doorbell_index.unwrap());
-    let hung =
-        submit_cs(&mut bridge, &mut bound, &guilty, guilty_ctx, &[gfx_ib], &[], vec![], &Prepared::default()).unwrap();
+    let mut prepared = Prepared::default();
+    if case == GfxCase::DirectFault {
+        prepared.vm = slate_xtx::submit::sched::VmBinding { vm_id: 2, pd_address: 0x1000, generation: 1 };
+    }
+    let hung = submit_cs(&mut bridge, &mut bound, &guilty, guilty_ctx, &[gfx_ib], &[], vec![], &prepared).unwrap();
     let other =
         submit_cs(&mut bridge, &mut bound, &innocent, innocent_ctx, &[gfx_ib], &[], vec![], &Prepared::default())
             .unwrap();
@@ -1805,14 +1825,34 @@ fn a_hung_gfx_job_on_the_model_is_reset_through_mes_and_the_innocent_job_runs_ag
     pool.refill(&(1..=target).collect::<Vec<u64>>());
     let gates =
         GateInputs { files: bound.psp.firmware.versions, mes_sched_version: Some(bound.submit.mes.sched_version) };
-    let mut ops = ModelOps { pool, gates, wedged: Vec::new() };
+    let mut ops = ModelOps { gfx: None, pool, gates, wedged: Vec::new() };
     let frames_before = bridge.gpu.mes_frames.len();
     let mut objects = bridge.objects();
 
+    bridge.gpu.stall_gfx_until_reset = case != GfxCase::Queue;
+    bridge.gpu.stuck_hqd = case == GfxCase::StuckHqd;
+    bridge.gpu.drop_reset_ack = case == GfxCase::MissingAck;
+    bridge.gpu.fail_cp_test = case == GfxCase::FailedTest;
+    let previous_loss = bound.contexts.counters.vram_lost;
+    assert!(bound.contexts.first_preamble(2, innocent_ctx));
+    bridge.gpu.cp_reset_writes.clear();
+    if case == GfxCase::BusyCompute {
+        bound.submit.compute[0].fence.next_seq();
+    }
+    let direct = case == GfxCase::DirectFault;
+    if direct {
+        let device = &mut *bound;
+        let vmid = device.sched.job_vmid(job.slot);
+        assert_ne!(vmid, 0);
+        device.sched.fault_ring(&device.submit, RING_GFX0, vmid);
+        bridge.gpu.stuck_direct = true;
+    }
+    let copy_seq = bound.submit.sdma[0].fence.next_seq();
     let outcome = {
         let parts = recovery_parts(&mut bound).unwrap();
+        ops.gfx = Some((parts.blocks.gfx, parts.userq));
         let mut hw = ModelHw { bridge: &mut bridge, map: parts.blocks.map };
-        recover(
+        let result = recover(
             parts.recovery,
             &mut hw,
             parts.submit,
@@ -1828,15 +1868,46 @@ fn a_hung_gfx_job_on_the_model_is_reset_through_mes_and_the_innocent_job_runs_ag
                 is_kernel: false,
             },
             &mut |_| {},
-        )
+        );
+        assert!(!parts.submit.sdma[0].fence.signaled(&mut hw, copy_seq).unwrap());
+        result
     };
+    use slate_xtx::regs::gc_11_0_0::grbm_soft_reset as sr;
+    let mask = sr::SOFT_RESET_CP.mask
+        | sr::SOFT_RESET_GFX.mask
+        | sr::SOFT_RESET_CPF.mask
+        | sr::SOFT_RESET_CPC.mask
+        | sr::SOFT_RESET_CPG.mask;
+    if matches!(case, GfxCase::Restart | GfxCase::DirectFault | GfxCase::FailedTest) {
+        assert_eq!(bridge.gpu.cp_reset_writes, vec![mask, 0]);
+    } else {
+        assert!(bridge.gpu.cp_reset_writes.is_empty());
+    }
+    if !matches!(case, GfxCase::Restart | GfxCase::DirectFault | GfxCase::Queue) {
+        assert!(outcome.is_err());
+        assert!(bound.sched.quarantined(RING_GFX0));
+        assert_eq!(
+            bound.sched.quarantined(slate_xtx::submit::state::RING_COMPUTE0),
+            matches!(case, GfxCase::StuckHqd | GfxCase::FailedTest)
+        );
+        assert_eq!(fence_state(other.leader_dma.unwrap()), Some(None));
+        remove(&mut bridge, &mut bound);
+        assert_no_live_owners();
+        return;
+    }
 
     assert_eq!(outcome, Ok(ResetOutcome::QueueReset { ring: Some(RING_GFX0), reemitted: 1 }));
-    assert!(bridge.gpu.mes_frames[frames_before..].contains(&8), "MES got the queue reset frame");
+    assert_eq!(bridge.gpu.mes_frames[frames_before..].contains(&8), !direct);
     assert_eq!(fence_state(hung.leader_dma.unwrap()), Some(Some(Error::TimedOut.to_errno())));
     assert_eq!(fence_state(queued.leader_dma.unwrap()), Some(Some(Error::Canceled.to_errno())));
     assert_eq!(ops.wedged.len(), 1);
     assert!(!ops.wedged[0].0, "a queue reset sends the wedged event with recovery NONE");
+    assert_eq!(bound.contexts.counters.vram_lost, previous_loss);
+    assert_eq!(bound.recovery.cp_restarts, u64::from(case == GfxCase::Restart || direct));
+    if case == GfxCase::Restart || direct {
+        assert!(bound.contexts.first_preamble(2, innocent_ctx));
+    }
+    assert!(bound.submit.mes.sched_ready);
 
     for _ in 0..3 {
         service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
@@ -1845,6 +1916,12 @@ fn a_hung_gfx_job_on_the_model_is_reset_through_mes_and_the_innocent_job_runs_ag
     let device = &mut *bound;
     assert_ne!(device.contexts.query2(&device.sched, 1, guilty_ctx).unwrap() & QUERY2_FLAGS_GUILTY, 0);
     assert_eq!(device.contexts.query2(&device.sched, 2, innocent_ctx).unwrap() & QUERY2_FLAGS_GUILTY, 0);
+
+    if direct {
+        remove(&mut bridge, &mut bound);
+        assert_no_live_owners();
+        return;
+    }
 
     // The client that owned the failed frame can submit fresh work on the same context.
     let fresh =
@@ -1897,7 +1974,7 @@ fn a_hung_compute_job_suspends_mes_gangs_and_resets_every_hung_compute_queue() {
     pool.refill(&(1..=target).collect::<Vec<u64>>());
     let gates =
         GateInputs { files: bound.psp.firmware.versions, mes_sched_version: Some(bound.submit.mes.sched_version) };
-    let mut ops = ModelOps { pool, gates, wedged: Vec::new() };
+    let mut ops = ModelOps { gfx: None, pool, gates, wedged: Vec::new() };
     let frames_before = bridge.gpu.mes_frames.len();
     let mut objects = bridge.objects();
 
@@ -2855,4 +2932,59 @@ fn dispatch_error_leaves_job_cancellable() {
         assert!(sched.destroy_entity(entity));
         assert_eq!(sched.jobs_in_use(), 0);
     }).unwrap();
+}
+
+#[test]
+fn failed_gfx_staging_preserves_context_and_fence_for_retry() {
+    use slate_xtx::device::probe::with_submission;
+    use slate_xtx::submit::ib::{schedule, JobDesc};
+    use slate_xtx::submit::ring::IbRef;
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+    with_submission(&mut bridge, &mut bound, |hw, s, _, _, _| {
+        let ring = &mut s.gfx[0];
+        let mut job = JobDesc::direct(IbRef { gpu_address: ib, length_dw: 5, flags: 0 });
+        job.fence_context = 45;
+        job.vmid = 1;
+        job.vm_flush = Some(0x1001);
+        let before = (ring.wptr, ring.current_ctx, ring.fence.sync_seq());
+        let offset = ring.vram_offset;
+        ring.vram_offset = u64::MAX - 0x10000;
+        assert!(schedule(hw, ring, &job).is_err());
+        ring.vram_offset = offset;
+        assert_eq!((ring.wptr, ring.current_ctx, ring.fence.sync_seq()), before);
+        assert_eq!(schedule(hw, ring, &job), Ok(before.2 + 2));
+        assert_eq!(ring.current_ctx, 45);
+    })
+    .unwrap();
+}
+
+#[test]
+fn resume_rebinds_the_same_vm_before_reusing_its_graphics_context() {
+    use slate_xtx::device::probe::{resume_blocks, service_jobs, suspend_blocks};
+    use slate_xtx::submit::cs::{CsIb, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX, PRIORITY_NORMAL};
+    use slate_xtx::submit::sched::VmBinding;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+    let caller = Caller { file: 1, may_raise_priority: false };
+    let ctx = bound.contexts.alloc(&caller, PRIORITY_NORMAL).unwrap();
+    let gfx = CsIb { flags: 8, va: ib, bytes: 20, engine: (HW_IP_GFX, 0, 0) };
+    let vm = VmBinding { vm_id: 2, pd_address: 0x1001, generation: 2 };
+    let prepared = Prepared { vm, ..Prepared::default() };
+    for pass in 0..4 {
+        if pass == 2 {
+            suspend_blocks(&mut bridge, &mut bound).unwrap();
+            resume_blocks(&mut bridge, &mut bound).unwrap();
+        }
+        let job = submit_cs(&mut bridge, &mut bound, &caller, ctx, &[gfx], &[], vec![], &prepared).unwrap();
+        let trace = bound.sched.dispatch_trace(&job.leader.unwrap()).unwrap();
+        assert_eq!(trace.flush_fence.is_some(), pass % 2 == 0, "page directory on pass {pass}");
+        assert_eq!(trace.context_switch, pass % 2 == 0, "context on pass {pass}");
+        service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    }
+    remove(&mut bridge, &mut bound);
 }

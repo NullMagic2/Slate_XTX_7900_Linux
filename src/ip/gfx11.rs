@@ -287,6 +287,19 @@ fn update<H: Hardware + ?Sized>(hw: &mut H, reg: Reg, change: impl FnOnce(u32) -
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpStart {
+    Boot,
+    PowerResume,
+    EngineRestart,
+}
+
+/// A transport error is never evidence that a queue reset completed.
+pub(crate) enum QueueRecovery {
+    Ready,
+    Stalled(Error),
+}
+
 impl Gfx11 {
     pub const EMPTY: Gfx11 = Gfx11 {
         config: GfxConfig {
@@ -936,20 +949,19 @@ impl Gfx11 {
     }
 
     /// gfx_v11_0_cp_resume with async gfx rings and MES-run KIQ.
-    fn cp_resume<H: Hardware + GpuMemory>(&self, hw: &mut H, s: &mut SubmitState, restarting: bool) -> Result<()> {
+    fn cp_resume<H: Hardware + GpuMemory>(&self, hw: &mut H, s: &mut SubmitState, start: CpStart) -> Result<()> {
+        let restarting = start != CpStart::Boot;
         step(7);
         Self::enable_gui_idle_interrupt(hw, false)?;
         Self::cp_set_doorbell_range(hw)?;
         Self::cp_compute_enable(hw, true)?;
         Self::cp_gfx_enable(hw, true)?;
 
-        // BACO can erase VRAM while the CPU retains the drained timelines.
-        // Restore them before MES waits for a free slot or the first IB
-        // waits for the previous context's fence.
-        if restarting {
+        // Only power resume may restore all drained writebacks. CP restart
+        // must leave live SDMA and video timelines untouched.
+        if start == CpStart::PowerResume {
             s.realign_fences_after_reset(hw)?;
         }
-
         step(8);
         mes11::kiq_hw_init(hw, s, restarting)?;
         step(9);
@@ -962,7 +974,11 @@ impl Gfx11 {
         Self::cp_gfx_start(hw, s)?;
 
         step(13);
-        let tested = ring_test(hw, &mut s.gfx[0]);
+        let tested = ring_test_pattern(
+            hw,
+            &mut s.gfx[0],
+            if start == CpStart::EngineRestart { 0xC0DE_CAFE } else { 0xDEAD_BEEF },
+        );
         s.set_ready(RING_GFX0, tested.is_ok());
         tested?;
 
@@ -976,15 +992,149 @@ impl Gfx11 {
         Ok(())
     }
 
-    /// Choose one reset method before submission. A timed-out MES request
-    /// might still execute, so never follow it with a competing MMIO reset.
+    // gfx_v11_0_soft_reset. Only GFX and the command processors share this
+    // reset domain. Do not reset RLC, the memory hubs, display or SDMA.
+    fn dequeue_cp<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
+        for queue in 0..NUM_QUEUE_PER_MEC_PIPE {
+            for pipe in 0..NUM_PIPE_PER_MEC {
+                grbm_select(hw, 0, pipe, queue, 0)?;
+                hw.write(gc::CP_HQD_DEQUEUE_REQUEST, 2)?;
+                hw.write(gc::SPI_COMPUTE_QUEUE_RESET, 1)?;
+            }
+        }
+        for queue in 0..NUM_QUEUE_PER_ME_PIPE {
+            for pipe in 0..NUM_PIPE_PER_ME {
+                grbm_select(hw, 0, pipe, queue, 0)?;
+                hw.write(gc::CP_GFX_HQD_DEQUEUE_REQUEST, 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_cp_release<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
+        // Confirm *each* HQD before rewriting any queue memory. Use one
+        // shared time budget even if several pipes are slow to drain.
+        let mut budget = USEC_TIMEOUT;
+        for (me, pipes, queues, active) in [
+            (0, NUM_PIPE_PER_ME, NUM_QUEUE_PER_ME_PIPE, gc::CP_GFX_HQD_ACTIVE),
+            (1, NUM_PIPE_PER_MEC, NUM_QUEUE_PER_MEC_PIPE, gc::CP_HQD_ACTIVE),
+        ] {
+            for queue in 0..queues {
+                for pipe in 0..pipes {
+                    grbm_select(hw, me, pipe, queue, 0)?;
+                    while hw.read(active)? & 1 != 0 {
+                        budget = budget.checked_sub(1).ok_or(Error::TimedOut)?;
+                        hw.delay_us(1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_cp<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
+        use gc::grbm_soft_reset as sr;
+        Self::dequeue_cp(hw).and(grbm_select(hw, 0, 0, 0, 0))?;
+        mes11::gfx_index_mutex(hw, true)?;
+        let requested = (|| {
+            hw.write(gc::CP_VMID_RESET, 0xffff_fffe)?;
+            // AMD requires three posted reads before polling HQD release.
+            for _ in 0..3 {
+                hw.read(gc::CP_VMID_RESET)?;
+            }
+            Ok(())
+        })();
+        requested.and(mes11::gfx_index_mutex(hw, false))?;
+
+        Self::wait_cp_release(hw).and(grbm_select(hw, 0, 0, 0, 0))?;
+        let mask = sr::SOFT_RESET_CP.mask
+            | sr::SOFT_RESET_GFX.mask
+            | sr::SOFT_RESET_CPF.mask
+            | sr::SOFT_RESET_CPC.mask
+            | sr::SOFT_RESET_CPG.mask;
+        let saved = hw.read(gc::GRBM_SOFT_RESET)?;
+        if saved & mask != 0 {
+            return Err(Error::Busy);
+        }
+        hw.write(gc::GRBM_SOFT_RESET, saved | mask)?;
+        // Even a failed posting read must not leave the CP held in reset.
+        hw.read(gc::GRBM_SOFT_RESET).map(|_| ()).and(hw.write(gc::GRBM_SOFT_RESET, saved))?;
+        update(hw, gc::CP_SOFT_RESET_CNTL, |v| v | gc::cp_soft_reset_cntl::CMP_HQD_REG_RESET.mask)?;
+        hw.write(gc::CP_ME_CNTL, 0)?;
+        hw.write(gc::CP_MEC_RS64_CNTL, 0)?;
+        for _ in 0..USEC_TIMEOUT {
+            if hw.read(gc::CP_VMID_RESET)? == 0 {
+                return Ok(());
+            }
+            hw.delay_us(1);
+        }
+        Err(Error::TimedOut)
+    }
+
+    /// A failed safe-mode handshake leaves compute untouched. Once the first
+    /// dequeue can be issued the caller must treat the entire CP as unavailable
+    /// until both MES and all of the kernel queues have passed their tests.
+    pub(crate) fn restart_cp<H: Hardware + GpuMemory>(&self, hw: &mut H, s: &mut SubmitState) -> Result<()> {
+        use gc::cp_int_cntl as int;
+        let mask = int::CMP_BUSY_INT_ENABLE.mask
+            | int::CNTX_BUSY_INT_ENABLE.mask
+            | int::CNTX_EMPTY_INT_ENABLE.mask
+            | int::GFX_IDLE_INT_ENABLE.mask;
+        let reset = (|| {
+            Self::set_safe_mode(hw)?;
+            if gc::rlc_safe_mode::CMD.get(hw.read(gc::RLC_SAFE_MODE)?) != 0 {
+                return Err(Error::TimedOut);
+            }
+            let saved = hw.read(gc::CP_INT_CNTL)?;
+            hw.write(gc::CP_INT_CNTL, saved & !mask)?;
+            s.mes.sched_ready = false;
+            s.set_ready(crate::submit::state::RING_MES, false);
+            Self::reset_cp(hw).and(update(hw, gc::CP_INT_CNTL, |v| (v & !mask) | (saved & mask)))
+        })();
+        reset.and(Self::unset_safe_mode(hw))?;
+        let resumed = (|| {
+            self.cp_resume(hw, s, CpStart::EngineRestart).and(grbm_select(hw, 0, 0, 0, 0))?;
+            mes11::resume_all(hw, s)?;
+            mes11::health_check(hw, s)?;
+            Self::enable_cp_interrupts(hw)
+        })();
+        if resumed.is_err() {
+            s.mes.sched_ready = false;
+        }
+        resumed
+    }
+
+    fn enable_cp_interrupts<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
+        Self::set_fault_interrupts(hw, true)?;
+
+        // amdgpu_fence_driver_start_ring takes the EOP interrupt of each ring's pipe.
+        Self::set_eop_interrupt(hw, 0, 0, true)?;
+        for pipe in 0..NUM_PIPE_PER_MEC {
+            Self::set_eop_interrupt(hw, 1, pipe, true)?;
+        }
+        Ok(())
+    }
+
     pub fn reset_kgq<H: Hardware + GpuMemory>(
         hw: &mut H,
         s: &mut SubmitState,
         vmid: u32,
         cp_fault: bool,
-        mut trace: impl FnMut(core::fmt::Arguments<'_>),
+        trace: impl FnMut(core::fmt::Arguments<'_>),
     ) -> Result<()> {
+        match Self::try_reset_kgq(hw, s, vmid, cp_fault, trace)? {
+            QueueRecovery::Ready => Ok(()),
+            QueueRecovery::Stalled(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn try_reset_kgq<H: Hardware + GpuMemory>(
+        hw: &mut H,
+        s: &mut SubmitState,
+        vmid: u32,
+        cp_fault: bool,
+        mut trace: impl FnMut(core::fmt::Arguments<'_>),
+    ) -> Result<QueueRecovery> {
         if !s.mes.sched_ready || !s.mes.enable_legacy_queue_map {
             return Err(Error::NoDevice);
         }
@@ -992,7 +1142,9 @@ impl Gfx11 {
         s.set_ready(RING_GFX0, false);
         if cp_fault {
             trace(format_args!("graphics CP fault: direct queue reset vmid={}", vmid));
-            mes11::reset_queue_mmio_traced(hw, s, RING_GFX0, vmid, &mut trace)?;
+            if !mes11::reset_queue_mmio_traced(hw, s, RING_GFX0, vmid, &mut trace)? {
+                return Ok(QueueRecovery::Stalled(Error::TimedOut));
+            }
         } else {
             if let Err(error) = mes11::reset_legacy_queue(hw, s, RING_GFX0, vmid) {
                 trace(format_args!("MES graphics reset failed: {:?}", error));
@@ -1001,7 +1153,7 @@ impl Gfx11 {
             match ring_test(hw, &mut s.gfx[0]) {
                 Ok(()) => {
                     s.set_ready(RING_GFX0, true);
-                    return Ok(());
+                    return Ok(QueueRecovery::Ready);
                 }
                 Err(Error::TimedOut) => {
                     trace(format_args!("MES reset acknowledged, graphics test stalled, rebuilding queue"))
@@ -1020,15 +1172,20 @@ impl Gfx11 {
         grbm_select(hw, 0, 0, 0, 0)?;
         if active? & 1 != 0 {
             trace(format_args!("graphics queue still active after unmap"));
-            return Err(Error::Busy);
+            return Ok(QueueRecovery::Stalled(Error::Busy));
         }
         Self::init_gfx_queue(hw, &mut s.gfx[0], true)?;
         Self::enable_kgq(hw, s).inspect_err(|_| trace(format_args!("graphics reset: MES remap failed")))?;
         // A delayed write from the first test cannot pass this one.
-        ring_test_pattern(hw, &mut s.gfx[0], 0xBEEF_CAFE)
-            .inspect_err(|_| trace(format_args!("graphics reset: remapped queue failed scratch test")))?;
+        match ring_test_pattern(hw, &mut s.gfx[0], 0xBEEF_CAFE) {
+            Err(Error::TimedOut) => {
+                trace(format_args!("graphics reset: remapped queue failed scratch test"));
+                return Ok(QueueRecovery::Stalled(Error::TimedOut));
+            }
+            other => other?,
+        }
         s.set_ready(RING_GFX0, true);
-        Ok(())
+        Ok(QueueRecovery::Ready)
     }
 
     /// gfx_v11_0_reset_kcq through amdgpu_gfx_mes_reset_queue_start (RC04): GFX 11 resets
@@ -1355,17 +1512,12 @@ impl<C: GfxContext> IpBlock<C> for Gfx11 {
 
         let restarting = hw.restarting();
         let this = *self;
-        hw.with_submit(|hw, s| this.cp_resume(hw, s, restarting))?;
+        let start = if restarting { CpStart::PowerResume } else { CpStart::Boot };
+        hw.with_submit(|hw, s| this.cp_resume(hw, s, start))?;
 
         step(15);
-        Self::set_fault_interrupts(hw, true)?;
+        Self::enable_cp_interrupts(hw)?;
         self.fault_interrupts = true;
-
-        // amdgpu_fence_driver_start_ring takes the EOP interrupt of each ring's pipe.
-        Self::set_eop_interrupt(hw, 0, 0, true)?;
-        for pipe in 0..NUM_PIPE_PER_MEC {
-            Self::set_eop_interrupt(hw, 1, pipe, true)?;
-        }
         step(16);
         Ok(())
     }

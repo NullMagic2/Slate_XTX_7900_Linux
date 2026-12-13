@@ -1,6 +1,6 @@
 //! Module: slate_xtx::recovery::inject
 //! Purpose: fault injection for the recovery suites: the debugfs commands that hang one
-//! ring class, halt MES, or force a full reset through the SMU or the PSP.
+//! ring class or halt MES.
 //! Created: 2026-12-09
 //! Architecture: kernel/recovery.rs parses what root writes to the debugfs recovery file
 //! and runs the command under the device lock. A hang is a kernel job whose IB waits on a
@@ -27,10 +27,6 @@ const CP_POLL_INTERVAL: u32 = 0x4;
 /// One fault-injection command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Injection {
-    /// A full reset, Mode1 through the SMU when it answers ("reset").
-    Reset,
-    /// A full reset with the SMU treated as dead, so Mode1 goes through the PSP.
-    ResetThroughPsp,
     /// MES pipes halted: queue resets must see the failed health check ("halt-mes").
     HaltMes,
     /// A job that never finishes on the first ring of a class ("hang-gfx" and so on).
@@ -44,8 +40,7 @@ pub fn parse(text: &[u8]) -> Result<Injection> {
     }
 
     match text.trim_ascii() {
-        b"reset" => Ok(Injection::Reset),
-        b"reset-psp" => Ok(Injection::ResetThroughPsp),
+        b"reset" | b"reset-psp" => Err(Error::NotSupported),
         b"halt-mes" => Ok(Injection::HaltMes),
         b"hang-gfx" => Ok(Injection::Hang(RingType::Gfx)),
         b"hang-compute" => Ok(Injection::Hang(RingType::Compute)),
@@ -80,14 +75,14 @@ pub fn hang_ib(class: RingType, address: u64, ib: &mut [u32; HANG_IB_DW]) -> Res
 }
 
 /// Pushes a hang onto the first ring of a class as a kernel job. Returns the writeback
-/// slot the job polls, which the caller frees once recovery ran.
+/// slot and its exact fence. Keep the slot until this job has retired.
 pub fn push_hang<H: Hardware + GpuMemory, B: ObjectBridge>(
     hw: &mut H,
     s: &mut SubmitState,
     sched: &mut Scheduler,
     bridge: &mut B,
     class: RingType,
-) -> Result<u32> {
+) -> Result<(u32, crate::submit::fence::FenceRef)> {
     let ring = hang_ring(class)?;
     if !s.is_ready(ring) {
         return Err(Error::NoDevice);
@@ -108,7 +103,7 @@ pub fn push_hang<H: Hardware + GpuMemory, B: ObjectBridge>(
     })();
 
     match pushed {
-        Ok(_) => Ok(slot),
+        Ok(fence) => Ok((slot, fence)),
         Err(error) => {
             s.wb.free(slot);
             Err(error)

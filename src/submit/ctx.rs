@@ -151,10 +151,6 @@ struct Context {
     preamble_presented: bool,
     /// Whether to reject new work. Hang history survives a successful GFX recovery.
     blocked: bool,
-    /// One extra recovery is possible after proven progress within the cooldown.
-    gfx_retry_spent: bool,
-    /// Earliest time a new GFX recovery window may start.
-    gfx_retry_after_ms: u64,
     /// Number of hangs attributed to this context, reported by QUERY_STATE.
     hangs: u32,
     /// Most recent reset classification for this context (GUILTY/INNOCENT/UNKNOWN).
@@ -179,8 +175,6 @@ const EMPTY_CONTEXT: Context = Context {
     stable_pstate: 0,
     preamble_presented: false,
     blocked: false,
-    gfx_retry_spent: false,
-    gfx_retry_after_ms: 0,
     hangs: 0,
     last_reset_status: NO_RESET,
     owner_pid: 0,
@@ -450,31 +444,21 @@ impl ContextManager {
 
     /// Check before record_reset blocks the owner. A previous fatal reset must
     /// stay fatal, even if a different engine on that context was at fault.
-    pub(crate) fn can_resume_gfx(&self, entity: usize, now_ms: u64, jobs: u8, desktop: bool) -> bool {
+    pub(crate) fn can_resume_gfx(&self, entity: usize) -> bool {
         self.gfx_owner(entity).is_some_and(|index| {
             let ctx = &self.contexts[index];
-            // A compositor may be idle between frames. Allow the same single
-            // extra retry as for a shared stall after proven local progress.
-            let progress_retry = jobs != 0 && !ctx.gfx_retry_spent && (desktop || ctx.last_reset_status == INNOCENT_RESET);
-            !ctx.blocked
-                && ctx.vram_lost == self.counters.vram_lost
-                && (now_ms >= ctx.gfx_retry_after_ms
-                    || progress_retry
-                    || (desktop && jobs >= super::sched::GFX_RECOVERY_WINDOW))
+            !ctx.blocked && ctx.vram_lost == self.counters.vram_lost
         })
     }
 
     /// Permit fresh work after the reset and ring test. Keep failed fences and
-    /// reset reports intact. Bound retries without a lifetime ban for rare stalls.
-    pub(crate) fn resume_gfx_context(&mut self, sched: &mut Scheduler, entity: usize, now_ms: u64) {
-        const RETRY_INTERVAL_MS: u64 = 60_000;
+    /// reset reports intact. Never replay the timed-out work.
+    pub(crate) fn resume_gfx_context(&mut self, sched: &mut Scheduler, entity: usize) {
         let Some(index) = self.gfx_owner(entity) else { return };
         if sched.reopen_gfx_entity(entity) {
             let ctx = &mut self.contexts[index];
             ctx.blocked = false;
             ctx.preamble_presented = false;
-            ctx.gfx_retry_spent = now_ms < ctx.gfx_retry_after_ms;
-            ctx.gfx_retry_after_ms = now_ms.saturating_add(RETRY_INTERVAL_MS);
         }
     }
 
@@ -493,9 +477,8 @@ impl ContextManager {
             if !ctx.in_use {
                 continue;
             }
-            let owns_guilty = guilty_entity.is_some_and(|entity| {
-                ctx.entities.iter().flatten().flatten().any(|owned| *owned as usize == entity)
-            });
+            let owns_guilty = guilty_entity
+                .is_some_and(|entity| ctx.entities.iter().flatten().flatten().any(|owned| *owned as usize == entity));
 
             if owns_guilty {
                 ctx.blocked = true;
@@ -537,6 +520,12 @@ impl ContextManager {
             .iter()
             .find(|ctx| ctx.in_use && ctx.entities.iter().flatten().flatten().any(|owned| *owned as usize == entity))
             .map(|ctx| ctx.file)
+    }
+
+    pub(crate) fn invalidate_cp_preambles(&mut self) {
+        for context in &mut self.contexts {
+            context.preamble_presented = false;
+        }
     }
 
     /// True the first time a context submits a preamble IB.

@@ -98,6 +98,8 @@ struct Model {
     frames: Vec<Frame>,
     /// Opcodes MES does not answer, as a wedged MES.
     refuse: HashSet<u32>,
+    refuse_once: Option<u32>,
+    finish_on_suspend: Option<(u64, u64)>,
 }
 
 impl Model {
@@ -113,6 +115,8 @@ impl Model {
             mes_read: 0,
             frames: Vec::new(),
             refuse: HashSet::new(),
+            refuse_once: None,
+            finish_on_suspend: None,
         }
     }
 
@@ -145,12 +149,16 @@ impl Model {
             self.mes_read += api::API_FRAME_SIZE_IN_DWORDS as u64;
 
             let frame = Frame { opcode: (dw[0] >> 4) & 0xff, dw };
-            if self.refuse.contains(&frame.opcode) {
+            if self.refuse.contains(&frame.opcode) || self.refuse_once == Some(frame.opcode) {
+                self.refuse_once = None;
                 self.mes_read = wptr;
                 return;
             }
 
             if frame.opcode == 6 {
+                if let Some((offset, value)) = self.finish_on_suspend.take() {
+                    write_vram64(self, offset, value).unwrap();
+                }
                 let address = frame.u64(api::suspend::SUSPEND_FENCE_ADDR);
                 let value = frame.u32(api::suspend::SUSPEND_FENCE_VALUE) as u64;
                 self.put64(address, value);
@@ -711,10 +719,15 @@ fn rc16_hung_user_queue_is_reset_and_its_fences_cancelled() {
     let mut outcomes = [None; 4];
 
     // Not due yet: nothing happens.
-    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 1_000, &mut outcomes), 0);
+    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 1_000, &timeouts, &mut outcomes), 0);
 
     rig.hw.frames.clear();
-    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 2_000, &mut outcomes), 1);
+    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 2_000, &timeouts, &mut outcomes), 0);
+    assert_eq!(rig.hw.opcodes(), vec![6, 7]);
+    assert_eq!(rig.objects.fences[&fence], None);
+    assert_eq!(rig.userq.next_deadline(), Some(4_000));
+    rig.hw.frames.clear();
+    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 4_000, &timeouts, &mut outcomes), 1);
     assert_eq!(outcomes[0], Some(HangOutcome::Reset { file: FILE, queue_id: 1, owner_pid: 4242 }));
     // RESET of the doorbell only, then REMOVE after reset.
     assert_eq!(rig.hw.opcodes(), vec![8, 3]);
@@ -729,9 +742,83 @@ fn rc16_hung_user_queue_is_reset_and_its_fences_cancelled() {
     let (other, _) = rig.insert(HW_IP_DMA, 0x404);
     rig.userq.signal(&mut rig.hw, &mut rig.objects, other, 3, 5_000, &timeouts).unwrap();
     rig.hw.refuse.insert(8);
-    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 7_000, &mut outcomes), 1);
+    rig.hw.refuse.insert(6);
+    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 7_000, &timeouts, &mut outcomes), 1);
     assert_eq!(outcomes[0], Some(HangOutcome::Escalate { file: FILE, queue_id: 3, owner_pid: 4242 }));
     assert_eq!(rig.userq.stats.escalations, 1);
+}
+
+#[test]
+fn missed_interrupt_and_completion_during_preempt_spare_a_user_queue() {
+    let _guard = serial();
+    let mut rig = Rig::new();
+    rig.open();
+    let (slot, _) = rig.insert(HW_IP_GFX, 0x400);
+    let driver = rig.userq.queue(slot).unwrap().driver;
+    let mut timeouts = TimeoutConfig::DEFAULT;
+    timeouts.gfx_ms = Some(120);
+    let mut out = [None; 2];
+    for value in [10, 20] {
+        rig.userq.signal(&mut rig.hw, &mut rig.objects, slot, value, 0, &timeouts).unwrap();
+    }
+    rig.hw.frames.clear();
+    rig.write_seq64(slot, 10);
+    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 120, &timeouts, &mut out), 0);
+    assert_eq!(rig.userq.next_deadline(), Some(240));
+    assert!(rig.hw.frames.is_empty());
+
+    rig.hw.finish_on_suspend = Some((SEQ64_VRAM + u64::from(driver) * SEQ64_SLOT_BYTES, 20));
+    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 240, &timeouts, &mut out), 0);
+    assert_eq!(rig.hw.opcodes(), vec![6, 7]);
+    assert_eq!(rig.userq.next_deadline(), None);
+    assert!(!rig.userq.fences.has_pending(driver));
+    assert_eq!(rig.userq.queue(slot).unwrap().state, QueueState::Mapped);
+    assert_eq!(rig.userq.stats.queue_resets, 0);
+}
+
+#[test]
+fn failed_preempt_needs_an_actual_queue_reset_ack() {
+    let _guard = serial();
+    let mut rig = Rig::new();
+    rig.open();
+    let (slot, _) = rig.insert(HW_IP_GFX, 0x400);
+    let timeouts = TimeoutConfig::DEFAULT;
+    rig.userq.signal(&mut rig.hw, &mut rig.objects, slot, 10, 0, &timeouts).unwrap();
+    rig.hw.frames.clear();
+    rig.hw.refuse.insert(6);
+    let mut out = [None; 1];
+    assert_eq!(rig.userq.check_hangs(&mut rig.hw, &mut rig.s, &mut rig.objects, 2000, &timeouts, &mut out), 1);
+    assert!(matches!(out[0], Some(HangOutcome::Reset { .. })));
+    assert_eq!(rig.hw.opcodes(), vec![8, 3]);
+}
+
+#[test]
+fn failed_eviction_requires_confirmed_release_before_moving_memory() {
+    let _guard = serial();
+    for stuck in [false, true] {
+        let mut rig = Rig::new();
+        rig.open();
+        let (slot, _) = rig.insert(HW_IP_GFX, 0x400);
+        rig.hw.frames.clear();
+        rig.hw.refuse_once = Some(3);
+        if stuck {
+            rig.hw.refuse.insert(8);
+        }
+        assert_eq!(rig.userq.evict_process(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE, 10), stuck);
+        assert_eq!(rig.userq.process(FILE).unwrap().eviction.is_armed(), stuck);
+        if stuck {
+            assert_eq!(rig.userq.restore_process(&mut rig.hw, &mut rig.s, FILE, 1, &mut |_| true, &mut |_| Some(8)),
+                       Err(Error::Busy));
+            assert!(rig.userq.evict_process(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE, 11));
+            rig.userq.post_reset(&mut rig.hw, &mut rig.s, false).unwrap();
+            assert!(rig.userq.process(FILE).unwrap().eviction.is_signaled());
+            assert_eq!(rig.userq.queue(slot).unwrap().state, QueueState::Unmapped);
+        } else {
+            assert_eq!(rig.hw.opcodes(), vec![8, 3]);
+            assert_eq!(rig.userq.stats.queue_resets, 1);
+            assert_eq!(rig.userq.queue(slot).unwrap().state, QueueState::Hung);
+        }
+    }
 }
 
 // ---- UQ03: eviction fences
@@ -746,7 +833,7 @@ fn uq03_eviction_unmaps_and_restore_marks_invalid_va() {
     assert!(rig.userq.process(FILE).unwrap().eviction.is_armed());
 
     rig.hw.frames.clear();
-    assert!(!rig.userq.evict_process(&mut rig.hw, &mut rig.s, FILE, 100));
+    assert!(!rig.userq.evict_process(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE, 100));
     assert_eq!(rig.hw.opcodes(), vec![3, 3]);
     let process = *rig.userq.process(FILE).unwrap();
     assert!(process.restore_pending);
@@ -756,7 +843,7 @@ fn uq03_eviction_unmaps_and_restore_marks_invalid_va() {
 
     // A second eviction while evicted changes nothing.
     rig.hw.frames.clear();
-    assert!(!rig.userq.evict_process(&mut rig.hw, &mut rig.s, FILE, 100));
+    assert!(!rig.userq.evict_process(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE, 100));
     assert!(rig.hw.frames.is_empty());
 
     // The compute queue's EOP buffer was unmapped meanwhile.
@@ -795,6 +882,25 @@ fn uq03_eviction_unmaps_and_restore_marks_invalid_va() {
     // A closing file shuts its fence down: no restore follows a later eviction.
     rig.userq.process_mut(FILE).unwrap().eviction.shutdown();
     assert!(!rig.userq.process(FILE).unwrap().eviction.is_armed());
+}
+
+#[test]
+fn cp_restart_restores_only_mapped_queues_and_refuses_preempted_gangs() {
+    let _guard = serial();
+    let mut rig = Rig::new();
+    rig.open();
+    let (live, _) = rig.insert(HW_IP_GFX, 0x400);
+    let (idle, _) = rig.insert(HW_IP_COMPUTE, 0x402);
+    rig.userq.unmap(&mut rig.hw, &mut rig.s, idle).unwrap();
+    rig.hw.frames.clear();
+    let parked = rig.userq.park_for_cp_restart(&mut rig.hw, &mut rig.s).unwrap();
+    assert_eq!(parked, 1 << live);
+    rig.userq.restore_after_cp_restart(&mut rig.hw, &mut rig.s, parked).unwrap();
+    assert_eq!(rig.hw.opcodes(), vec![3, 2]);
+    assert_eq!(rig.userq.queue(live).unwrap().state, QueueState::Mapped);
+    assert_eq!(rig.userq.queue(idle).unwrap().state, QueueState::Unmapped);
+    rig.userq.preempt(&mut rig.hw, &mut rig.s, live).unwrap();
+    assert_eq!(rig.userq.park_for_cp_restart(&mut rig.hw, &mut rig.s), Err(Error::Busy));
 }
 
 #[test]
@@ -1047,7 +1153,7 @@ fn kf12_suspended_kfd_queues_stay_off_mes_until_resumed() {
     assert_eq!(rig.hw.opcodes(), vec![3], "suspended once");
 
     // An eviction and restore leave the suspended queue off MES.
-    rig.userq.evict_process(&mut rig.hw, &mut rig.s, FILE, 10);
+    rig.userq.evict_process(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE, 10);
     let mut mapped = |_va: u64| true;
     let mut wptr = |_bo: BoId| Some(0x4000_2000);
     rig.userq.restore_process(&mut rig.hw, &mut rig.s, FILE, 0x7_0000_0001, &mut mapped, &mut wptr).unwrap();
@@ -1109,18 +1215,26 @@ fn kf09_a_kfd_queue_mes_would_not_take_off_is_reset_and_stays_off() {
 
     // MES refuses REMOVE_QUEUE: the eviction fails and leaves the queues hung.
     rig.hw.refuse.insert(3);
-    assert!(rig.userq.evict_process(&mut rig.hw, &mut rig.s, FILE, 10));
+    assert!(rig.userq.evict_process(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE, 10));
     rig.hw.refuse.clear();
     assert_eq!(rig.userq.kfd_hung_doorbell(FILE), Some(0x404));
+    assert!(rig.userq.process(FILE).unwrap().eviction.is_armed());
 
     // MES named the first hung: it is reset and removed, and never mapped again.
     rig.hw.frames.clear();
     assert_eq!(rig.userq.kfd_reset_by_doorbell(&mut rig.hw, &mut rig.s, 0x404), Ok(FILE));
     assert_eq!(rig.hw.opcodes(), vec![8, 3]);
     assert_eq!(rig.userq.kfd_hung_doorbell(FILE), Some(0x406));
+    assert_eq!(rig.userq.pending_release(0x404), Some(0x406));
+    assert_eq!(rig.userq.pending_release(0x408), None);
+    assert!(rig.userq.restore_pending().next().is_none());
+    assert!(rig.userq.process(FILE).unwrap().eviction.is_armed());
     // SUSPEND_ALL took the second off without a hang: it is removed and counts unmapped.
     rig.userq.kfd_remove_by_doorbell(&mut rig.hw, &mut rig.s, 0x406).unwrap();
     assert_eq!(rig.userq.queue(second).unwrap().state, QueueState::Unmapped);
+    assert!(rig.userq.process(FILE).unwrap().eviction.is_signaled());
+    assert_eq!(rig.userq.pending_release(0x404), None);
+    assert_eq!(rig.userq.restore_pending().next(), Some(FILE));
 
     rig.hw.frames.clear();
     let mut mapped = |_va: u64| true;
@@ -1161,7 +1275,7 @@ fn kf13_paused_kfd_queues_stay_off_mes_and_keep_their_mqd_images() {
     let mut desc = rig.desc(HW_IP_COMPUTE, 0x406);
     desc.kfd = Some(KfdQueueDesc { trap_en: true, ..KfdQueueDesc::default() });
     let (second, second_id) = rig.userq.insert(&mut rig.hw, &mut rig.s, &mut rig.objects, desc).unwrap();
-    rig.userq.evict_process(&mut rig.hw, &mut rig.s, FILE, 10);
+    rig.userq.evict_process(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE, 10);
     let mut mapped = |_va: u64| true;
     let mut wptr = |_bo: BoId| Some(0x4000_2000);
     rig.userq.restore_process(&mut rig.hw, &mut rig.s, FILE, 0x7_0000_0001, &mut mapped, &mut wptr).unwrap();

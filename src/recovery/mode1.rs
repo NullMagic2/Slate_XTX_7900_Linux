@@ -4,7 +4,7 @@
 //! Ported from: amdgpu_device.c amdgpu_device_mode1_reset, smu_v13_0_0_ppt.c
 //! smu_v13_0_0_mode1_reset (debug mailbox), and psp_v11_0_mode1_reset's sOS command for
 //! the PSP path (psp_v13_0 leaves that hook empty), Linux 7.4-rc6.
-//! Architecture: recovery::ladder calls mode1_reset during the AsicReset state.
+//! Architecture: hosted mailbox tests only. Excluded from the kernel build.
 //! PCI state save, bus-master clear, sleep and PCI restore go through Mode1Bridge;
 //! register handshakes go through Hardware to smu13, psp13 and nbio_4_3_0.
 

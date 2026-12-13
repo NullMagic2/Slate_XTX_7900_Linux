@@ -38,7 +38,6 @@ struct FakeHw {
     in_s3: bool,
     /// Values the PSP sign-of-life register returns, one per read.
     sol: Vec<u32>,
-    resets: u32,
     slept_ms: u32,
 }
 
@@ -56,7 +55,6 @@ impl FakeHw {
             aspm,
             in_s3: false,
             sol: Vec::new(),
-            resets: 0,
             slept_ms: 0,
         };
         let revision = nbio::rcc_strap0_rcc_dev0_epf0_strap0::STRAP_ATI_REV_ID_DEV0_F0.set(0, STRAP_REVISION);
@@ -129,11 +127,6 @@ impl CommonContext for FakeHw {
 
     fn sleep_ms(&mut self, milliseconds: u32) {
         self.slept_ms += milliseconds;
-    }
-
-    fn reset_asic(&mut self) -> Result<()> {
-        self.resets += 1;
-        Ok(())
     }
 }
 
@@ -250,22 +243,22 @@ fn fini_ungates_then_closes_both_doorbell_apertures() {
 }
 
 #[test]
-fn resume_resets_only_after_an_aborted_s3_suspend() {
+fn resume_refuses_an_aborted_s3_without_resetting_the_card() {
     let mut hw = FakeHw::new();
     let mut common = Soc21Common::EMPTY;
 
     IpBlock::<FakeHw>::resume(&mut common, &mut hw).unwrap();
-    assert_eq!((hw.resets, hw.slept_ms), (0, 0), "no S3, no sampling");
+    assert_eq!(hw.slept_ms, 0, "no S3, no sampling");
 
     hw.in_s3 = true;
     hw.sol = vec![5, 5];
     IpBlock::<FakeHw>::resume(&mut common, &mut hw).unwrap();
-    assert_eq!((hw.resets, hw.slept_ms), (0, 100), "a still sign of life means a clean S3");
+    assert_eq!(hw.slept_ms, 100, "a still sign of life means a clean S3");
 
     hw.sol = vec![5, 6];
-    IpBlock::<FakeHw>::resume(&mut common, &mut hw).unwrap();
-    assert_eq!(hw.resets, 1, "a moving sign of life means the PSP kept running");
-    assert_eq!(hw.get(nbio::RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN), 1);
+    let before = hw.writes.len();
+    assert_eq!(IpBlock::<FakeHw>::resume(&mut common, &mut hw), Err(Error::NoDevice));
+    assert_eq!(hw.writes.len(), before);
 }
 
 #[test]

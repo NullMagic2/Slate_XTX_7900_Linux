@@ -40,7 +40,7 @@ Source formatting, module headers, comments and documentation creation follow
 | Interrupts | IH ring parsing, source routing, every handler | MSI setup and the top-half that calls Rust |
 | Memory | VRAM buddy allocator, GTT manager, placement, eviction, page pool policy, VM page tables, the reserve | Page allocation, DMA mapping, the shrinker registration, mmap fault entry |
 | Submission | Ring writes, fences, scheduler, CS parsing, contexts | DRM ioctl table forwarding to Rust, user copies, dma_fence and syncobj glue |
-| Recovery | The whole ladder and the full reset state machine | Timers, unmap_mapping_range, PCI state save and restore, the wedged uevent |
+| Recovery | Watchdog, queue recovery and fault containment | Timers, unmap_mapping_range and the wedged uevent |
 | Power | SMU mailbox, DPM, gfxoff, BACO, idle memory clock policy | PM callbacks, hwmon registration |
 | Display | State ownership around DC, freeze and replay, validation arenas | DRM KMS object registration; DC itself is vendored C at first |
 | Teardown | Owner types and live counters for every kernel object | drm_dev_enter and drm_dev_exit, final release callbacks |
@@ -100,10 +100,14 @@ Slate protects desktop and recovery allocations separately under memory pressure
   coredumps. A grant covers the entire array. Consumed pages count
   against their quota until refill. No application reserves system RAM through
   the driver, so nothing double counts it. Job fences come from a mempool of
-  4,096 reserved fence objects, so a fence never waits on reclaim. Buffers
-  pressure pushed out of VRAM move back on a low-priority SDMA scheduler entity;
-  a buffer charged to a dmem cgroup moves back in its owner's own ioctl context,
-  so the charge lands on the owner's cgroup.
+  4,096 reserved fence objects, so a fence never waits on reclaim.
+- A VRAM eviction or fallback starts global pressure handling only when usable
+  VRAM is at or below the low watermark (1/32 of VRAM on Navi 31). This excludes
+  unused protected space. After one quiet second and a return to the high
+  watermark (1/16), displaced buffers can move back on a low-priority SDMA
+  scheduler entity. Buffers charged to a dmem cgroup return in their owner's
+  ioctl context. Pressure never triggers inspection or rejection of graphics
+  command contents.
 - A kernel VRAM floor for rings, page tables, MQDs, MES, firmware and scanout
   re-pinning, reserved as fixed ranges before any user allocation.
 - A protected VRAM ledger: the reserved VRAM minimum (reserved_vram_mb, 2 GiB
@@ -119,48 +123,78 @@ Slate protects desktop and recovery allocations separately under memory pressure
 
 ### Recovery
 
-A job timeout (2,000 ms by default per ring class) walks one ladder: queue
-reset through MES when firmware gates pass and MES answers its health check,
-then a Mode1 reset through SMU with PSP as the fallback. Every ring, including
-MES and KIQ rings that have no scheduler, is registered in one ring table that
-the reset path walks, so no fence is left misaligned. The whole recovery has a
-deadline; when it passes the device is marked lost, fences fail, ioctls return
-ENODEV and the wedged uevent tells the compositor. Recovery allocates only from
-the reserve.
+Slate tries queue recovery first. A timeout defaults to 2,000 ms
+per ring class. The driver records a dump from the reserve and checks firmware
+support before issuing a queue reset. A failed firmware health check leaves
+the original fences active so a late completion can still retire normally.
+
+The watchdog uses a one-shot timer for outstanding submissions. When an
+old timer fires after the queue drained or the deadline moved, the worker
+checks software deadlines and returns before inspecting buffers or reading
+GPU state. It leaves the timer idle when no timed jobs remain. Retirement
+renews the next job's deadline on that ring.
+
+At expiry Slate polls fences before considering a reset. For an unfaulted
+single-buffer graphics job, Slate checks whether the command processor
+still points at that buffer. A matching sample gets a 100 ms confirmation
+window. Other jobs use 20 ms. Forward movement within the job's ring
+commands, a decrease in the same buffer's remaining count, or completion
+of that job's VM flush fence earns another timeout interval. A mismatched
+buffer, a rewind or an unreadable counter cannot establish progress.
+Explicit command faults receive only a short completion check. Firmware
+health checks and compute gang suspension can overlap a late completion,
+so Slate checks the job fence again before resetting hardware.
+
+For mapped DRM user queues, an expired deadline first polls for missed
+interrupts. With no progress, Slate asks MES to suspend and resume that
+gang once per pending head. Only the user's own fence proves completion.
+The legacy GFX ring under MES lacks this form of per-job preemption.
+During memory eviction a failed DRM unmap can recover locally. Memory
+stays protected until firmware or a completed reset confirms release.
 
 On a graphics queue timeout Slate identifies the oldest hardware fence when
 two deadlines coincide. A command fault can expire that job early only if
 its VMID matches. The failed job and its queued work get error fences.
 The scheduler skips replay of work with a recorded memory fault and tracks
-every remaining job until replay succeeds or full reset cancels it.
+every remaining job through replay or teardown. For pooled command buffers,
+the scheduler removes the old fence before replay and attaches the replacement
+fence on success. A failed replay leaves the job holding its buffer.
 
 When MES acknowledges a GFX reset but the scratch write times out, Slate
-tries one queue rebuild before Mode1. It waits for MES to unmap the queue
+tries one queue rebuild. It waits for MES to unmap the queue
 and checks that the hardware queue is inactive before clearing any pointers.
 The rebuilt queue must write a different scratch value before the scheduler
-can replay other clients' work. A missing acknowledgement, an active queue
-or a second failed test still requires full recovery.
+can replay other clients' work. A missing firmware acknowledgement stops
+recovery because the pending request might still execute.
 
-After a successful GFX queue reset, a context can submit fresh work if the
-stall had no associated command or memory fault and its VRAM survived.
-Within the next minute, a queue that completed fresh work gets one extra
-retry if it belongs to the display owner or another context also stalled.
-Only the display owner can continue recovering after 60 successful jobs
-between stalls. Closing unrelated files preserves that identity. The last
-open file of the display owner, a DRM master transition or device removal
-clears it. Failed fences, the hang count and reset status remain visible.
+If a directly reset queue remains active, MES confirms removal but hardware
+remains active, or the remapped ring fails its scratch test, Slate can try
+a GFX 11 command processor restart. This is the same hardware domain as
+AMD's gfx_v11_0_soft_reset. It includes compute. Kernel compute fences must
+have completed and MES must release the mapped user queues first. Slate
+checks all affected hardware queues before pulsing only CP, GFX, CPF,
+CPC and CPG. The restart leaves the display controller, memory hubs,
+copy and video engines alone. It never rewrites their fence values.
 
-A full Mode1 reset runs the VBIOS ASIC_INIT command before the first IP
-resume phase, even if BIOS scratch 7 still reports that the card is posted.
-The driver reserves 32 KiB of ATOM workspace at probe and serializes POST
-with display firmware calls. A failed POST stops recovery before display
-replay. Ordinary resume still checks scratch 7, and queue resets skip POST.
+Before replay, the driver reinitializes MES, tests the graphics and compute
+rings, checks firmware health and restores the previously mapped user queues.
+It invalidates cached page directory ownership and context preambles without
+declaring VRAM lost. The recovery report counts CP attempts and successes.
+If restart fails after dequeue starts, the affected queues stay offline
+with their buffers pinned. A desktop that depends on them can still freeze
+and require a reboot. No recovery path requests a whole-card reset.
 
-Mode1 invalidates old contexts and queued memory transfers. The kernel
-rebuilds GART mappings and GPU page tables outside the device lock, before
-reopening CPU access and notifying DRM of success. A failed rebuild leaves
-the device unavailable. Restoring mappings cannot reconstruct lost buffer
-contents. Clients that lose their contexts must recreate graphics resources.
+A successful graphics queue reset admits fresh work even after consecutive
+timeouts without an intervening frame. Hang counts and failed fences remain
+visible. An explicit command or memory fault still blocks the offending
+context. A fatal uncorrectable hardware error stops device access and leaves
+the current scanout in place.
+
+The kernel build excludes Mode1. Probe and resume check whether the VBIOS
+requires POST. A previously running firmware instance no longer triggers a
+whole-card reset on probe. If an interrupted S3 transition leaves the PSP
+running, resume reports an error. Manual adapter reset requests return
+EOPNOTSUPP. Historical mailbox tests run only in the hosted model.
 
 ### The checks belong to these boundaries
 
@@ -175,7 +209,7 @@ contents. Clients that lose their contexts must recreate graphics resources.
 | `gpu:recovery` | Real Navi 31: fault injection that hangs each ring type, then MES and SMU; checks the next desktop frame arrives within the recovery deadline |
 | `gpu:pressure` | Real Navi 31: background VRAM hog; compositor frame times, moves per second, reserve ledger values |
 | `gpu:power` | Real Navi 31: idle power and memory clock with one, two and three displays at mixed refresh rates |
-| `gpu:soak` | Real Navi 31: mode changes, forced resets and reloads; live counters and slab totals return to their start |
+| `gpu:soak` | Real Navi 31: mode changes, queue tests and reloads; live counters and slab totals return to their start |
 
 Hardware suites refuse to run while another driver is bound to the card under
 test, never touch any other GPU in the machine, and need an explicit flag to
@@ -286,16 +320,10 @@ every contract.
   the PMFW powerplay table, and the alerts re-arm after reset and resume. A
   software over-temperature alert is re-checked after 50 ms and a confirmed
   one, or a hardware CTF, powers the system off in order.
-- Recovery (M07) follows the recovery section above: a watchdog on every ring
-  class (lockup_timeout), a coredump into reserve pages before any reset, queue
-  resets (GFX through the MES reset API, compute and SDMA through MMIO, then a
-  remap or resume and a ring test, innocent jobs re-emitted), then the eight-state
-  full reset with Mode1 through the SMU debug mailbox or the PSP, real block halt
-  and re-init, and a deadline that ends in the device-lost state. CPU faults wait
-  out a reset. The debugfs recovery file reports and takes fault-injection
-  commands. Tested on the GPU model; not run on hardware.
-- Power (M09): the SMU 13.0.0 block sits after PSP in the lifecycle, so probe,
-  Mode1 re-init and resume all bring PMFW up the way smu_smc_hw_setup does (the
+- Recovery (M07) uses the per-ring watchdog, reserve-backed coredumps, queue
+  reset, GFX 11 CP restart and replay described above. Debugfs reports queue failures.
+- Power (M09) brings up the SMU 13.0.0 block after PSP at probe and resume
+  following smu_smc_hw_setup (the
   PMFW powerplay table with the VBIOS BoardTable, allowed features, PCIe
   parameters, DPM tables). It serves the upstream power sysfs files (DPM levels,
   performance levels, profiles, OverDrive with gpu_od/fan_ctrl, pp_features),
@@ -312,13 +340,12 @@ every contract.
   remove, so new ioctls fail while open files stay valid until closed; a running reset
   is waited for before teardown; delayed work is owned (DelayedWork) or cancelled
   synchronously at detach. `test.sh core:soak` runs reloads, failed probes, full resets
-  and 10,000 validation arenas on the models; `test.sh gpu:soak` does the same on a
-  bound card (not run yet).
+  and 10,000 validation arenas in the hosted model.
 - User queues (M12): the USERQ, USERQ_SIGNAL and USERQ_WAIT ioctls create GFX, compute
   and SDMA user queues through MES when the user_queue parameter and the firmware gates
   allow it (otherwise ENOTSUPP, as upstream). `src/userq` keeps the queues, their five
   upstream states with a state trace, user fences on a seq64 page mapped read-only into
-  each VM, hang deadlines with MES queue reset and USERQ escalation, and per-process
+  each VM, hang deadlines with MES queue reset and USERQ diagnostics, and per-process
   eviction fences: before the memory manager moves a buffer of such a process, its
   queues come off MES, and a resume work validates the VM and maps them again (or marks
   them INVALID_VA). MQDs, gang and process contexts are pinned VRAM pages charged to the
@@ -337,8 +364,7 @@ every contract.
   fbdev console (DRM's emulation; a dumb buffer's kernel map is its pin in the scanout
   window, read through the VRAM BAR, so it never conflicts with scanout). The display
   block runs last in the lifecycle; every step runs on the manager's own workqueue,
-  so DC gets a fresh stack. Rust owns the frozen state of a reset (replayed, then
-  freed either way), the S3 state, a validation arena per atomic check and the
+  so DC gets a fresh stack. Rust owns the S3 state, a validation arena per atomic check and the
   output timings it hands to power, parses the HDMI Forum VRR range, the AMD vendor
   block and FreeSync video rasters, and decides MST bandwidth (PBN, time slots and the
   DSC fairness between a link's streams, `src/display/mst.rs`); DRM's MST check stays
@@ -353,7 +379,7 @@ every contract.
   chosen only with TMZ, off on GC 11.0.0 as upstream); gfx frames switch TMZ per IB.
   With vcnfw_log=1 the VCN firmware writes a log after fw_shared, read and consumed
   through debugfs amdgpu_vcn_N_fwlog.
-  The ring and IB tests run in one ungated window at probe, resume and reset. A job
+  The ring and IB tests run in one ungated window at probe and resume. A job
   for a gated instance stays queued until begin_use ungates it (the DPG SRAM loads
   through PSP) and takes the video power profile; a delayed work gates an instance one
   second after its last fence and drops the profile with the last VCN instance. The
@@ -362,7 +388,7 @@ every contract.
   model; not run on hardware.
 - Observability (M14): the DRM minor's debugfs directory has upstream's
   `amdgpu_firmware_info` (from the INFO FW_VERSION snapshot), `amdgpu_fence_info`,
-  `amdgpu_gpu_recover` (a full reset, waited for, printing its result) and an
+  `amdgpu_gpu_recover` (returns EOPNOTSUPP) and an
   `amdgpu_ring_NAME` dump for every ring in the ring table, MES and KIQ included, with
   `amdgpu_mqd_NAME` for the rings with an MQD and write-only `amdgpu_error_NAME`. A read
   during a reset waits for it on the device lock; a lost device or a gated video ring is
@@ -375,8 +401,8 @@ every contract.
   table (v2.1, over the SMU I2C bus; reloaded and retired at probe, BADG and RMA past a
   user threshold) and get `dri/N/ras/` with `ras_ctrl` (enable, disable, UMC injection
   through the TA, retire_page) and `ras_eeprom_reset`. The UMC ECC interrupt (DF source 0)
-  runs a RAS work that queries, retires and saves, and resets only for uncorrectable
-  errors; without UMC RAS it is dropped, as upstream. Error counts come from the PMFW
+  runs a RAS work that queries, retires and saves, and reports fatal errors for containment.
+  Without UMC RAS it is dropped, as upstream. Error counts come from the PMFW
   ECC info table where PMFW exports one (MP1 13.0.10), else from the UMC MCA banks, which
   is Navi 31's case; poison mode needs a DF poison query, which Navi 31's DF 4.2 lacks, so
   it stays off, as upstream. The RAS decision is in
@@ -393,11 +419,10 @@ every contract.
   with the GFX 11 CWSR trap handler, a two-page doorbell slice per process). So eviction,
   reset, suspend and teardown treat them like DRM user queues, and KFD needs no user-queue
   firmware. Events use the user-allocated event page; IH hands CP, SDMA and SQ signals,
-  page faults and bad opcodes to a KFD work, and a full reset sets hardware exception
-  events. A KFD queue MES will not take off goes to reset_queues_mes (KF09): with MES
-  scheduler 0x8c or later the recovery work resets the queues MES finds hung and keeps
-  them off, and their processes get the exception events; older MES firmware, as on
-  this card, takes the full reset upstream takes. Round 2 added USERPTR (`kernel/kfd_userptr.rs`: as upstream, the pages are
+  page faults and bad opcodes to a KFD worker. With MES scheduler 0x8c or
+  later, the driver can reset individual hung KFD queues. Only the affected
+  processes receive exception events. On older firmware Slate retains
+  ownership of resources until the hardware confirms release. Round 2 added USERPTR (`kernel/kfd_userptr.rs`: as upstream, the pages are
   faulted in through HMM without pinning under an MMU interval notifier, an invalidation
   takes the process's queues off, and the resume work faults the buffer again and rewrites
   its mappings before they return), the MMIO remap page, dma-buf export, import and info,
@@ -467,7 +492,7 @@ own amdgpu already drives the card and remains the fallback.
 ### Planned phases
 
 1. Build, bridge and bring-up: M01, M02, M03 and the COMMON, GMC, IH, PSP and
-   SMU blocks, enough to post the card, load firmware and reset it.
+   SMU blocks, enough to post the card, load firmware and manage its power.
 2. Submission and recovery: M04, M07 and M08 with GFX, SDMA and MES.
 3. Memory and the reserve: M05 and M06.
 4. Power: M09.
@@ -507,7 +532,7 @@ src/
     psp13.rs                PSP 13 bootloader chain, KM ring, TOC and TMR, engine ucode, RLC autoload, TAs
     psp_training.rs         PSP runtime database and two-stage DRAM training through the bootloader
     psp_report.rs           text of the debugfs firmware file: files, ucode table, PSP state, gates
-    smu13.rs                SMU 13.0.0 message channel, message, table and feature ids, Mode1, thermal IRQs
+    smu13.rs                SMU 13.0.0 message channel, message, table and feature ids, thermal IRQs
     thermal13.rs            THM and MP1 interrupt enable, ack, fan limits and the temperature read
     pptable13.rs            thermal-interrupt view of the PMFW combo table: SW CTF limit and fan-abnormal offset
     gfx11.rs                GFX 11, RLC, IMU, KIQ, CP error handlers
@@ -526,7 +551,7 @@ src/
   memory/                   VRAM buddy allocator, GTT manager, page pool, eviction planner, VM
   reserve/                  RAM emergency pool, kernel floor and scanout window, protected-client ledger,
                             move throttle, restore mover, dmem charges, sysfs text
-  recovery/                 ladder and full reset state machine, Mode1, timeouts, VRAM magic, reserve grants,
+  recovery/                 queue recovery, timeouts, VRAM magic, reserve grants,
                             coredump writer, user queue hang checks, fault injection
   power/                    SMU block and power manager (mod.rs), driver-table layouts, DPM, GFXOFF, OverDrive,
                             profiles, sensors and fan, BACO runtime PM, suspend sequence, idle memory clock policy,

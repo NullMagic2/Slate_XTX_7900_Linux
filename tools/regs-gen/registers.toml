@@ -329,6 +329,8 @@ registers = [
     "regSDMA1_STATUS_REG",
     "regCP_VMID_RESET",
     "regCP_GFX_HQD_ACTIVE",
+    "regCP_GFX_HQD_DEQUEUE_REQUEST",
+    "regCP_SOFT_RESET_CNTL",
     "regSPI_COMPUTE_QUEUE_RESET",
     "regSDMA0_QUEUE_RESET_REQ",
     "regSDMA1_QUEUE_RESET_REQ",

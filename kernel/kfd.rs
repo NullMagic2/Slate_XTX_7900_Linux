@@ -294,9 +294,6 @@ pub fn note_suspend(index: usize, suspended: bool) {
     }
 }
 
-/// kfd_node reset_seq_num per device: full resets KFD reported on SMI.
-static RESET_SEQUENCE: [AtomicU32; MAX_DEVICES] = [const { AtomicU32::new(0) }; MAX_DEVICES];
-
 /// Per device and file: KFD queues MES reset on their own, not yet reported.
 static QUEUES_RESET: [[AtomicBool; FILE_CAPACITY]; MAX_DEVICES] =
     [const { [const { AtomicBool::new(false) }; FILE_CAPACITY] }; MAX_DEVICES];
@@ -2697,24 +2694,6 @@ fn stop_queues(kfd: &mut KfdState, process: ProcessRef, index: usize) {
 }
 
 // ---- reset
-
-/// kgd2kfd_pre_reset's SMI line (kfd_smi_event_update_gpu_reset): a full reset begins,
-/// with its cause. Lock-free, so the recovery work sends it under the device lock.
-pub fn reset_starting(index: usize, cause: smi::ResetCause<'_>) {
-    let Some(counter) = RESET_SEQUENCE.get(index) else {
-        return;
-    };
-    let sequence = counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    smi_emit(0, &smi::gpu_reset(false, sequence, cause));
-}
-
-/// After a full reset (kgd2kfd_post_reset's SMI line, then kfd_signal_reset_event): every
-/// process on the device gets its hardware exception events, memory_lost when VRAM was.
-pub fn reset_done(index: usize, vram_lost: bool) {
-    let sequence = RESET_SEQUENCE.get(index).map_or(0, |counter| counter.load(Ordering::Acquire));
-    smi_emit(0, &smi::gpu_reset(true, sequence, smi::ResetCause::None));
-    signal_reset(index, vram_lost, |_| true);
-}
 
 /// The recovery work, under the device lock, reset a KFD queue of a file through MES.
 pub fn note_queue_reset(index: usize, file: FileId) {

@@ -89,7 +89,7 @@ fn arm_hang_work(index: usize, next: Option<u64>) {
 }
 
 /// Runs the evict-and-restore work after delay_ms.
-fn arm_resume(index: usize, delay_ms: u64) {
+pub(crate) fn arm_resume(index: usize, delay_ms: u64) {
     if attached(index) {
         // SAFETY: index is a device slot; mod_delayed_work never sleeps.
         unsafe { slate_xtx_bridge_userq_resume_arm(index as u32, delay_ms) };
@@ -175,13 +175,12 @@ pub(crate) fn sync_armed(index: usize, file: FileId) {
     }
 }
 
-/// MemoryBridge::user_queues_evict, called by eviction with the memory lock held: the
-/// eviction fence's enable_signaling. A file whose queues run keeps its buffers for now
-/// and its suspend is scheduled; the next eviction pass can take them.
-pub fn eviction_requested(index: usize, file: FileId) -> bool {
+/// Called with the memory lock held. Probing the eviction fence must not queue
+/// work for a file that the LRU scan may skip. Recheck it when requesting suspension.
+pub fn queues_active(index: usize, file: FileId, suspend: bool) -> bool {
     let armed = ARMED.get(index).is_some_and(|bits| bits.test(file));
 
-    if armed {
+    if armed && suspend {
         if let Some(bits) = EVICT_REQUESTED.get(index) {
             bits.set(file, true);
         }
@@ -943,10 +942,21 @@ pub fn evict_for_move(index: usize, file: FileId) -> Result<()> {
     }
 
     let failed = with_device(index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, userq, _, _| userq.evict_process(hw, s, file.0, now_ms()))
-            .unwrap_or(true)
+        if device.userq.process(file.0).is_some_and(|p| p.restore_pending && p.eviction.is_armed()) {
+            return Err(Error::Busy);
+        }
+        // Each MES operation borrows one status slot. If none is available,
+        // the allocator can retry without disturbing a running queue.
+        if !device.submit.mes.sched_ready
+            || device.submit.wb.in_use() as usize == slate_xtx::submit::wb::MAX_WB
+        {
+            return Err(Error::Busy);
+        }
+        with_user_queues(bridge, device, |hw, s, userq, _, objects| {
+            userq.evict_process(hw, s, objects, file.0, now_ms())
+        })
     })
-    .unwrap_or(false);
+    .ok_or(Error::NoDevice)??;
 
     if failed {
         let failure = with_device(index, |_, device| device.userq.last_evict_failure).flatten();
@@ -956,7 +966,7 @@ pub fn evict_for_move(index: usize, file: FileId) -> Result<()> {
         );
 
         // A KFD queue MES would not take off goes to reset_queues_mes; for DRM queues
-        // amdgpu_userq_evict_all recovers the GPU.
+        // Preserve ownership until firmware confirms removal.
         match with_device(index, |_, device| device.userq.kfd_hung_doorbell(file.0)).flatten() {
             Some(doorbell) => {
                 crate::recovery::request_kfd_queue_reset(index, doorbell, crate::kfd::file_tgid(index, file))
@@ -965,10 +975,12 @@ pub fn evict_for_move(index: usize, file: FileId) -> Result<()> {
         }
     }
 
-    // KFD's SMI readers hear of a KFD process's queues leaving (M15; lock-free).
-    crate::kfd::note_queues(index, file, true);
     sync_armed(index, file);
     arm_resume(index, RESTORE_DELAY_MS);
+    if failed {
+        return Err(Error::Busy);
+    }
+    crate::kfd::note_queues(index, file, true);
     report_runtime(index);
     Ok(())
 }
@@ -998,8 +1010,11 @@ pub fn before_va_unmap(index: usize, file: FileId, va: u64, size: u64) -> Result
 
 /// amdgpu_userq_vm_validate_and_restore_queue for one evicted process, memory lock held.
 fn restore_locked(index: usize, state: &mut MemoryState, file: FileId) {
-    let pending = with_device(index, |_, device| device.userq.process(file.0).is_some_and(|p| p.restore_pending))
-        .unwrap_or(false);
+    let pending = with_device(index, |_, device| {
+        !device.recovery.device_lost && !device.contexts.counters.in_reset
+            && device.userq.process(file.0).is_some_and(|p| p.restore_pending && p.eviction.is_signaled())
+    })
+    .unwrap_or(false);
     if !pending {
         return;
     }
@@ -1061,13 +1076,13 @@ pub fn resume_work(cookie: u64) {
 }
 
 /// amdgpu_userq_hang_detect_work for every queue past its deadline; a failed queue
-/// reset asks recovery for a full reset with source USERQ (amdgpu_userq_mgr_reset_work).
+/// reset requests diagnostics while the queue retains its backing memory.
 fn hang_work_run(index: usize) {
     let mut outcomes = [None; MAX_USER_QUEUES];
 
     let _ = with_device(index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, userq, _, objects| {
-            userq.check_hangs(hw, s, objects, now_ms(), &mut outcomes);
+        with_user_queues(bridge, device, |hw, s, userq, timeouts, objects| {
+            userq.check_hangs(hw, s, objects, now_ms(), timeouts, &mut outcomes);
             arm_hang_work(index, userq.next_deadline());
         })
     });

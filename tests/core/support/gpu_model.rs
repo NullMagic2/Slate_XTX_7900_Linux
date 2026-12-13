@@ -102,6 +102,12 @@ pub struct GpuModel {
     /// Queues (by doorbell) that stop executing: their doorbells only record the write
     /// pointer, until a reset or a remap brings them back (recovery tests).
     pub hung: HashSet<u32>,
+    pub stall_gfx_until_reset: bool,
+    pub stuck_hqd: bool,
+    pub stuck_direct: bool,
+    pub drop_reset_ack: bool,
+    pub fail_cp_test: bool,
+    pub cp_reset_writes: Vec<u32>,
     pending: HashMap<u32, u64>,
     /// MES stops answering API frames (recovery tests).
     pub mes_frozen: bool,
@@ -126,7 +132,10 @@ fn at(map: &IpMap, reg: Reg) -> u32 {
 impl GpuModel {
     pub fn new(map: &IpMap, vram_start: u64) -> GpuModel {
         let mut dw = HashMap::new();
-        let regs: [(&'static str, Reg); 27] = [
+        let regs: [(&'static str, Reg); 30] = [
+            ("vmid_reset", gc::CP_VMID_RESET),
+            ("safe_mode", gc::RLC_SAFE_MODE),
+            ("soft_reset", gc::GRBM_SOFT_RESET),
             ("gfx_hqd_active", gc::CP_GFX_HQD_ACTIVE),
             ("sdma0_reset", gc::SDMA0_QUEUE_RESET_REQ),
             ("sdma1_reset", gc::SDMA1_QUEUE_RESET_REQ),
@@ -199,6 +208,12 @@ impl GpuModel {
             interrupts: 0,
             hang: false,
             hung: HashSet::new(),
+            stall_gfx_until_reset: false,
+            stuck_hqd: false,
+            stuck_direct: false,
+            drop_reset_ack: false,
+            fail_cp_test: false,
+            cp_reset_writes: Vec::new(),
             pending: HashMap::new(),
             mes_frozen: false,
             selected: (0, 0, 0),
@@ -219,7 +234,15 @@ impl GpuModel {
 
     /// Answers the registers bring-up polls; None leaves the read to the next double.
     pub fn read(&mut self, dword: u32) -> Option<u32> {
-        if self.is("cp_stat", dword)
+        if self.stuck_direct && self.is("gfx_hqd_active", dword) {
+            return Some(1);
+        }
+        if self.stuck_hqd && self.selected == (0, 0, 1) && self.is("gfx_hqd_active", dword) {
+            return Some(1);
+        }
+        if self.is("safe_mode", dword)
+            || self.is("vmid_reset", dword)
+            || self.is("cp_stat", dword)
             || self.is("hqd_active", dword)
             || self.is("grbm_status", dword)
             || self.is("gfx_hqd_active", dword)
@@ -245,6 +268,18 @@ impl GpuModel {
 
     /// Watches the writes that set up queues and the IH ring; also keeps the value.
     pub fn write(&mut self, dword: u32, value: u32) {
+        if self.is("vmid_reset", dword) && value == 0xffff_fffe {
+            self.stuck_direct = false;
+        }
+        if self.is("soft_reset", dword) {
+            self.cp_reset_writes.push(value);
+            if value & gc::grbm_soft_reset::SOFT_RESET_CP.mask != 0 {
+                self.stall_gfx_until_reset = self.fail_cp_test;
+                self.queues.retain(|_, q| !matches!(q.kind, QueueKind::Cp { .. } | QueueKind::Mes));
+                self.pending.retain(|index, _| self.queues.contains_key(index));
+                self.hung.retain(|index| self.queues.contains_key(index));
+            }
+        }
         self.regs.insert(dword, value);
         self.write_video(dword, value);
         let names =
@@ -510,7 +545,10 @@ impl GpuModel {
         if self.hang {
             return;
         }
-        if self.hung.contains(&index) {
+        if self.hung.contains(&index)
+            || (self.stall_gfx_until_reset
+                && self.queues.get(&index).is_some_and(|q| matches!(q.kind, QueueKind::Cp { me: 0, .. })))
+        {
             self.pending.insert(index, value);
             return;
         }
@@ -680,6 +718,9 @@ impl GpuModel {
 
             let opcode = (frame[0] >> 4) & 0xff;
             self.mes_frames.push(opcode);
+            if self.drop_reset_ack && opcode == 8 {
+                return;
+            }
             let field64 = |byte: usize| frame[byte / 4] as u64 | ((frame[byte / 4 + 1] as u64) << 32);
             let status = match opcode {
                 0 => api::set_hw_resources::API_STATUS,

@@ -237,10 +237,9 @@ impl KernelMemory {
 }
 
 impl MemoryBridge for KernelMemory {
-    /// UQ03: whether the file's user queues still run; asking schedules their eviction.
-    fn user_queues_evict(&mut self, file: FileId) -> bool {
+    fn user_queues_active(&mut self, file: FileId, suspend: bool) -> bool {
         match crate::device_index(self.cookie) {
-            Some(index) => crate::userq::eviction_requested(index, file),
+            Some(index) => crate::userq::queues_active(index, file, suspend),
             None => false,
         }
     }
@@ -925,6 +924,9 @@ pub fn ioctl(cookie: u64, file: u32, drm_file: u64, number: u32, argument: &mut 
     })
 }
 
+// Keep GEM staging and the reply off the shared ioctl frame. Command submission
+// can enter eviction and nested engine submission before returning to it.
+#[inline(never)]
 fn run_gem(
     index: usize,
     slot: &MemorySlot,
@@ -997,12 +999,6 @@ pub fn resume_memory(index: usize) -> Result<()> {
         state.manager.restore_pinned(&mut state.bridge, &mut state.fences).map(|_| ())
     })
     .unwrap_or(Ok(()))
-}
-
-/// After a recovery reset that lost VRAM (RC11): the GART staging binding and every page
-/// table are rewritten by the CPU, outside the device lock (lock order memory, then device).
-pub fn restore_after_reset(index: usize) -> Result<()> {
-    with_memory(index, |state| state.manager.rebuild_after_vram_loss(&mut state.bridge)).ok_or(Error::NoDevice)?
 }
 
 /// dev_pm_ops prepare (S3 and S4): evicts unpinned VRAM to RAM, or refuses the suspend

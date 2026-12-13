@@ -228,17 +228,17 @@ fn mask_text(engine: Engine, inputs: &MaskInputs) -> String {
 #[test]
 fn reset_masks_follow_the_per_queue_gate() {
     let open = mask_inputs(2280, 2410, true);
-    assert_eq!(mask_text(Engine::Gfx, &open), "queue full \n");
-    assert_eq!(mask_text(Engine::Compute, &open), "queue full \n");
+    assert_eq!(mask_text(Engine::Gfx, &open), "queue \n");
+    assert_eq!(mask_text(Engine::Compute, &open), "queue \n");
 
-    // Old CP firmware closes the gate: only the full reset is left on GFX and compute.
+    // Old CP firmware closes the gate: no reset is available on GFX and compute.
     let old = mask_inputs(2279, 2410, true);
-    assert_eq!(mask_text(Engine::Gfx, &old), "full \n");
-    assert_eq!(mask_text(Engine::Compute, &mask_inputs(2280, 2409, true)), "full \n");
+    assert_eq!(mask_text(Engine::Gfx, &old), "unsupported\n");
+    assert_eq!(mask_text(Engine::Compute, &mask_inputs(2280, 2409, true)), "unsupported\n");
 
     // SDMA 6, VCN 4 and JPEG 4 reset queues on bare metal whatever the CP firmware.
     for engine in [Engine::Sdma, Engine::Vcn, Engine::Jpeg] {
-        assert_eq!(mask_text(engine, &old), "queue full \n");
+        assert_eq!(mask_text(engine, &old), "queue \n");
     }
 
     assert_eq!(text(|out| reset_mask::write_mask(out, 0)), "unsupported\n");

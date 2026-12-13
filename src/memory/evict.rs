@@ -6,9 +6,10 @@
 //! Architecture: placement.rs calls make_room when a VRAM allocation or the GTT budget
 //! fails. Victims are the least recently used unpinned buffers outside the current CS
 //! reservation, idle ones before busy ones; reserve::protect narrows the choice to
-//! unprotected buffers outside their hold time (RS03, RS07). Buffers of processes whose
-//! user queues run are skipped (reserve::protect) while the bridge takes those queues off
-//! the hardware (UQ03).
+//! unprotected buffers outside their hold time (RS03, RS07). A client over its
+//! reservation is protected up to the minimum, so its buffers are taken only in a last
+//! resort pass. Running queues block a move. Only if no buffer can move now do
+//! we request suspension for the first otherwise eligible buffer (UQ03).
 
 use crate::error::{Error, Result};
 use crate::memory::bo::{create, BoId, BoState, Domain};
@@ -34,7 +35,8 @@ pub fn evict_target(domain: Domain, flags: u64) -> Option<Domain> {
 
 impl<S: MemoryStorage> MemoryManager<S> {
     /// The least recently used buffer of domain that may be evicted now; with
-    /// idle_only, buffers whose jobs still run are skipped.
+    /// idle_only, buffers whose jobs still run are skipped. With last_resort, buffers
+    /// of clients over their reservation join the candidates, after the others.
     #[allow(clippy::too_many_arguments)]
     fn pick_victim<B: MemoryBridge, F: FenceOps>(
         &mut self,
@@ -45,6 +47,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
         idle_only: bool,
         need_visible: bool,
         filter: &VictimFilter,
+        last_resort: bool,
+        deferred: &mut Option<BoId>,
     ) -> Option<BoId> {
         // Walk from the oldest use (ttm_resource_manager LRU); the first fit wins.
         let mut cursor = self.lru_head;
@@ -67,12 +71,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 continue;
             }
 
-            // The protected desktop floor, app reservations and the hold time (M06).
-            if !self.may_evict(bridge, slot, filter) {
+            if idle_only && !self.idle_for_move(fences, slot) {
                 continue;
             }
 
-            if idle_only && !self.idle_for_move(fences, slot) {
+            // The protected desktop floor, app reservations and the hold time (M06).
+            if !self.may_evict(bridge, slot, filter, last_resort) {
+                continue;
+            }
+            if self.user_queues_running(bridge, id, false) {
+                deferred.get_or_insert(id);
                 continue;
             }
 
@@ -92,14 +100,22 @@ impl<S: MemoryStorage> MemoryManager<S> {
         need_visible: bool,
     ) -> Result<bool> {
         let filter = self.victim_filter(bridge, keep);
-        let victim = match self.pick_victim(bridge, fences, domain, keep, true, need_visible, &filter) {
-            Some(victim) => Some(victim),
-            None => self.pick_victim(bridge, fences, domain, keep, false, need_visible, &filter),
-        };
+        // Idle before busy; buffers of clients over their reservation last, so a
+        // reservation's minimum survives while any ordinary buffer can go.
+        let mut deferred = None;
+        let passes = [(true, false), (false, false), (true, true), (false, true)];
+        let victim = passes.into_iter().find_map(|(idle_only, last_resort)| {
+            self.pick_victim(bridge, fences, domain, keep, idle_only, need_visible, &filter, last_resort, &mut deferred)
+        });
 
         let victim = match victim {
             Some(victim) => victim,
             None => {
+                // Suspend only the queues covering one candidate. A later attempt
+                // must check again before moving it, even if the queues just stopped.
+                if let Some(id) = deferred {
+                    self.user_queues_running(bridge, id, true);
+                }
                 self.note_refused();
                 return Ok(false);
             }
@@ -139,7 +155,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             if moved.is_ok() {
                 self.evictions += 1;
                 self.note_eviction(victim);
-                self.note_evicted(bridge, victim, charged);
+                self.note_evicted(bridge, victim, domain, charged);
                 return Ok(true);
             }
         }
@@ -152,7 +168,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         self.evictions += 1;
         self.note_eviction(victim);
-        self.note_evicted(bridge, victim, charged);
+        self.note_evicted(bridge, victim, domain, charged);
 
         Ok(true)
     }
@@ -174,17 +190,17 @@ impl<S: MemoryStorage> MemoryManager<S> {
     }
 
     /// True when a VM mapping the buffer, or its VM_ALWAYS_VALID owner, belongs to a file
-    /// whose user queues still run; the bridge then schedules their eviction (UQ03).
+    /// whose user queues still run. Suspension must cover all mappings (UQ03).
     #[inline(never)]
-    pub(crate) fn user_queues_running<B: MemoryBridge>(&self, bridge: &mut B, id: BoId) -> bool {
+    fn user_queues_running<B: MemoryBridge>(&self, bridge: &mut B, id: BoId, suspend: bool) -> bool {
         let (mut cursor, owner) = match self.record(id) {
             Ok(record) => (record.mappings, record.vm_owner),
             Err(_) => return false,
         };
-        let mut running = owner.is_some_and(|file| bridge.user_queues_evict(file));
+        let mut running = owner.is_some_and(|file| bridge.user_queues_active(file, suspend));
 
         while cursor != NIL {
-            running |= bridge.user_queues_evict(self.mappings.get(cursor).file);
+            running |= bridge.user_queues_active(self.mappings.get(cursor).file, suspend);
             cursor = self.mappings.next_of_bo(cursor);
         }
 

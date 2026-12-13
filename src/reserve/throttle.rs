@@ -24,8 +24,8 @@ pub const FREE_FILL_DIVISOR: u64 = 4;
 /// A buffer moves between VRAM and system memory at most once per interval (RS07).
 pub const MOVE_INTERVAL_NS: u64 = 1_000_000_000;
 
-/// Pressure begins when an allocation has to evict or fall back, and ends once free
-/// ordinary VRAM stays above the high watermark for CALM_NS without new evictions.
+/// After a VRAM eviction or fallback at or below the low watermark, wait
+/// this long without another such event before checking the high watermark.
 pub const CALM_NS: u64 = 1_000_000_000;
 
 /// The high watermark: 1/16 of VRAM, at least 256 MiB but never above a quarter of
@@ -40,7 +40,7 @@ const NS_PER_US: u64 = 1000;
 /// Counters for sysfs and the pressure suite.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MoveStats {
-    /// Buffers evicted from VRAM, and buffers moved back by the restore work.
+    /// Evictions across all domains and buffers restored to VRAM.
     pub evictions: u64,
     pub restores: u64,
     /// Bytes moved for CS validation, evictions included.
@@ -60,7 +60,7 @@ pub struct MoveStats {
 pub struct Throttle {
     accum_us: i64,
     last_update_us: u64,
-    /// Monotonic time of the last eviction, and whether pressure is on.
+    /// Monotonic time of the last severe shortage, and whether pressure is on.
     last_pressure_ns: u64,
     under_pressure: bool,
     pub stats: MoveStats,
@@ -120,8 +120,8 @@ impl Throttle {
         moved_ns != 0 && now_ns.saturating_sub(moved_ns) < MOVE_INTERVAL_NS
     }
 
-    /// Records pressure: an allocation that had to evict or fall back to system memory.
-    pub fn note_pressure(&mut self, now_ns: u64) {
+    /// Records a placement under severe VRAM pressure.
+    pub(crate) fn note_pressure(&mut self, now_ns: u64) {
         if !self.under_pressure {
             self.stats.pressure_events += 1;
         }
@@ -130,18 +130,12 @@ impl Throttle {
         self.last_pressure_ns = now_ns;
     }
 
-    /// Records an eviction, which is pressure too.
-    pub fn note_eviction(&mut self, now_ns: u64) {
-        self.note_pressure(now_ns);
-        self.stats.evictions += 1;
-    }
-
     /// Records a buffer moved back to VRAM by the restore work.
     pub fn note_restore(&mut self) {
         self.stats.restores += 1;
     }
 
-    /// True when buffers may move back: no eviction for CALM_NS and free_bytes of
+    /// True when buffers may move back: no severe shortage for CALM_NS and free_bytes of
     /// ordinary VRAM at or above the high watermark. Clears pressure when both hold.
     pub fn calm(&mut self, now_ns: u64, free_bytes: u64, vram_bytes: u64) -> bool {
         let quiet = now_ns.saturating_sub(self.last_pressure_ns) >= CALM_NS;

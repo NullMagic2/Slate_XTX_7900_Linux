@@ -768,3 +768,36 @@ fn pool_reclaims_fence_zero_after_sequence_wrap() {
     assert_eq!(pool.alloc(1, |_| u32::MAX), Err(Error::Busy));
     assert!(pool.alloc(full, |_| 0).is_ok());
 }
+
+#[test]
+fn gang_keeps_previous_gfx_dependency_for_its_compute_member() {
+    let mut mgr = Box::new(ContextManager::EMPTY);
+    let mut sched = Box::new(Scheduler::EMPTY);
+    let mut objects = Objects { contexts: 0 };
+    sched.init(&mut objects);
+    let id = mgr.alloc(&caller(1), ctx::PRIORITY_NORMAL).unwrap();
+    let gfx = (ctx::HW_IP_GFX, 0, 0);
+    let entity = mgr.entity(&mut sched, &mut objects, 1, id, gfx).unwrap();
+    let desc = slate_xtx::submit::ib::JobDesc::default();
+    let producer = sched.push(&mut objects, entity, &desc, None, &mut [], 0).unwrap();
+    let mut storage = Storage::new();
+    storage.ibs =
+        [gfx, (ctx::HW_IP_COMPUTE, 0, 0)].map(|engine| CsIb { engine, va: 0x1000, bytes: 16, flags: 0 }).to_vec();
+    for (members, scheduled) in [(1, false), (2, false), (2, true)] {
+        storage.deps = vec![CsDep { ctx: id, engine: gfx, seq: producer.seqno(), scheduled }];
+        let parsed = CsParsed { ctx_id: id, num_ibs: members, num_deps: 1, ..CsParsed::default() };
+        let mut plan = Box::new(cs::Plan::default());
+        cs::plan_submit(
+            &mut sched,
+            &mut mgr,
+            &mut objects,
+            &caller(1),
+            &parsed,
+            &storage.bufs(),
+            &Prepared::default(),
+            &mut plan,
+        )
+        .unwrap();
+        assert_eq!(plan.deps[0], (members == 2).then_some((producer, scheduled)));
+    }
+}

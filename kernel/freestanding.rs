@@ -383,9 +383,6 @@ extern "C" {
     fn slate_xtx_bridge_fence_reserve_create(count: u64) -> i32;
     fn slate_xtx_bridge_fence_reserve_destroy();
     fn slate_xtx_bridge_fence_reserve_available() -> u64;
-    fn slate_xtx_bridge_pci_save_state(pdev: u64) -> i32;
-    fn slate_xtx_bridge_pci_clear_master(pdev: u64);
-    fn slate_xtx_bridge_pci_restore_state(pdev: u64);
     fn slate_xtx_bridge_drm_unmap_cpu(drm: u64);
     fn slate_xtx_bridge_log_timeout_owner(pid: u64);
     fn slate_xtx_bridge_drm_wedged(drm: u64, needs_rebind: u32, pid: u64) -> i32;
@@ -398,7 +395,6 @@ extern "C" {
     fn slate_xtx_bridge_param_user_queue() -> i32;
     fn slate_xtx_bridge_recovery_work_queue(index: u32);
     fn slate_xtx_bridge_recovery_work_cancel(index: u32);
-    fn slate_xtx_bridge_recovery_work_flush(index: u32);
     fn slate_xtx_bridge_observe_attach(index: u32, drm: u64, cookie: u64, engines: u32, ras: u32) -> i32;
     fn slate_xtx_bridge_observe_ring_file(
         index: u32,
@@ -602,23 +598,6 @@ impl ProbeBridge for KernelProbe {
 
     fn trace_pm(&mut self, stage: &str) {
         power::trace_pm(format_args!("{}", stage));
-    }
-
-    fn pci_save_state(&mut self) -> Result<(), Error> {
-        // SAFETY: pdev is the device this probe runs for.
-        let status = unsafe { slate_xtx_bridge_pci_save_state(self.pdev) };
-
-        handle_result(status, 0).map(|_| ())
-    }
-
-    fn pci_clear_master(&mut self) {
-        // SAFETY: as above.
-        unsafe { slate_xtx_bridge_pci_clear_master(self.pdev) };
-    }
-
-    fn pci_restore_state(&mut self) {
-        // SAFETY: as above.
-        unsafe { slate_xtx_bridge_pci_restore_state(self.pdev) };
     }
 
     fn mmio_set_indirect(&mut self, bar: u64, index_dword: u32, data_dword: u32) -> Result<(), Error> {

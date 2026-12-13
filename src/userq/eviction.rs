@@ -6,7 +6,7 @@
 //! amdgpu_userq.c ensure_ev_fence and restore_worker, Linux 7.4-rc6.
 //! Architecture: upstream puts this fence in every buffer's reservation so TTM waits
 //! on it, and its enable_signaling queues the suspend worker. Slate's memory manager
-//! owns eviction, so it asks first (MemoryBridge::user_queues_evict); manager.rs then
+//! owns eviction, so it asks first (MemoryBridge::user_queues_active); manager.rs then
 //! unmaps the queues and signals here. The resume work rearms the fence.
 
 /// One process's eviction fence: a sequence on its own timeline (ev_fence_seq) and

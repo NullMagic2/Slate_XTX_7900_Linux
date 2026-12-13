@@ -52,7 +52,7 @@ impl Engine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaskInputs {
     pub gates: GateInputs,
-    /// amdgpu_device_should_recover_gpu: Slate always recovers a hung GPU.
+    /// Queue recovery enabled for this device.
     pub recovery_enabled: bool,
 }
 
@@ -60,16 +60,15 @@ pub struct MaskInputs {
 /// no engine reports it; per-queue reset on GFX and compute needs the ME 2280 and MEC 2410
 /// gate, while SDMA 6, VCN 4 and JPEG 4 reset their queues on bare metal unconditionally.
 pub fn supported_reset(engine: Engine, inputs: &MaskInputs) -> u32 {
-    let mut mask = if inputs.recovery_enabled { RESET_TYPE_FULL } else { 0 };
-
     let per_queue = match engine {
         Engine::Gfx | Engine::Compute => is_open(GateId::PerQueueReset, &inputs.gates),
         Engine::Sdma | Engine::Vcn | Engine::Jpeg => true,
     };
-    if per_queue {
-        mask |= RESET_TYPE_PER_QUEUE;
+    if inputs.recovery_enabled && per_queue {
+        RESET_TYPE_PER_QUEUE
+    } else {
+        0
     }
-    mask
 }
 
 /// amdgpu_show_reset_mask: the names in upstream's order, or unsupported.

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
 /*
  * Module: kernel.recovery_bridge
- * Purpose: PCI reset state helpers, CPU mapping revocation, wedged uevent, lockup_timeout
+ * Purpose: CPU mapping revocation, wedged uevent, lockup_timeout
  * parameter and reserve-backed devcoredump handoff for the Rust recovery state machine.
  * Created: 2026-12-09
- * Ported from: amdgpu_device.c (mode1 PCI save/restore, unmap), amdgpu_dev_coredump.c
+ * Ported from: amdgpu_device.c (unmap), amdgpu_dev_coredump.c
  * and drm_dev_wedged_event, Linux 7.4-rc6.
  * Architecture: every function performs one kernel action Rust asks for; no policy or
  * general allocation runs on the recovery path (coredump slots are fixed per device).
@@ -83,32 +83,6 @@ MODULE_PARM_DESC(user_queue, "Enable user queues (-1 = auto (default), 0 = disab
 int slate_xtx_bridge_param_user_queue(void)
 {
     return slate_xtx_user_queue;
-}
-
-int slate_xtx_bridge_pci_save_state(u64 pdev)
-{
-    struct pci_dev *device = (struct pci_dev *)(uintptr_t)pdev;
-
-    if (!device)
-        return -ENODEV;
-
-    return pci_save_state(device);
-}
-
-void slate_xtx_bridge_pci_clear_master(u64 pdev)
-{
-    struct pci_dev *device = (struct pci_dev *)(uintptr_t)pdev;
-
-    if (device)
-        pci_clear_master(device);
-}
-
-void slate_xtx_bridge_pci_restore_state(u64 pdev)
-{
-    struct pci_dev *device = (struct pci_dev *)(uintptr_t)pdev;
-
-    if (device)
-        pci_restore_state(device);
 }
 
 /* Revokes every userspace CPU mapping of the DRM device's address space (RC15). */
@@ -304,11 +278,4 @@ void slate_xtx_bridge_recovery_work_cancel(u32 index)
 {
     if (index < SLATE_XTX_MAX_DEVICES)
         cancel_work_sync(&slate_xtx_recovery_works[index].work);
-}
-
-/* amdgpu_gpu_recover waits for the reset it asked for (flush_work). */
-void slate_xtx_bridge_recovery_work_flush(u32 index)
-{
-    if (index < SLATE_XTX_MAX_DEVICES)
-        flush_work(&slate_xtx_recovery_works[index].work);
 }

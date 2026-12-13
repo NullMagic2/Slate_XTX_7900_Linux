@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-1"
+deb_version="$version~$target-2"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -78,12 +78,24 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Keep GEM handling out of the shared ioctl stack frame to meet the kernel stack budget.' \
+        'Defer queue suspension until all eviction passes have found no movable buffer.' \
+        'Evict over-reservation buffers last and fail impossible requests without displacing protected ones.' \
         'Skip redundant VRAM clears when moving buffers under memory pressure.' \
-        'Recheck memory pressure after shared-memory evictions.' \
         'Wait for GPU memory users before replacing or freeing mapped pages.' \
-        'Align the 24-bit display counter with blanking and pause it across GPU resets.' \
+        'Align the 24-bit display counter with blanking.' \
+        'Try a GFX 11 engine restart after a confirmed graphics queue stall while preserving display and VRAM.' \
         'Keep the display owner registered when unrelated graphics clients close.' \
-        'Allow a bounded compositor retry after a successful queue reset and verified progress.' \
+        'Accept fresh graphics work after repeated successful queue resets.' \
+        'Keep pooled command buffers allocated until replay finishes after a queue reset.' \
+        'Skip stale watchdog checks and extend graphics deadlines on command buffer or VM flush progress.' \
+        'Preempt supported user queues before reset and keep memory pinned until release.' \
+        'Remove adapter resets from startup, fault handling and debugfs.' \
+        'Keep failed queues isolated and protect outstanding buffers.' \
+        'Limit pressure handling to severe VRAM shortages and keep graphics packet inspection diagnostic.' \
+        'Reserve buffer and VM fences before dispatch and preserve cross-engine dependencies.' \
+        'Restore VM bindings on resume and reject premature fence completion.' \
+        'Keep the previous graphics context and fence sequence if command staging fails.' \
         'Defer optional VRAM moves while mapped address spaces are busy.' \
         'Capture pending graphics commands when the hardware read pointer lags.'
     printf '\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \

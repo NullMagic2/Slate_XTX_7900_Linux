@@ -501,6 +501,8 @@ fn dmem_protection_spares_victims_and_a_dmem_limit_falls_back_to_gtt() {
     bridge.dmem_limit = Some(bridge.dmem_charges.values().sum());
     let (capped, _) = manager.create(&mut bridge, &mut fences, second, &request(PAGE, DOMAIN_VRAM)).unwrap();
     assert_eq!(domain(&manager, capped), Domain::Gtt);
+    assert!(!manager.throttle().under_pressure());
+    assert!(!manager.restore_wanted());
 
     // Freeing the buffer drops its charge with its VRAM.
     let live = live_count(OwnerKind::DmemCharge);
@@ -592,7 +594,7 @@ fn a_buffer_moved_within_the_interval_is_not_a_victim() {
 // ---- restore (RS08)
 
 #[test]
-fn gtt_only_eviction_clears_pressure_after_the_quiet_period() {
+fn gtt_only_eviction_does_not_start_vram_pressure() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
     let app = open(&mut manager, &mut bridge, 1);
@@ -600,21 +602,33 @@ fn gtt_only_eviction_clears_pressure_after_the_quiet_period() {
     let (new, _) = manager.create(&mut bridge, &mut fences, app, &request(32 * MIB, DOMAIN_GTT)).unwrap();
     assert_eq!(domain(&manager, old), Domain::Cpu);
     assert_eq!(domain(&manager, new), Domain::Gtt);
-    assert!(manager.throttle().under_pressure());
-    manager.gem_released(&mut bridge, &mut fences, new);
-    manager.reap(&mut bridge, &mut fences);
-    assert!(manager.restore_wanted());
-    bridge.now_ns += CALM_NS - 1;
-    assert!(manager.restore_tick(&mut bridge, &mut fences).pending);
-    assert!(manager.throttle().under_pressure());
-    bridge.now_ns += 1;
-    let outcome = manager.restore_tick(&mut bridge, &mut fences);
-    assert!(!outcome.pending);
-    assert_eq!(outcome.moved_buffers, 0);
+    assert_eq!(manager.throttle().stats.evictions, 1);
+    assert_eq!(manager.throttle().stats.pressure_events, 0);
     assert!(!manager.throttle().under_pressure());
     assert!(!manager.restore_wanted());
-    assert_eq!(domain(&manager, old), Domain::Cpu);
     manager.file_close(&mut bridge, &mut fences, app);
+}
+
+#[test]
+fn vram_fallback_only_starts_pressure_at_the_low_watermark() {
+    let _guard = serial();
+    // The 64 MiB model has 2 MiB fixed and 8 MiB for VM work. Pinning
+    // 45 or 46 MiB leaves 9 or 8 MiB usable. Neither can fit 16 MiB.
+    for (pinned, severe) in [(45, false), (46, true)] {
+        let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+        let app = open(&mut manager, &mut bridge, 1);
+        let (fill, _) = manager.create(&mut bridge, &mut fences, app, &request(pinned * MIB, DOMAIN_VRAM)).unwrap();
+        let pin = manager.pin_for_job(&manager.bo_ref(fill).unwrap()).unwrap();
+        assert!(!manager.throttle().under_pressure());
+        let texture = request(16 * MIB, DOMAIN_VRAM | DOMAIN_GTT);
+        let (id, _) = manager.create(&mut bridge, &mut fences, app, &texture).unwrap();
+        assert_eq!(domain(&manager, id), Domain::Gtt);
+        assert_eq!(manager.throttle().under_pressure(), severe, "pinned {pinned} MiB");
+        assert_eq!(manager.throttle().stats.pressure_events, u64::from(severe));
+        assert_eq!(manager.restore_wanted(), severe);
+        manager.unpin_job(&mut bridge, &mut fences, pin);
+        manager.file_close(&mut bridge, &mut fences, app);
+    }
 }
 
 #[test]
@@ -635,6 +649,8 @@ fn buffers_come_back_once_pressure_ends_protected_first() {
     assert_eq!(domain(&manager, level), Domain::Gtt);
     assert!(manager.restore_wanted());
 
+    assert!(manager.throttle().under_pressure());
+    assert_eq!(manager.throttle().stats.pressure_events, 1);
     // Under pressure nothing moves.
     assert_eq!(manager.restore_tick(&mut bridge, &mut fences).moved_buffers, 0);
 
@@ -661,6 +677,55 @@ fn buffers_come_back_once_pressure_ends_protected_first() {
 }
 
 #[test]
+fn a_reservation_keeps_its_minimum_when_the_hog_arrives() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+    let game = open(&mut manager, &mut bridge, 2);
+    let hog = open(&mut manager, &mut bridge, 3);
+    manager.reserve_vram(game, 8 * MIB).unwrap();
+
+    let (texture, _) = manager.create(&mut bridge, &mut fences, app, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    // The game sits inside its reservation; the 40 MiB fill fits only after the
+    // ordinary texture goes, never the reservation's minimum.
+    let (level, _) = manager.create(&mut bridge, &mut fences, game, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    let (fill, _) = manager.create(&mut bridge, &mut fences, hog, &request(40 * MIB, DOMAIN_VRAM)).unwrap();
+
+    assert_eq!(domain(&manager, texture), Domain::Gtt);
+    assert_eq!(domain(&manager, level), Domain::Vram);
+    assert_eq!(domain(&manager, fill), Domain::Vram);
+
+    for file in [app, game, hog] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn a_client_over_its_reservation_is_a_victim_last() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+    let game = open(&mut manager, &mut bridge, 2);
+    let hog = open(&mut manager, &mut bridge, 3);
+    manager.reserve_vram(game, 8 * MIB).unwrap();
+
+    let (texture, _) = manager.create(&mut bridge, &mut fences, app, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    // The game runs over its reservation; admission allows it, eviction will not spare
+    // the excess while an ordinary buffer exists.
+    let (level, _) = manager.create(&mut bridge, &mut fences, game, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+    let (fill, _) = manager.create(&mut bridge, &mut fences, hog, &request(40 * MIB, DOMAIN_VRAM)).unwrap();
+
+    // The texture goes first; only then, as a last resort, the over-reservation level.
+    assert_eq!(domain(&manager, texture), Domain::Gtt);
+    assert_eq!(domain(&manager, level), Domain::Gtt);
+    assert_eq!(domain(&manager, fill), Domain::Vram);
+
+    for file in [app, game, hog] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
 fn a_buffer_created_under_pressure_moves_to_vram_once_there_is_room() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
@@ -677,8 +742,15 @@ fn a_buffer_created_under_pressure_moves_to_vram_once_there_is_room() {
     manager.unpin_job(&mut bridge, &mut fences, pin);
     manager.gem_released(&mut bridge, &mut fences, fill);
     manager.reap(&mut bridge, &mut fences);
-    bridge.now_ns += CALM_NS;
-    assert!(manager.restore_wanted());
+    bridge.now_ns += CALM_NS - 1;
+    assert!(manager.restore_tick(&mut bridge, &mut fences).pending);
+    assert!(manager.throttle().under_pressure());
+    // GTT churn must not restart the VRAM quiet period.
+    manager.create(&mut bridge, &mut fences, app, &request(40 * MIB, DOMAIN_GTT)).unwrap();
+    assert_eq!(domain(&manager, texture), Domain::Cpu);
+    bridge.now_ns += 1;
+    manager.restore_tick(&mut bridge, &mut fences);
+    assert!(!manager.throttle().under_pressure());
     while manager.restore_wanted() {
         bridge.now_ns += SECOND;
         manager.restore_tick(&mut bridge, &mut fences);
@@ -1053,6 +1125,28 @@ fn desktop_can_get_cached_and_wc_pages_after_normal_gtt_and_ram_run_out() {
 }
 
 #[test]
+fn eviction_skips_a_running_queue_without_suspending_it_when_another_buffer_can_move() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let active = open(&mut manager, &mut bridge, 1);
+    let app = open(&mut manager, &mut bridge, 2);
+    let queued = CreateRequest { flags: create::VM_ALWAYS_VALID, ..request(24 * MIB, DOMAIN_VRAM) };
+    let (first, _) = manager.create(&mut bridge, &mut fences, active, &queued).unwrap();
+    let req = request(24 * MIB, DOMAIN_VRAM);
+    let (second, _) = manager.create(&mut bridge, &mut fences, app, &req).unwrap();
+    bridge.running_queue = Some(active);
+    let (new, _) = manager.create(&mut bridge, &mut fences, app, &req).unwrap();
+    assert_eq!(domain(&manager, first), Domain::Vram);
+    assert_eq!(domain(&manager, second), Domain::Gtt);
+    assert_eq!(domain(&manager, new), Domain::Vram);
+    assert_eq!(manager.evictions(), 1);
+    assert_eq!(bridge.queue_suspensions, 0);
+    for file in [active, app] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
 fn eviction_waits_for_a_requesters_own_running_queue() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
@@ -1064,6 +1158,7 @@ fn eviction_waits_for_a_requesters_own_running_queue() {
     assert_eq!(domain(&manager, first), Domain::Vram);
     assert_eq!(domain(&manager, new), Domain::Gtt);
     assert_eq!(manager.evictions(), 0);
+    assert_eq!(bridge.queue_suspensions, 1);
     manager.file_close(&mut bridge, &mut fences, app);
 }
 
@@ -1091,6 +1186,9 @@ fn validation_does_not_spend_desktop_headroom_on_optional_promotions() {
     let (old, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
     let (new, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
     assert_eq!(domain(&manager, old), Domain::Gtt);
+    // The desktop reservation limits placement even without a global shortage.
+    assert!(!manager.throttle().under_pressure());
+    assert!(!manager.restore_wanted());
     bridge.now_ns += 2 * SECOND;
     validate(&mut manager, &mut bridge, &mut fences, old);
     assert_eq!(domain(&manager, new), Domain::Vram);

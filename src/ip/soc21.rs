@@ -5,7 +5,7 @@
 //! Ported from: soc21.c (common ip funcs), nbio_v4_3.c, hdp_v6_0.c, lsdma_v6_0.c
 //! update_memory_power_gating, amdgpu_nbio.c and amdgpu_device_should_use_aspm, 7.4-rc6.
 //! Architecture: registered first in the IP lifecycle. Device-wide facts it needs (the
-//! doorbell BAR address, ASPM facts, S3 state, the reset) come through CommonContext.
+//! doorbell BAR address, ASPM facts, S3 state) come through CommonContext.
 
 use super::Hardware;
 use crate::device::discovery::{IpMap, LSDMA_HWID, NBIF_HWID, PCIE_HWID};
@@ -136,8 +136,6 @@ pub trait CommonContext: Hardware + LifecycleHooks {
     /// True while resuming from S3 (adev->in_s3).
     fn resuming_from_s3(&self) -> bool;
     fn sleep_ms(&mut self, milliseconds: u32);
-    /// A full ASIC reset (soc21_asic_reset), provided by the recovery ladder.
-    fn reset_asic(&mut self) -> Result<()>;
     /// amdgpu_cg_mask and amdgpu_pg_mask, applied to the flags after early_init.
     fn gating_masks(&self) -> (u64, u32) {
         (u64::MAX, u32::MAX)
@@ -393,7 +391,7 @@ impl Soc21Common {
 
     /// soc21_need_reset_on_resume: a dGPU whose S3 suspend was aborted still has the
     /// PSP running, so its sign-of-life register moves between two samples.
-    fn need_reset_on_resume<C: CommonContext>(hw: &mut C) -> Result<bool> {
+    fn aborted_s3<C: CommonContext>(hw: &mut C) -> Result<bool> {
         if !hw.resuming_from_s3() {
             return Ok(false);
         }
@@ -456,8 +454,9 @@ impl<C: CommonContext> IpBlock<C> for Soc21Common {
     }
 
     fn resume(&mut self, hw: &mut C) -> Result<()> {
-        if Self::need_reset_on_resume(hw)? {
-            hw.reset_asic()?;
+        if Self::aborted_s3(hw)? {
+            // Do not initialize blocks over a half-suspended running PSP.
+            return Err(Error::NoDevice);
         }
 
         IpBlock::<C>::hw_init(self, hw)

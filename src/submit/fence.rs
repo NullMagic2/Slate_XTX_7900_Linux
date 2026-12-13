@@ -112,6 +112,12 @@ impl FenceDriver {
         self.sync_seq
     }
 
+    /// Only valid before publishing a ring write pointer. No hardware
+    /// command can signal a fence that was discarded during staging.
+    pub(super) fn restore_unpublished(&mut self, seq: u32) {
+        self.sync_seq = seq;
+    }
+
     /// The last sequence emitted.
     pub fn sync_seq(&self) -> u32 {
         self.sync_seq
@@ -190,7 +196,8 @@ impl FenceDriver {
         if seq_passed(self.sync_seq, current) {
             self.observe(current);
         }
-        Ok(seq_passed(current, seq))
+        // Ignore writebacks beyond the submitted range, just as process() does.
+        Ok(seq_passed(self.observed_seq(), seq))
     }
 
     fn observe(&mut self, seq: u32) {

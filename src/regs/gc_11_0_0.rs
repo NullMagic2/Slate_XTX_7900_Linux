@@ -2845,6 +2845,34 @@ pub mod cp_gfx_hqd_active {
     pub const ACTIVE: Field = Field::new(0, 0x00000001);
 }
 
+pub const CP_GFX_HQD_DEQUEUE_REQUEST: Reg = Reg::new(GC_HWID, 0x1e93, 0);
+pub const CP_GFX_HQD_DEQUEUE_REQUEST_DEFAULT: u32 = 0x00000000;
+
+pub mod cp_gfx_hqd_dequeue_request {
+    use super::Field;
+
+    pub const DEQUEUE_REQ: Field = Field::new(0, 0x00000001);
+    pub const IQ_REQ_PEND: Field = Field::new(4, 0x00000010);
+    pub const IQ_REQ_PEND_EN: Field = Field::new(9, 0x00000200);
+    pub const DEQUEUE_REQ_EN: Field = Field::new(10, 0x00000400);
+}
+
+pub const CP_SOFT_RESET_CNTL: Reg = Reg::new(GC_HWID, 0x1f59, 0);
+pub const CP_SOFT_RESET_CNTL_DEFAULT: u32 = 0x00000000;
+
+pub mod cp_soft_reset_cntl {
+    use super::Field;
+
+    pub const CMP_ONLY_SOFT_RESET: Field = Field::new(0, 0x00000001);
+    pub const GFX_ONLY_SOFT_RESET: Field = Field::new(1, 0x00000002);
+    pub const CMP_HQD_REG_RESET: Field = Field::new(2, 0x00000004);
+    pub const CMP_INTR_REG_RESET: Field = Field::new(3, 0x00000008);
+    pub const CMP_HQD_QUEUE_DOORBELL_RESET: Field = Field::new(4, 0x00000010);
+    pub const GFX_RB_DOORBELL_RESET: Field = Field::new(5, 0x00000020);
+    pub const GFX_INTR_REG_RESET: Field = Field::new(6, 0x00000040);
+    pub const GFX_HQD_REG_RESET: Field = Field::new(7, 0x00000080);
+}
+
 pub const SPI_COMPUTE_QUEUE_RESET: Reg = Reg::new(GC_HWID, 0x1f73, 0);
 pub const SPI_COMPUTE_QUEUE_RESET_DEFAULT: u32 = 0x00000000;
 

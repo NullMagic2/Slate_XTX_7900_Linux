@@ -771,14 +771,30 @@ impl<S: MemoryStorage> MemoryManager<S> {
         file: FileId,
         fence: &FenceRef,
     ) -> Result<()> {
-        Self::check_reservation(reservation, entries)?;
-
+        self.reserve_fences(reservation, entries, file, &[fence.ring()], Some(fences))?;
+        self.file_mut(file)?.vm.fences.add_reserved(fence, Usage::Read)?;
         for entry in entries {
-            let record = self.record_mut(entry.bo.id)?;
-            record.fences.add(fences, fence, entry.usage)?;
+            self.record_mut(entry.bo.id)?.fences.add_reserved(fence, entry.usage)?;
         }
+        Ok(())
+    }
 
-        self.file_mut(file)?.vm.fences.add(fences, fence, Usage::Read)
+    /// Validate all destinations before publishing anything. A failed wait
+    /// may retire older work but cannot leave a half-attached submission.
+    pub fn reserve_fences<F: FenceOps>(
+        &mut self,
+        reservation: &Reservation,
+        entries: &[ReserveEntry],
+        file: FileId,
+        timelines: &[u32],
+        mut ops: Option<&mut F>,
+    ) -> Result<()> {
+        Self::check_reservation(reservation, entries)?;
+        self.file_mut(file)?.vm.fences.reserve(timelines, ops.as_deref_mut())?;
+        for entry in entries {
+            self.record_mut(entry.bo.id)?.fences.reserve(timelines, ops.as_deref_mut())?;
+        }
+        Ok(())
     }
 
     /// Ends a reservation. Nothing is held besides the lock, so this only consumes it.
@@ -792,6 +808,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.record(id)?.fences.for_each(visit);
 
         Ok(())
+    }
+
+    /// Backing changes for this exact allocation, for fault diagnostics.
+    pub fn bo_moves(&self, id: BoId) -> Result<u64> {
+        Ok(self.record(id)?.moves)
     }
 
     /// Bytes moved between domains and buffers evicted since start (INFO NUM_BYTES_MOVED

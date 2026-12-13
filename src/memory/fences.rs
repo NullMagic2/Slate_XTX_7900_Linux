@@ -95,38 +95,57 @@ pub struct FenceSet {
 impl FenceSet {
     pub const EMPTY: FenceSet = FenceSet { slots: [const { None }; FENCE_SLOTS] };
 
-    /// Adds a fence. A newer fence on the same ring replaces the older one and keeps its
-    /// write mark, which only makes later waits stricter. When every slot holds another
-    /// ring's pending fence, the first is waited for (at most SLOT_WAIT_MS) and replaced.
-    pub fn add<F: FenceOps>(&mut self, ops: &mut F, fence: &FenceRef, usage: Usage) -> Result<()> {
-        let write = usage == Usage::Write;
+    /// Make room for distinct timelines before any job becomes runnable.
+    /// Existing slots for those timelines will be reused. Without a waiter
+    /// the caller holds the device lock and must drop it before polling.
+    pub(crate) fn reserve<F: FenceOps>(&mut self, timelines: &[u32], ops: Option<&mut F>) -> Result<()> {
+        if timelines.len() > FENCE_SLOTS {
+            return Err(Error::InvalidArgument);
+        }
+        if let [timeline] = timelines {
+            if self.slots.iter().any(|slot| slot.as_ref().is_none_or(|s| s.fence.ring() == *timeline)) {
+                return Ok(());
+            }
+        }
+        let spare = FENCE_SLOTS - timelines.len();
+        let unrelated = |slot: &Slot| !timelines.contains(&slot.fence.ring());
+        if self.slots.iter().flatten().filter(|s| unrelated(s)).count() <= spare {
+            return Ok(());
+        }
+        let ops = ops.ok_or(Error::Again)?;
+        self.prune(ops);
+        let mut left = self.slots.iter().flatten().filter(|s| unrelated(s)).count();
+        for slot in &mut self.slots {
+            if left <= spare {
+                break;
+            }
+            if let Some(held) = slot.as_ref().filter(|s| unrelated(s)) {
+                ops.wait(&held.fence, SLOT_WAIT_MS)?;
+                *slot = None;
+                left -= 1;
+            }
+        }
+        Ok(())
+    }
 
+    /// Add a fence without sleeping while the memory mutex still protects
+    /// the slots reserved above. Retain write access across replacements.
+    pub(crate) fn add_reserved(&mut self, fence: &FenceRef, usage: Usage) -> Result<()> {
         for slot in self.slots.iter_mut().flatten() {
             if slot.fence.ring() == fence.ring() {
                 if fence.seqno() >= slot.fence.seqno() {
                     slot.fence = *fence;
                 }
-
-                slot.write |= write;
+                slot.write |= usage == Usage::Write;
                 return Ok(());
             }
         }
+        self.add_fresh(fence, usage)
+    }
 
-        self.prune(ops);
-
-        let index = match self.slots.iter().position(|slot| slot.is_none()) {
-            Some(index) => index,
-            None => {
-                let oldest = self.slots[0].as_ref().ok_or(Error::Busy)?;
-                ops.wait(&oldest.fence, SLOT_WAIT_MS)?;
-                0
-            }
-        };
-
-        // A waited-for writer leaves no trace: its work is complete.
-        self.slots[index] = Some(Slot { fence: *fence, write });
-
-        Ok(())
+    pub fn add<F: FenceOps>(&mut self, ops: &mut F, fence: &FenceRef, usage: Usage) -> Result<()> {
+        self.reserve(&[fence.ring()], Some(ops))?;
+        self.add_reserved(fence, usage)
     }
 
     /// Adds a fence to a set known to have a free slot, such as a new buffer's, without
