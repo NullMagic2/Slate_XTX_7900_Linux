@@ -914,7 +914,8 @@ pub(super) fn reset_queue_mmio_traced<H: Hardware + GpuMemory>(
 
     match ring_type {
         RingType::Gfx | RingType::Compute => {
-            super::gfx11::Gfx11::set_safe_mode(hw)?;
+            super::gfx11::Gfx11::set_safe_mode(hw)
+                .inspect_err(|error| trace(format_args!("queue reset: RLC safe mode {:?}", error)))?;
             let reset = reset_cp_queue_mmio(hw, ring_type, place, vmid, &mut trace);
             let deselect = grbm_select(hw, 0, 0, 0, 0);
             let exit = super::gfx11::Gfx11::unset_safe_mode(hw);
@@ -985,10 +986,6 @@ fn reset_cp_queue_mmio<H: Hardware + ?Sized>(
 
     if !(1..16).contains(&vmid) || place.pipe > 1 || place.queue >= 8 {
         return Err(Error::InvalidArgument);
-    }
-    if gc::rlc_safe_mode::CMD.get(hw.read(gc::RLC_SAFE_MODE)?) != 0 {
-        trace(format_args!("graphics reset: RLC safe mode unconfirmed"));
-        return Err(Error::TimedOut);
     }
     let queue = if place.pipe == 0 { gc::cp_vmid_reset::PIPE0_QUEUES } else { gc::cp_vmid_reset::PIPE1_QUEUES };
     let request = gc::cp_vmid_reset::RESET_REQUEST.set(0, 1 << vmid);

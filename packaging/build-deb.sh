@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-2"
+deb_version="$version~$target-3"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -78,6 +78,10 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Roll back failed GPU page-table updates and retain the backing if rollback fails.' \
+        'Defer graphics file cleanup until its GPU fences have completed.' \
+        'Retain VRAM until a queued clear finishes if GEM creation fails.' \
+        'Honor the RLC safe-mode acknowledgment before resetting a queue and log where a graphics restart fails.' \
         'Keep GEM handling out of the shared ioctl stack frame to meet the kernel stack budget.' \
         'Defer queue suspension until all eviction passes have found no movable buffer.' \
         'Evict over-reservation buffers last and fail impossible requests without displacing protected ones.' \

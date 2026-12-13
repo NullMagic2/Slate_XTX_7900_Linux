@@ -900,19 +900,26 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         let written = self.write_range(bridge, file, start, last, PteSource::Mapping(index));
+        let committed = self.pt_commit(bridge);
+        if let Err(error) = written.and(committed) {
+            // The new range had no prior mapping. Keep its backing linked
+            // until the rollback has reached the GPU.
+            let cleared = self.write_range(bridge, file, start, last, PteSource::Clear);
+            let flushed = self.pt_commit(bridge);
+            self.file_mut(file)?.vm.tlb_sequence += 1;
 
-        if let Err(error) = written {
-            // New entries pointed at nothing before, so clearing them needs no wait.
-            let _ = self.write_range(bridge, file, start, last, PteSource::Clear);
-            let mut root = self.file(file)?.vm.mappings;
-            self.drop_mapping(&mut root, index);
-            self.file_mut(file)?.vm.mappings = root;
-            let _ = self.pt_commit(bridge);
+            if cleared.and(flushed).is_ok() {
+                let mut root = self.file(file)?.vm.mappings;
+                self.drop_mapping(&mut root, index);
+                self.file_mut(file)?.vm.mappings = root;
+            } else {
+                self.file_mut(file)?.vm.valid = false;
+            }
 
             return Err(error);
         }
 
-        self.pt_commit(bridge)
+        Ok(())
     }
 
     /// amdgpu_vm_bo_unmap: the mapping must start exactly at va and belong to the buffer.

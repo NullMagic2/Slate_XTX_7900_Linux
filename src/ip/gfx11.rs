@@ -1011,7 +1011,10 @@ impl Gfx11 {
         Ok(())
     }
 
-    fn wait_cp_release<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
+    fn wait_cp_release<H: Hardware + ?Sized>(
+        hw: &mut H,
+        trace: &mut impl FnMut(core::fmt::Arguments<'_>),
+    ) -> Result<()> {
         // Confirm *each* HQD before rewriting any queue memory. Use one
         // shared time budget even if several pipes are slow to drain.
         let mut budget = USEC_TIMEOUT;
@@ -1023,7 +1026,11 @@ impl Gfx11 {
                 for pipe in 0..pipes {
                     grbm_select(hw, me, pipe, queue, 0)?;
                     while hw.read(active)? & 1 != 0 {
-                        budget = budget.checked_sub(1).ok_or(Error::TimedOut)?;
+                        if budget == 0 {
+                            trace(format_args!("CP restart: HQD {}.{}.{} still active after dequeue", me, pipe, queue));
+                            return Err(Error::TimedOut);
+                        }
+                        budget -= 1;
                         hw.delay_us(1);
                     }
                 }
@@ -1032,7 +1039,10 @@ impl Gfx11 {
         Ok(())
     }
 
-    fn reset_cp<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
+    fn reset_cp<H: Hardware + ?Sized>(
+        hw: &mut H,
+        trace: &mut impl FnMut(core::fmt::Arguments<'_>),
+    ) -> Result<()> {
         use gc::grbm_soft_reset as sr;
         Self::dequeue_cp(hw).and(grbm_select(hw, 0, 0, 0, 0))?;
         mes11::gfx_index_mutex(hw, true)?;
@@ -1046,7 +1056,9 @@ impl Gfx11 {
         })();
         requested.and(mes11::gfx_index_mutex(hw, false))?;
 
-        Self::wait_cp_release(hw).and(grbm_select(hw, 0, 0, 0, 0))?;
+        let released = Self::wait_cp_release(hw, trace);
+        let deselect = grbm_select(hw, 0, 0, 0, 0);
+        released.and(deselect)?;
         let mask = sr::SOFT_RESET_CP.mask
             | sr::SOFT_RESET_GFX.mask
             | sr::SOFT_RESET_CPF.mask
@@ -1068,34 +1080,45 @@ impl Gfx11 {
             }
             hw.delay_us(1);
         }
+        trace(format_args!("CP restart: VMID reset did not complete"));
         Err(Error::TimedOut)
     }
 
     /// A failed safe-mode handshake leaves compute untouched. Once the first
     /// dequeue can be issued the caller must treat the entire CP as unavailable
     /// until both MES and all of the kernel queues have passed their tests.
-    pub(crate) fn restart_cp<H: Hardware + GpuMemory>(&self, hw: &mut H, s: &mut SubmitState) -> Result<()> {
+    pub(crate) fn restart_cp<H: Hardware + GpuMemory>(
+        &self,
+        hw: &mut H,
+        s: &mut SubmitState,
+        mut trace: impl FnMut(core::fmt::Arguments<'_>),
+    ) -> Result<()> {
         use gc::cp_int_cntl as int;
         let mask = int::CMP_BUSY_INT_ENABLE.mask
             | int::CNTX_BUSY_INT_ENABLE.mask
             | int::CNTX_EMPTY_INT_ENABLE.mask
             | int::GFX_IDLE_INT_ENABLE.mask;
+        Self::set_safe_mode(hw).inspect_err(|error| trace(format_args!("CP restart: RLC safe mode {:?}", error)))?;
         let reset = (|| {
-            Self::set_safe_mode(hw)?;
-            if gc::rlc_safe_mode::CMD.get(hw.read(gc::RLC_SAFE_MODE)?) != 0 {
-                return Err(Error::TimedOut);
-            }
             let saved = hw.read(gc::CP_INT_CNTL)?;
             hw.write(gc::CP_INT_CNTL, saved & !mask)?;
             s.mes.sched_ready = false;
             s.set_ready(crate::submit::state::RING_MES, false);
-            Self::reset_cp(hw).and(update(hw, gc::CP_INT_CNTL, |v| (v & !mask) | (saved & mask)))
+            let reset = Self::reset_cp(hw, &mut trace);
+            let restore = update(hw, gc::CP_INT_CNTL, |v| (v & !mask) | (saved & mask));
+            reset.and(restore)
         })();
         reset.and(Self::unset_safe_mode(hw))?;
         let resumed = (|| {
-            self.cp_resume(hw, s, CpStart::EngineRestart).and(grbm_select(hw, 0, 0, 0, 0))?;
-            mes11::resume_all(hw, s)?;
-            mes11::health_check(hw, s)?;
+            let cp = self.cp_resume(hw, s, CpStart::EngineRestart);
+            let deselect = grbm_select(hw, 0, 0, 0, 0);
+            cp.inspect_err(|error| {
+                let step = HW_INIT_STEP.load(core::sync::atomic::Ordering::Relaxed) as usize;
+                let stage = HW_INIT_STEPS.get(step).unwrap_or(&"unknown");
+                trace(format_args!("CP restart: {} failed ({:?})", stage, error));
+            }).and(deselect)?;
+            mes11::resume_all(hw, s).inspect_err(|error| trace(format_args!("CP restart: MES resume {:?}", error)))?;
+            mes11::health_check(hw, s).inspect_err(|error| trace(format_args!("CP restart: MES health {:?}", error)))?;
             Self::enable_cp_interrupts(hw)
         })();
         if resumed.is_err() {
@@ -1266,12 +1289,18 @@ impl Gfx11 {
         hw.write(gc::RLC_SAFE_MODE, mode::MESSAGE.set(mode::CMD.mask, SAFE_MODE_MESSAGE))?;
 
         for _ in 0..USEC_TIMEOUT {
-            if mode::CMD.get(hw.read(gc::RLC_SAFE_MODE)?) == 0 {
-                break;
+            match hw.read(gc::RLC_SAFE_MODE) {
+                Ok(value) if mode::CMD.get(value) == 0 => return Ok(()),
+                Ok(_) => hw.delay_us(1),
+                Err(error) => {
+                    let _ = Self::unset_safe_mode(hw);
+                    return Err(error);
+                }
             }
-            hw.delay_us(1);
         }
-        Ok(())
+
+        let _ = Self::unset_safe_mode(hw);
+        Err(Error::TimedOut)
     }
 
     pub fn unset_safe_mode<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {

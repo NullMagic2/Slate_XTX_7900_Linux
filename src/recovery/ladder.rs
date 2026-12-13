@@ -673,17 +673,26 @@ fn restart_gfx<H: Hardware + GpuMemory, O: RecoveryOps>(
     }
     ops.trace(format_args!("graphics queue stalled: parking MES queues for CP restart"));
     let (gfx, queues) = ops.gfx_resources().ok_or(reason)?;
-    let parked = queues.park_for_cp_restart(hw, s)?;
+    let gfx = *gfx;
+    let parked = match queues.park_for_cp_restart(hw, s) {
+        Ok(parked) => parked,
+        Err(error) => {
+            ops.trace(format_args!("CP restart: parking MES queues {:?}", error));
+            return Err(error);
+        }
+    };
     recovery.cp_attempts += 1;
-    let result = gfx.restart_cp(hw, s);
+    let result = gfx.restart_cp(hw, s, |message| ops.trace(message));
     if result.is_err() && !s.mes.sched_ready {
         // CP state is unknown. Keep mappings pinned and stop all affected
         // queues. The outer recovery path already handles GFX.
         for id in (RING_COMPUTE0..=RING_KIQ).chain(core::iter::once(RING_MES)) {
             sched.quarantine(s, id);
         }
-    } else if let Err(error) = queues.restore_after_cp_restart(hw, s, parked) {
-        ops.trace(format_args!("failed to restore user queue after CP restart: {:?}", error));
+    } else if let Some((_, queues)) = ops.gfx_resources() {
+        if let Err(error) = queues.restore_after_cp_restart(hw, s, parked) {
+            ops.trace(format_args!("failed to restore user queue after CP restart: {:?}", error));
+        }
     }
     ops.trace(format_args!("graphics CP restart result {:?}", result));
     result?;

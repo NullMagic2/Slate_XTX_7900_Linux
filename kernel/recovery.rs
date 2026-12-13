@@ -601,20 +601,26 @@ fn trace_nested(memory: &mut crate::memory::MemoryState, file: FileId, parent: u
     // Log the slot generation to disambiguate reuse without dumping contents.
     if let Ok(Some((Some(bo), offset, _))) = memory.manager.find_mapping(file, va) {
         log(LOG_WARNING, format_args!(
-            "CP nested target va={:#x} bo={}:{} offset={:#x} domain={:?} flags={:#x} moves={:?}",
-            va, bo.id.slot, bo.id.generation, offset, bo.placement().domain, bo.flags(), memory.manager.bo_moves(bo.id)
+            "CP nested target va={:#x} bo={}:{} offset={:#x} domain={:?} flags={:#x} moves={:?} mc={:x?}",
+            va, bo.id.slot, bo.id.generation, offset, bo.placement().domain, bo.flags(),
+            memory.manager.bo_moves(bo.id), bo.gpu_address().and_then(|base| base.checked_add(offset))
         ));
     }
     let first = memory.manager.check_vm_entries(&mut memory.bridge, file, va);
     let last = if (end ^ va) < 4096 { first } else { memory.manager.check_vm_entries(&mut memory.bridge, file, end) };
+    let mut first_header = None;
     let walk = coredump::inspect_pm4(len, |dw| {
         let mut bytes = [0; 4];
         memory.manager.read_va(&mut memory.bridge, file, va + u64::from(dw) * 4, &mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
+        let header = u32::from_le_bytes(bytes);
+        if dw == 0 {
+            first_header = Some(header);
+        }
+        Ok(header)
     });
     log(LOG_WARNING, format_args!(
-        "CP trace nested parent={:#x} dw={} pte_first={:?} pte_last={:?} pm4={:?}",
-        parent, len, first, last, walk
+        "CP trace nested parent={:#x} dw={} pte_first={:?} pte_last={:?} pm4={:?} first_header={:x?}",
+        parent, len, first, last, walk, first_header
     ));
     Ok(())
 }

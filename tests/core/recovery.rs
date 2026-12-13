@@ -101,6 +101,7 @@ struct MockHw {
     mes_auto_ack: bool,
     stall_mes_reset_at: Option<u64>,
     gfx_deactivates: bool,
+    ack_safe_mode: bool,
     release_on_exit: bool,
     keep_reset_pending: bool,
     scratch_replies: std::collections::VecDeque<u32>,
@@ -137,6 +138,7 @@ impl MockHw {
             mes_auto_ack: true,
             stall_mes_reset_at: None,
             gfx_deactivates: true,
+            ack_safe_mode: true,
             release_on_exit: false,
             keep_reset_pending: false,
             scratch_replies: Default::default(),
@@ -291,7 +293,9 @@ impl Hardware for MockHw {
         use slate_xtx::regs::gc_11_0_0 as gc;
         self.regs.insert(dword, value);
         if dword == resolve(&self.map, gc::RLC_SAFE_MODE, 0).unwrap() {
-            self.regs.insert(dword, value & !gc::rlc_safe_mode::CMD.mask);
+            if self.ack_safe_mode {
+                self.regs.insert(dword, value & !gc::rlc_safe_mode::CMD.mask);
+            }
             if self.release_on_exit && value == gc::rlc_safe_mode::CMD.mask {
                 self.regs.insert(resolve(&self.map, gc::CP_GFX_HQD_ACTIVE, 0).unwrap(), 0);
                 if !self.keep_reset_pending {
@@ -1575,6 +1579,26 @@ fn gfx_fault_rebuilds_an_unresponsive_queue_and_replays_the_desktop() {
 #[test]
 fn matched_cp_fault_preserves_the_desktop_when_mes_reset_would_stall() {
     check_gfx_replay(true, false);
+}
+
+#[test]
+fn queue_reset_requires_safe_mode_acknowledgment() {
+    use slate_xtx::ip::mes11::reset_queue_mmio;
+    use slate_xtx::regs::gc_11_0_0 as gc;
+
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    rig.hw.ack_safe_mode = false;
+    rig.hw.write(gc::GRBM_GFX_INDEX, 0xe000_0000).unwrap();
+    rig.hw.write(gc::CP_GFX_HQD_ACTIVE, 1).unwrap();
+
+    for ring in [RING_GFX0, RING_COMPUTE0] {
+        assert_eq!(reset_queue_mmio(&mut rig.hw, &mut rig.submit, ring, 2), Err(Error::TimedOut));
+        assert_eq!(rig.hw.read(gc::RLC_SAFE_MODE).unwrap(), gc::rlc_safe_mode::CMD.mask);
+    }
+    assert_eq!(rig.hw.read(gc::CP_GFX_HQD_ACTIVE).unwrap(), 1);
+    assert_eq!(rig.hw.read(gc::CP_VMID_RESET).unwrap(), 0);
+    assert_eq!(rig.hw.read(gc::CP_HQD_DEQUEUE_REQUEST).unwrap(), 0);
 }
 
 #[test]

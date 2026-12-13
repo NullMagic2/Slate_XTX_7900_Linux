@@ -276,9 +276,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 Ok(id)
             }
             Err(error) => {
-                self.free_backing(bridge, id);
-                self.clear_slot(id);
-
+                // Placement may already have queued a clear before GEM creation
+                // failed. Its fence still owns the pages even without a handle.
+                self.bos[id.slot as usize].state = BoState::Released;
+                self.reap_or_defer(bridge, fences, id);
                 Err(error)
             }
         }

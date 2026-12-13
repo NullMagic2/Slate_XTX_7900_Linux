@@ -356,17 +356,17 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.files.get_mut(file.index()).filter(|record| record.open).ok_or(Error::NoEntry)
     }
 
-    /// Retire the file handle immediately. A failed wait leaves the VM and
-    /// its buffer links intact until the last GPU user has retired.
+    /// Close the file without waiting under the shared memory lock.
+    /// The reaper keeps the VM and its buffer links until its GPU work retires.
     pub fn file_close<B: MemoryBridge, F: FenceOps>(&mut self, _bridge: &mut B, fences: &mut F, file: FileId) {
         let Ok(record) = self.file_mut(file) else { return };
         record.open = false;
         record.drm_file = 0;
-        if record.vm.fences.wait(fences, Usage::Read, VM_IDLE_WAIT_MS).is_err() {
+        if record.vm.fences.is_idle(fences, Usage::Read) {
+            self.finish_close(file);
+        } else {
             self.reap_pending = true;
-            return;
         }
-        self.finish_close(file);
     }
 
     fn finish_close(&mut self, file: FileId) {
@@ -595,6 +595,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
             _ => return,
         }
 
+        self.reap_or_defer(bridge, fences, id);
+    }
+
+    /// Tears down a released record once its GPU users have finished.
+    pub(crate) fn reap_or_defer<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, id: BoId) {
         if !self.try_destroy(bridge, fences, id) {
             self.reap_pending = true;
         }

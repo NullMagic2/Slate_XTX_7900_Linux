@@ -433,6 +433,40 @@ fn released_buffer_waits_for_job_pins_and_fences() {
 }
 
 #[test]
+fn closing_a_busy_graphics_file_defers_vm_cleanup_without_waiting() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (id, handle) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    let va = 0x1000_0000;
+    map(&mut manager, &mut bridge, &mut fences, file, id, (va, 0, PAGE)).unwrap();
+    let bo = manager.bo_ref(id).unwrap();
+    let entries = [ReserveEntry { bo, usage: Usage::Read }];
+    let reservation = manager.reserve(&entries).unwrap();
+    manager.attach_fence(&mut fences, &reservation, &entries, file, &FenceRef::new(1, 7)).unwrap();
+    manager.release(reservation);
+
+    let root = manager.vm(file).unwrap().root_physical;
+    let waits = fences.waits;
+    fences.hung.push(1);
+    manager.file_close(&mut bridge, &mut fences, file);
+    assert_eq!(fences.waits, waits, "file teardown must release the shared memory lock without waiting");
+    assert_eq!(manager.drm_file(file), Err(Error::NoEntry));
+    assert_eq!(bridge.walk(root, va / PAGE).unwrap() & PTE_VALID, PTE_VALID);
+    assert_ne!(manager.file_open(&mut bridge, DRM_FILE + 1).unwrap(), file);
+
+    let raw = bridge.drop_handle(DRM_FILE, handle).unwrap();
+    manager.gem_released(&mut bridge, &mut fences, BoId::from_raw(raw).unwrap());
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0, "pending GPU access still owns the mapping");
+    assert_eq!(manager.stats().released_bos, 1);
+    assert_eq!(bridge.walk(root, va / PAGE).unwrap() & PTE_VALID, PTE_VALID);
+
+    fences.completed.insert(1, 7);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert_eq!(manager.bo_ref(id), Err(Error::NoEntry));
+    assert_eq!(manager.file_open(&mut bridge, DRM_FILE + 2).unwrap(), file);
+}
+
+#[test]
 fn stale_ids_never_reach_a_reused_slot() {
     let _guard = serial();
     let mut manager = slate_xtx::memory::manager::MemoryManager::new(parts(1, 64), &config(&RESERVED)).unwrap();
@@ -800,6 +834,41 @@ fn close_keeps_a_busy_vm_until_retirement_and_defers_slot_reuse() {
     manager.file_close(&mut bridge, &mut fences, next);
     manager.file_close(&mut bridge, &mut fences, other);
     assert_eq!(manager.stats().directories, 0);
+}
+
+#[test]
+fn failed_vulkan_mapping_commit_stops_submissions_through_that_vm() {
+    use slate_xtx::submit::cs::{prepare_resolved_buffers, CsParsed, Prepared};
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let va = 0x8001_0001_5000;
+    let (id, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    let request = VaRequest {
+        operation: VaOperation::Map,
+        bo: Some(id),
+        va,
+        offset: 0,
+        size: PAGE,
+        flags: slate_xtx::memory::pte::VM_MTYPE_UC | VM_PAGE_READABLE | VM_PAGE_EXECUTABLE,
+    };
+
+    bridge.fail_flush = true;
+    assert_eq!(manager.gem_va(&mut bridge, &mut fences, file, &request), Err(Error::Io));
+
+    bridge.fail_flush = false;
+    let entries = [ReserveEntry { bo: manager.bo_ref(id).unwrap(), usage: Usage::Read }];
+    let mut prepared = Prepared::default();
+    assert!(matches!(
+        prepare_resolved_buffers(
+            &mut manager, &mut bridge, &mut fences, file, &CsParsed::default(), &entries, &mut prepared
+        ),
+        Err(Error::InvalidArgument)
+    ), "the VM must not accept another job after a failed mapping commit");
+    assert_eq!(manager.find_mapping(file, va).unwrap().unwrap().0.unwrap().id, id, "retain the backing link for teardown");
+
+    let other = manager.file_open(&mut bridge, DRM_FILE + 1).unwrap();
+    assert!(manager.vm(other).unwrap().valid);
+    manager.file_close(&mut bridge, &mut fences, file);
 }
 
 #[test]
@@ -1856,6 +1925,29 @@ fn vram_release_leaves_no_clear_in_flight_on_reused_pages() {
     assert_eq!(pending, vec![(ENGINE_RING, bridge.engine_jobs, true)]);
 
     manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn failed_gem_creation_keeps_vram_until_the_clear_finishes() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let used = manager.vram().used_pages();
+    bridge.engine = true;
+    bridge.fail_gem = true;
+    let create = request(PAGE, DOMAIN_VRAM | DOMAIN_GTT, 0);
+    assert_eq!(manager.create(&mut bridge, &mut fences, file, &create), Err(Error::OutOfMemory));
+    assert_eq!(bridge.engine_fills, 1);
+    let clear = bridge.engine_jobs;
+    assert_eq!(manager.vram().used_pages(), used + 1, "the GPU can still write this page");
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0);
+
+    bridge.fail_gem = false;
+    let (id, _) = manager.create(&mut bridge, &mut fences, file, &create).unwrap();
+    assert_eq!(manager.bo_ref(id).unwrap().placement().domain, Domain::Vram);
+    assert_eq!(manager.vram().used_pages(), used + 2, "a new client needs a different page");
+    fences.completed.insert(ENGINE_RING, clear);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert_eq!(manager.vram().used_pages(), used + 1);
 }
 
 // ---- PTE fragments (MM06)
