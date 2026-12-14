@@ -14,7 +14,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use slate_xtx::device::probe::{self, ProbedDevice};
 use slate_xtx::error::{Error, Result};
 use slate_xtx::owners::{BridgeObject, OwnerKind};
-use slate_xtx::power::gfxoff::GFXOFF_DELAY_MS;
 use slate_xtx::power::runpm::{runtime_checks, RunpmFacts, RunpmMode, RUNPM_AUTOSUSPEND_DELAY_MS};
 use slate_xtx::power::sensors::HwmonAttr;
 use slate_xtx::power::PowerSysfsAttr;
@@ -92,9 +91,15 @@ fn release_hwmon(kind: OwnerKind, handle: u64) {
     }
 }
 
-fn schedule_gfxoff(index: usize, delay_ms: u64) {
+fn schedule_power_work(index: usize, delay_ms: u64) {
     // SAFETY: the slot's own delayed work; detach cancels it.
     unsafe { slate_xtx_bridge_power_work_schedule(index as u32, delay_ms) };
+}
+
+fn arm_power_work_locked(index: usize, device: &mut ProbedDevice, now_ms: u64) {
+    if let Some(delay_ms) = probe::next_power_work_delay_ms(device, now_ms) {
+        schedule_power_work(index, delay_ms);
+    }
 }
 
 /// After probe bound the slot: the sysfs group and hwmon with the visibility the SMU
@@ -137,9 +142,9 @@ pub(crate) fn attach(index: usize, cookie: u64, pdev: u64, device: &mut ProbedDe
     // First opens must take their own usage reference even while probe holds its reference.
     slot.runpm.store(mode != RunpmMode::None, Ordering::Release);
 
-    if probe::gfxoff_delay_pending(device) {
-        schedule_gfxoff(index, GFXOFF_DELAY_MS);
-    }
+    // SAFETY: reads the monotonic millisecond clock.
+    let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
+    arm_power_work_locked(index, device, now_ms);
     mode
 }
 
@@ -264,12 +269,16 @@ impl Drop for AwakeGuard {
     }
 }
 
-/// After interrupt service, with the device lock held: a GFXOFF release that left the
-/// delayed enable pending (a reset's re-init) arms the work.
-pub(crate) fn poll(index: usize, device: &ProbedDevice) {
-    let attached = SLOTS.get(index).is_some_and(|slot| slot.attached.load(Ordering::Acquire));
-    if attached && probe::gfxoff_delay_pending(device) {
-        schedule_gfxoff(index, GFXOFF_DELAY_MS);
+/// After interrupt service or a GFXOFF release, with the device lock held: arms
+/// `power_work` for the earliest pending GFXOFF or game-boost deadline.
+pub(crate) fn poll(index: usize, device: &mut ProbedDevice) {
+    if !SLOTS.get(index).is_some_and(|slot| slot.attached.load(Ordering::Acquire)) {
+        return;
+    }
+    if probe::gfxoff_delay_pending(device) {
+        // SAFETY: reads the monotonic millisecond clock.
+        let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
+        arm_power_work_locked(index, device, now_ms);
     }
 }
 
@@ -277,7 +286,9 @@ pub(crate) fn poll(index: usize, device: &ProbedDevice) {
 pub(crate) fn set_app_power(index: usize, file: u32, plan: u8) -> Result<()> {
     with_device(index, |bridge, device| {
         let _active = AwakeGuard::if_active(index, bridge.pdev)?;
-        probe::with_power(bridge, device, |hw, power, _| power.set_app_power_plan(hw, file, plan))?
+        let res = probe::set_app_power_plan(bridge, device, file, plan);
+        poll(index, device);
+        res
     })
     .unwrap_or(Err(Error::NoDevice))
 }
@@ -290,7 +301,7 @@ pub(crate) fn file_close(cookie: u64, file: u32) {
 }
 
 /// Under the device lock on a non-compositor GFX/compute submit: records frame activity
-/// and wakes `power_work` immediately on the first sustained game burst.
+/// and wakes `power_work` on the first sustained 3D game burst.
 pub(crate) fn note_gfx_activity_locked(index: usize, device: &mut ProbedDevice) {
     if !SLOTS.get(index).is_some_and(|slot| slot.attached.load(Ordering::Acquire)) {
         return;
@@ -298,7 +309,7 @@ pub(crate) fn note_gfx_activity_locked(index: usize, device: &mut ProbedDevice) 
     // SAFETY: reads the monotonic millisecond clock.
     let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
     if device.smu.manager.note_gfx_activity(now_ms) {
-        schedule_gfxoff(index, 0);
+        arm_power_work_locked(index, device, now_ms);
     }
 }
 
@@ -309,14 +320,19 @@ pub(crate) fn work_run(index: usize) {
     }
     // SAFETY: reads the monotonic millisecond clock.
     let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
-    let outcome = with_device(index, |bridge, device| probe::service_power_work(bridge, device, now_ms));
+    let outcome = with_device(index, |bridge, device| {
+        let Ok(_active) = AwakeGuard::if_active(index, bridge.pdev) else {
+            return (Ok(false), None);
+        };
+        probe::service_power_work(bridge, device, now_ms)
+    });
     if let Some((gfxoff_res, next_delay)) = outcome {
         if let Err(error) = gfxoff_res {
             log(LOG_WARNING, format_args!("gfxoff enable failed: {:?}", error));
         }
         if let Some(delay_ms) = next_delay {
             if SLOTS.get(index).is_some_and(|slot| slot.attached.load(Ordering::Acquire)) {
-                schedule_gfxoff(index, delay_ms);
+                schedule_power_work(index, delay_ms);
             }
         }
     }
@@ -458,9 +474,9 @@ pub(crate) fn pm_resume(cookie: u64, from_s3: bool) -> i32 {
     slot.resuming_s3.store(from_s3, Ordering::Release);
     let result = with_device(index, |bridge, device| {
         let resumed = probe::resume_blocks(bridge, device);
-        if probe::gfxoff_delay_pending(device) {
-            schedule_gfxoff(index, GFXOFF_DELAY_MS);
-        }
+        // SAFETY: reads the monotonic millisecond clock.
+        let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
+        arm_power_work_locked(index, device, now_ms);
         resumed
     })
     .unwrap_or(Ok(()));

@@ -91,7 +91,8 @@ pub static GFX_FUNCS: RingFuncs = RingFuncs {
         + 8
         + 8
         + 8
-        + 2,
+        + 2
+        + 4,
     emit_ib_size: 4,
     get_rptr,
     get_wptr,
@@ -425,6 +426,8 @@ pub fn emit_flush_gpu_tlb(
 }
 
 /// gfx_v11_0_emit_mem_sync: ACQUIRE_MEM invalidating and writing back every cache.
+/// On GFX rings, sync PFP to ME afterward so PFP cannot prefetch subsequent IB packets
+/// or descriptors before ME completes the GL2/GL1/GLK/GLV/GLI invalidation.
 pub fn emit_mem_sync(ring: &mut Ring) {
     ring.write(packet3(ACQUIRE_MEM, 6));
     ring.write(0);
@@ -434,6 +437,10 @@ pub fn emit_mem_sync(ring: &mut Ring) {
     ring.write(0);
     ring.write(ACQUIRE_POLL_INTERVAL);
     ring.write(MEM_SYNC_GCR);
+    if ring.funcs.ring_type == RingType::Gfx {
+        ring.write(packet3(PFP_SYNC_ME, 0));
+        ring.write(0);
+    }
 }
 
 /// gfx_v11_0_ring_emit_cntxcntl.

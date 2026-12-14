@@ -104,6 +104,7 @@ pub struct GpuModel {
     pub hung: HashSet<u32>,
     pub stall_gfx_until_reset: bool,
     pub stuck_hqd: bool,
+    pub stuck_primary_hqd: bool,
     pub stuck_direct: bool,
     pub drop_reset_ack: bool,
     pub nack_gfx_reset: bool,
@@ -211,6 +212,7 @@ impl GpuModel {
             hung: HashSet::new(),
             stall_gfx_until_reset: false,
             stuck_hqd: false,
+            stuck_primary_hqd: false,
             stuck_direct: false,
             drop_reset_ack: false,
             nack_gfx_reset: false,
@@ -237,6 +239,9 @@ impl GpuModel {
     /// Answers the registers bring-up polls; None leaves the read to the next double.
     pub fn read(&mut self, dword: u32) -> Option<u32> {
         if self.stuck_direct && self.is("gfx_hqd_active", dword) {
+            return Some(1);
+        }
+        if self.stuck_primary_hqd && self.selected == (0, 0, 0) && self.is("gfx_hqd_active", dword) {
             return Some(1);
         }
         if self.stuck_hqd && self.selected == (0, 0, 1) && self.is("gfx_hqd_active", dword) {
@@ -276,6 +281,7 @@ impl GpuModel {
         if self.is("soft_reset", dword) {
             self.cp_reset_writes.push(value);
             if value & gc::grbm_soft_reset::SOFT_RESET_CP.mask != 0 {
+                self.stuck_primary_hqd = false;
                 self.stall_gfx_until_reset = self.fail_cp_test;
                 self.queues.retain(|_, q| !matches!(q.kind, QueueKind::Cp { .. } | QueueKind::Mes));
                 self.pending.retain(|index, _| self.queues.contains_key(index));

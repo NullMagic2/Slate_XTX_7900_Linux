@@ -723,41 +723,74 @@ fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idl
     let mut block = bring_up(&mut hw);
     let power = &mut block.manager;
 
-    // Single isolated frame does not promote Balanced out of BOOTUP_DEFAULT (bit 0).
-    assert!(!power.note_gfx_activity(100));
-    assert_eq!(power.service_gfx_boost(&mut hw, 100), None);
+    // Short desktop/browser/60 Hz bursts must not thrash SMU into WINDOW_3D.
+    for i in 0..20u64 {
+        assert!(!power.note_gfx_activity(100 + i * 16));
+    }
+    assert!(!power.gfx_boost_transition_due(420));
+    assert_eq!(power.service_gfx_boost(&mut hw, 420), None);
     assert_eq!(hw.smu.workload_mask, 1 << 0);
 
-    // Four rapid game frames within 250 ms request immediate WINDOW_3D (bit 7) boost.
-    assert!(!power.note_gfx_activity(500));
-    assert!(!power.note_gfx_activity(516));
-    assert!(!power.note_gfx_activity(532));
-    assert!(power.note_gfx_activity(548));
-    assert_eq!(power.service_gfx_boost(&mut hw, 548), Some(PowerManager::GFX_BOOST_IDLE_MS));
+    // Sustained 3D game throughput (32 submits within 500 ms) engages WINDOW_3D (bit 7).
+    let start = 1_000u64;
+    for i in 0..(PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) {
+        assert!(!power.note_gfx_activity(start + i * 12));
+    }
+    let trigger_ms = start + (PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) * 12;
+    assert!(power.note_gfx_activity(trigger_ms));
+    assert!(power.gfx_boost_transition_due(trigger_ms));
+    assert_eq!(power.service_gfx_boost(&mut hw, trigger_ms), Some(PowerManager::GFX_BOOST_IDLE_MS));
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
     assert_eq!(power.profiles.user_profile, 0);
 
     // Ongoing frames extend the active window without redundant wakeup requests.
-    assert!(!power.note_gfx_activity(900));
-    assert_eq!(power.service_gfx_boost(&mut hw, 1548), Some(352));
+    let active_ms = trigger_ms + 1_000;
+    assert!(!power.note_gfx_activity(active_ms));
+    assert!(!power.gfx_boost_transition_due(active_ms + 1_000));
+    assert_eq!(power.service_gfx_boost(&mut hw, active_ms + 1_000), Some(PowerManager::GFX_BOOST_IDLE_MS - 1_000));
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
 
-    // After 1000 ms with no game frames, WINDOW_3D drops back to quiet BOOTUP_DEFAULT.
-    assert_eq!(power.service_gfx_boost(&mut hw, 1900), None);
+    // After GFX_BOOST_IDLE_MS with no game frames, WINDOW_3D drops back to quiet BOOTUP_DEFAULT.
+    let idle_ms = active_ms + PowerManager::GFX_BOOST_IDLE_MS;
+    assert!(power.gfx_boost_transition_due(idle_ms));
+    assert_eq!(power.service_gfx_boost(&mut hw, idle_ms), None);
     assert_eq!(hw.smu.workload_mask, 1 << 0);
 
     // Power Saver (profile 2) never auto-boosts, and drops an active boost immediately.
-    for t in [2000, 2016, 2032, 2048] {
-        power.note_gfx_activity(t);
+    let boost2 = idle_ms + 1_000;
+    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
+        power.note_gfx_activity(boost2 + i * 12);
     }
-    power.service_gfx_boost(&mut hw, 2048);
+    power.service_gfx_boost(&mut hw, boost2 + 400);
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
     power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "2").unwrap();
     assert_eq!(hw.smu.workload_mask, 1 << 2);
-    assert!(!power.note_gfx_activity(2100));
-    assert!(!power.note_gfx_activity(2116));
-    assert!(!power.note_gfx_activity(2132));
-    assert!(!power.note_gfx_activity(2148));
+    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
+        assert!(!power.note_gfx_activity(boost2 + 1_000 + i * 12));
+    }
+}
+
+#[test]
+fn pm03_gfxoff_delay_deadline_never_fires_early_on_power_work_wakeup() {
+    use slate_xtx::power::gfxoff::{GfxoffAction, GfxoffControl, GFXOFF_DELAY_MS};
+    let mut hw = PowerHw::new();
+    let mut block = bring_up(&mut hw);
+    let mut gfxoff = GfxoffControl { supported: true, ..GfxoffControl::INITIAL };
+
+    assert_eq!(gfxoff.release().unwrap(), GfxoffAction::ArmDelay);
+    assert_eq!(gfxoff.remaining_delay_ms(1_000), Some(GFXOFF_DELAY_MS));
+    // Early wakeups before the 100 ms deadline must keep GFXOFF disallowed.
+    assert_eq!(gfxoff.remaining_delay_ms(1_000), Some(100));
+    assert_eq!(gfxoff.remaining_delay_ms(1_050), Some(50));
+    assert_eq!(gfxoff.remaining_delay_ms(1_099), Some(1));
+    assert!(!gfxoff.state);
+
+    // Only once the full 100 ms window has elapsed does remaining_delay_ms reach 0.
+    assert_eq!(gfxoff.remaining_delay_ms(1_100), Some(0));
+    assert!(block.manager.gfxoff_delay_expired(&mut hw, &mut gfxoff).unwrap());
+    assert!(gfxoff.state);
+    assert_eq!(gfxoff.allow_count, 1);
+    assert_eq!(gfxoff.remaining_delay_ms(1_100), None);
 }
 
 #[test]

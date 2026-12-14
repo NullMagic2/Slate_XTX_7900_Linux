@@ -907,7 +907,6 @@ fn irq_bottom_half(cookie: u64) -> bool {
     let mut smu_events = [None; SMU_EVENT_QUEUE];
     let mut ras_fault = None;
     let mut kfd_pending = false;
-    let mut has_user_queues = false;
 
     if slot.state.load(Ordering::Acquire) == SLOT_BOUND {
         // SAFETY: the device lock is held and the slot is bound.
@@ -919,12 +918,19 @@ fn irq_bottom_half(cookie: u64) -> bool {
         video::begin_use(&mut bridge, device);
         faults = device.irq_stats.take_vm_faults();
         cp_faults = device.irq_stats.take_cp_faults();
-        if !device.recovery.coredump.gfx_headers_attempted
-            && cp_faults.iter().flatten().any(|fault| fault.ring == Some(slate_xtx::submit::state::RING_GFX0))
-        {
-            recovery::capture_gfx_headers(index, &mut bridge, device);
+        if cp_faults.iter().flatten().any(|fault| fault.ring == Some(slate_xtx::submit::state::RING_GFX0)) {
+            if let Some(job) = device
+                .sched
+                .oldest_inflight(&device.submit, slate_xtx::submit::state::RING_GFX0)
+                .filter(|job| device.sched.gfx_cp_fault(&device.submit, job.slot))
+            {
+                let already = device.recovery.coredump.gfx_headers_attempted
+                    && device.recovery.coredump.gfx_headers_seq == Some(job.hw_seq);
+                if !already {
+                    recovery::capture_gfx_headers(index, &mut bridge, device, Some(job.hw_seq));
+                }
+            }
         }
-        has_user_queues = cp_faults.iter().flatten().any(|fault| fault.ring.is_none()) && device.userq.any_mapped();
         smu_events = device.irq_stats.take_smu_events();
         ras_fault = device.irq_stats.take_ras_fault();
         kfd_pending = !device.irq_stats.kfd.is_empty();
@@ -944,7 +950,7 @@ fn irq_bottom_half(cookie: u64) -> bool {
     // KFD signals and faults go to the KFD work, which takes its own lock first (M15).
     kfd::irq_pending(index, kfd_pending);
     irq::report_smu_events(index, &smu_events);
-    report_recovery_irqs(index, ras_fault, &cp_faults, has_user_queues);
+    report_recovery_irqs(index, ras_fault, &cp_faults);
 
     // Display vectors go to kernel/dm without the device lock: DC acknowledges them and
     // DRM sends the vblank and flip events (M10).
@@ -953,12 +959,14 @@ fn irq_bottom_half(cookie: u64) -> bool {
     true
 }
 
+static CP_FAULT_LOG_COUNT: [core::sync::atomic::AtomicU32; MAX_DEVICES] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_DEVICES];
+
 #[inline(never)]
 fn report_recovery_irqs(
     index: usize,
     ras_fault: Option<slate_xtx::submit::irq::RasFault>,
     cp_faults: &[Option<slate_xtx::submit::irq::Fault>; CP_FAULT_QUEUE],
-    has_user_queues: bool,
 ) {
     if let Some(ras) = ras_fault.filter(|ras| ras.source == slate_xtx::submit::irq::RasSource::DfEcc) {
         // The UMC ECC interrupt resets only for uncorrectable errors (amdgpu_umc).
@@ -978,17 +986,16 @@ fn report_recovery_irqs(
     }
 
     for fault in cp_faults.iter().flatten() {
-        log(
-            LOG_WARNING,
-            format_args!(
-                "CP fault {:?} me={} pipe={} queue={} ring={:?} vmid={} pasid={} iv={:x?}",
-                fault.kind, fault.me, fault.pipe, fault.queue, fault.ring, fault.vmid, fault.pasid, fault.src_data
-            ),
-        );
-        // Kernel rings use the scheduler's fence-checked timeout path. An
-        // unowned hardware slot cannot belong to a user queue when none is mapped.
-        if fault.ring.is_none() && has_user_queues {
-            recovery::schedule_cp_fault(index, *fault);
+        let count = CP_FAULT_LOG_COUNT[index].fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 8 || count.is_multiple_of(64) {
+            log(
+                LOG_WARNING,
+                format_args!(
+                    "CP fault {:?} (#{}) me={} pipe={} queue={} ring={:?} vmid={} pasid={} iv={:x?}",
+                    fault.kind, count, fault.me, fault.pipe, fault.queue, fault.ring, fault.vmid, fault.pasid,
+                    fault.src_data
+                ),
+            );
         }
     }
 }

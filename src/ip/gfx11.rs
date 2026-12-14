@@ -1015,8 +1015,9 @@ impl Gfx11 {
         hw: &mut H,
         trace: &mut impl FnMut(core::fmt::Arguments<'_>),
     ) -> Result<()> {
-        // Confirm *each* HQD before rewriting any queue memory. Use one
-        // shared time budget even if several pipes are slow to drain.
+        // Confirm every unrelated HQD (secondary GFX queues and all MEC compute
+        // queues) has deactivated before pulsing GRBM_SOFT_RESET. Use one shared
+        // time budget across all queues.
         let mut budget = USEC_TIMEOUT;
         for (me, pipes, queues, active) in [
             (0, NUM_PIPE_PER_ME, NUM_QUEUE_PER_ME_PIPE, gc::CP_GFX_HQD_ACTIVE),
@@ -1024,6 +1025,9 @@ impl Gfx11 {
         ] {
             for queue in 0..queues {
                 for pipe in 0..pipes {
+                    if (me, pipe, queue) == (0, 0, 0) {
+                        continue;
+                    }
                     grbm_select(hw, me, pipe, queue, 0)?;
                     while hw.read(active)? & 1 != 0 {
                         if budget == 0 {
@@ -1035,6 +1039,21 @@ impl Gfx11 {
                     }
                 }
             }
+        }
+
+        // Finally poll the primary graphics queue (HQD 0.0.0) that triggered the
+        // restart. When a CP fault (e.g. PrivilegedRegister / BadOpcode) wedges
+        // PFP/ME on 0.0.0, CP_VMID_RESET cannot deactivate it on its own; once
+        // every other HQD is confirmed inactive, proceeding to GRBM_SOFT_RESET
+        // breaks the wedge instead of permanently quarantining RING_GFX0.
+        grbm_select(hw, 0, 0, 0, 0)?;
+        while hw.read(gc::CP_GFX_HQD_ACTIVE)? & 1 != 0 {
+            if budget == 0 {
+                trace(format_args!("CP restart: HQD 0.0.0 still active after dequeue; pulsing GRBM_SOFT_RESET"));
+                break;
+            }
+            budget -= 1;
+            hw.delay_us(1);
         }
         Ok(())
     }

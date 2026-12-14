@@ -115,6 +115,8 @@ const RING_DUMP_DWORDS: u32 = 128;
 pub struct CoredumpState {
     /// Graphics header snapshot already attempted for this incident.
     pub gfx_headers_attempted: bool,
+    /// Hardware fence sequence `gfx_headers` was captured for (prevents stale reuse).
+    pub gfx_headers_seq: Option<u32>,
     pub gfx_headers: Option<GfxIbSnapshot>,
     /// True while a coredump has been captured and not yet freed/cleared.
     pub active: bool,
@@ -127,6 +129,7 @@ pub struct CoredumpState {
 impl CoredumpState {
     pub const EMPTY: CoredumpState = CoredumpState {
         gfx_headers_attempted: false,
+        gfx_headers_seq: None,
         gfx_headers: None,
         active: false,
         captured: 0,

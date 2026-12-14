@@ -25,7 +25,7 @@ use slate_xtx::recovery::userq::{UserQueueParam, UserQueuePolicy};
 use slate_xtx::submit::fence::FenceRef;
 use slate_xtx::submit::ib::DispatchTrace;
 use slate_xtx::submit::sched::TimedOutJob;
-use slate_xtx::submit::irq::{Fault, RasFault};
+use slate_xtx::submit::irq::RasFault;
 use slate_xtx::submit::state::SubmitState;
 use slate_xtx::submit::GpuMemory;
 use slate_xtx::uapi::file::FileId;
@@ -201,15 +201,6 @@ fn queue_recovery_work(index: usize) {
     }
 }
 
-/// Schedules queue recovery for a CP error interrupt (IQ03).
-/// Unscoped faults without a ring cannot run per-queue recovery and must not
-/// preempt a real ring fault or consume the coredump slot.
-pub fn schedule_cp_fault(index: usize, fault: Fault) {
-    if fault.ring.is_some() {
-        request_fault(index, ResetSource::CpFault { ring: fault.ring, fault });
-    }
-}
-
 fn request_fault(index: usize, source: ResetSource) {
     if let Some(slot) = RECOVERY_SLOTS.get(index) {
         if !slot.device_lost.load(Ordering::Acquire) && slot.offer(Pending::Fault(source)) {
@@ -220,10 +211,12 @@ fn request_fault(index: usize, source: ResetSource) {
 
 /// Snapshot the graphics queue before this interrupt batch can trigger recovery.
 #[inline(never)]
-pub(crate) fn capture_gfx_headers(index: usize, bridge: &mut KernelProbe, device: &mut ProbedDevice) {
+pub(crate) fn capture_gfx_headers(index: usize, bridge: &mut KernelProbe, device: &mut ProbedDevice, seq: Option<u32>) {
     use slate_xtx::ip::smu13::{FwState, SmuMailbox};
     let Ok(_awake) = crate::power::AwakeGuard::if_active(index, bridge.pdev) else { return };
     device.recovery.coredump.gfx_headers_attempted = true;
+    device.recovery.coredump.gfx_headers_seq = seq;
+    device.recovery.coredump.gfx_headers = None;
     let place = device.submit.gfx[0].place;
     let result = slate_xtx::device::probe::with_power(bridge, device, |hw, _, gfxoff| {
         let mut mailbox = SmuMailbox { fw_state: FwState::Runtime, ..SmuMailbox::EMPTY };
@@ -1114,7 +1107,18 @@ fn run_ladder_on_device(
             use slate_xtx::submit::read_vram64;
             // A client may hold the memory lock while waiting for this very
             // fence. The hardware header history needs no access to its VM.
-            if !parts.recovery.coredump.gfx_headers_attempted {
+            // Reuse an IRQ-captured snapshot only when it belongs to this exact job.
+            let job_seq = match source {
+                ResetSource::JobTimeout { hw_seq, .. } => Some(hw_seq),
+                _ => parts.sched.oldest_inflight(parts.submit, ring_id).map(|job| job.hw_seq),
+            };
+            let headers_fresh = parts.recovery.coredump.gfx_headers_attempted
+                && job_seq.is_some()
+                && parts.recovery.coredump.gfx_headers_seq == job_seq;
+            if !headers_fresh {
+                parts.recovery.coredump.gfx_headers = None;
+                parts.recovery.coredump.gfx_headers_attempted = true;
+                parts.recovery.coredump.gfx_headers_seq = job_seq;
                 if let Ok(snapshot) = coredump::gfx_ib_registers(&mut hw, ring.place) {
                     parts.recovery.coredump.gfx_headers = Some(snapshot);
                     // The two histories together exceed the 192-byte kernel log buffer.
@@ -1177,6 +1181,7 @@ fn run_ladder_on_device(
 
     // Rearm the IRQ header sample for the next independent incident.
     parts.recovery.coredump.gfx_headers_attempted = false;
+    parts.recovery.coredump.gfx_headers_seq = None;
     parts.recovery.coredump.gfx_headers = None;
 
     outcome

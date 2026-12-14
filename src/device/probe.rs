@@ -2368,24 +2368,71 @@ pub fn service_power_work<B: ProbeBridge>(
     device: &mut ProbedDevice,
     now_ms: u64,
 ) -> (Result<bool, Error>, Option<u64>) {
-    let gfxoff_due = gfxoff_delay_pending(device);
     let mut gfxoff_res = Ok(false);
     let mut next_boost = None;
+    let gfx_busy = device.sched.has_inflight_gfx(&device.submit);
     let res = with_power(bridge, device, |hw, power, gfxoff| {
-        if gfxoff_due {
-            gfxoff_res = power.gfxoff_delay_expired(hw, gfxoff);
+        if power.gfx_boost_transition_due(now_ms) {
+            // Keep GFX awake across SMU workload-mask transitions so PMFW/RLC never
+            // enters GFXOFF concurrently with a live DPM activity-monitor switch.
+            gfxoff.supported = power.supported & crate::ip::smu13::features::GFXOFF != 0;
+            if gfxoff.request(hw, &mut power.mailbox).is_ok() {
+                next_boost = power.service_gfx_boost(hw, now_ms);
+                let _ = gfxoff.release();
+            } else {
+                next_boost = power.gfx_boost_pending_delay_ms(now_ms);
+            }
+        } else {
+            // Respect GFXOFF's full 100 ms idle deadline and never allow GFXOFF
+            // while a GFX or compute ring still has in-flight work.
+            if gfxoff.remaining_delay_ms(now_ms) == Some(0) {
+                if gfx_busy {
+                    gfxoff.delay_deadline_ms = Some(now_ms.saturating_add(crate::power::gfxoff::GFXOFF_DELAY_MS));
+                } else {
+                    gfxoff_res = power.gfxoff_delay_expired(hw, gfxoff);
+                }
+            }
+            next_boost = power.service_gfx_boost(hw, now_ms);
         }
-        next_boost = power.service_gfx_boost(hw, now_ms);
     });
     if let Err(err) = res {
         return (Err(err), None);
     }
-    let next = match (gfxoff_delay_pending(device), next_boost) {
-        (true, Some(ms)) => Some(crate::power::gfxoff::GFXOFF_DELAY_MS.min(ms)),
-        (true, None) => Some(crate::power::gfxoff::GFXOFF_DELAY_MS),
-        (false, other) => other,
+    let next = match (device.gfxoff.remaining_delay_ms(now_ms), next_boost) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, other) => other,
     };
     (gfxoff_res, next)
+}
+
+/// Sets or clears (`plan == 0`) a per-application power plan while holding GFX awake
+/// across any SMU workload-mask change.
+pub fn set_app_power_plan<B: ProbeBridge>(
+    bridge: &mut B,
+    device: &mut ProbedDevice,
+    file: u32,
+    plan: u8,
+) -> Result<(), Error> {
+    with_power(bridge, device, |hw, power, gfxoff| {
+        gfxoff.supported = power.supported & crate::ip::smu13::features::GFXOFF != 0;
+        gfxoff.request(hw, &mut power.mailbox)?;
+        let res = power.set_app_power_plan(hw, file, plan);
+        let _ = gfxoff.release();
+        res
+    })?
+}
+
+/// Earliest pending `power_work` delay across GFXOFF's 100 ms idle window and
+/// Balanced dynamic 3D game boost, stamping a fresh GFXOFF deadline if unarmed.
+pub fn next_power_work_delay_ms(device: &mut ProbedDevice, now_ms: u64) -> Option<u64> {
+    let next_gfxoff = device.gfxoff.remaining_delay_ms(now_ms);
+    let next_boost = device.smu.manager.gfx_boost_pending_delay_ms(now_ms);
+    match (next_gfxoff, next_boost) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, other) => other,
+    }
 }
 
 /// True when a GFXOFF release left the delayed enable to be armed.

@@ -39,6 +39,8 @@ pub struct GfxoffControl {
     /// gfx_off_state: AllowGfxOff was sent and not withdrawn.
     pub state: bool,
     pub delay_pending: bool,
+    /// Earliest monotonic ms at which the pending GFXOFF enable may fire.
+    pub delay_deadline_ms: Option<u64>,
     pub allow_count: u64,
     pub disallow_count: u64,
 }
@@ -49,6 +51,7 @@ impl GfxoffControl {
         req_count: 1,
         state: false,
         delay_pending: false,
+        delay_deadline_ms: None,
         allow_count: 0,
         disallow_count: 0,
     };
@@ -61,6 +64,7 @@ impl GfxoffControl {
         if self.req_count == 0 {
             if self.delay_pending {
                 self.delay_pending = false;
+                self.delay_deadline_ms = None;
                 action = GfxoffAction::CancelDelay;
             }
             if self.state && self.supported {
@@ -83,9 +87,20 @@ impl GfxoffControl {
         self.req_count -= 1;
         if self.req_count == 0 && !self.state {
             self.delay_pending = true;
+            self.delay_deadline_ms = None;
             return Ok(GfxoffAction::ArmDelay);
         }
         Ok(GfxoffAction::None)
+    }
+
+    /// Remaining ms before a pending GFXOFF enable may fire, stamping a fresh
+    /// `GFXOFF_DELAY_MS` deadline when the release has not yet been timed.
+    pub fn remaining_delay_ms(&mut self, now_ms: u64) -> Option<u64> {
+        if !self.delay_pending || self.req_count != 0 || self.state {
+            return None;
+        }
+        let deadline = *self.delay_deadline_ms.get_or_insert_with(|| now_ms.saturating_add(GFXOFF_DELAY_MS));
+        Some(deadline.saturating_sub(now_ms))
     }
 
     /// amdgpu_gfx_off_delay_work_handler: allows GFXOFF if nothing asked for GFX since.
@@ -94,6 +109,7 @@ impl GfxoffControl {
             return Ok(false);
         }
         self.delay_pending = false;
+        self.delay_deadline_ms = None;
 
         if self.state || self.req_count != 0 {
             return Ok(false);
@@ -110,5 +126,6 @@ impl GfxoffControl {
     /// stays armed so it is sent again.
     pub fn firmware_restarted(&mut self) {
         self.state = false;
+        self.delay_deadline_ms = None;
     }
 }

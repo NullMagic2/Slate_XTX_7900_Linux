@@ -1501,6 +1501,16 @@ impl Scheduler {
         }
     }
 
+    /// True when any GFX or kernel compute ring still has unfinished in-flight work.
+    pub fn has_inflight_gfx(&self, s: &SubmitState) -> bool {
+        let first_compute = crate::submit::state::RING_COMPUTE0;
+        let last_compute = first_compute + crate::submit::state::NUM_COMPUTE_RINGS as u32;
+        if self.oldest_inflight(s, RING_GFX0).is_some() {
+            return true;
+        }
+        (first_compute..last_compute).any(|ring| self.oldest_inflight(s, ring).is_some())
+    }
+
     /// Returns the oldest unfinished in-flight job on one ring, for CP fault recovery.
     pub fn oldest_inflight(&self, s: &SubmitState, ring_id: u32) -> Option<TimedOutJob> {
         if ring_id >= NUM_RINGS {
@@ -1552,7 +1562,7 @@ impl Scheduler {
 
     /// Only fault_ring marks a live job guilty before recovery. Recheck the
     /// head after polling fences so a late IRQ cannot reset its successor.
-    pub(crate) fn gfx_cp_fault(&self, s: &SubmitState, slot: usize) -> bool {
+    pub fn gfx_cp_fault(&self, s: &SubmitState, slot: usize) -> bool {
         self.oldest_inflight(s, RING_GFX0).is_some_and(|head| {
             let job = &self.jobs[head.slot];
             head.slot == slot

@@ -1747,6 +1747,7 @@ enum GfxCase {
     Queue,
     Restart,
     DirectFault,
+    WedgedPrimaryHqd,
     BusyCompute,
     StuckHqd,
     MissingAck,
@@ -1756,6 +1757,11 @@ enum GfxCase {
 #[test]
 fn gfx_cp_restart_recovers_direct_fault_when_single_queue_dequeue_sticks() {
     exercise_gfx_recovery(GfxCase::DirectFault);
+}
+
+#[test]
+fn gfx_cp_restart_pulses_soft_reset_when_only_primary_hqd_0_0_0_is_wedged() {
+    exercise_gfx_recovery(GfxCase::WedgedPrimaryHqd);
 }
 
 #[test]
@@ -1831,6 +1837,7 @@ fn exercise_gfx_recovery(case: GfxCase) {
 
     bridge.gpu.stall_gfx_until_reset = case != GfxCase::Queue;
     bridge.gpu.stuck_hqd = case == GfxCase::StuckHqd;
+    bridge.gpu.stuck_primary_hqd = case == GfxCase::WedgedPrimaryHqd;
     bridge.gpu.drop_reset_ack = case == GfxCase::MissingAck;
     bridge.gpu.fail_cp_test = case == GfxCase::FailedTest;
     let previous_loss = bound.contexts.counters.vram_lost;
@@ -1839,13 +1846,13 @@ fn exercise_gfx_recovery(case: GfxCase) {
     if case == GfxCase::BusyCompute {
         bound.submit.compute[0].fence.next_seq();
     }
-    let direct = case == GfxCase::DirectFault;
+    let direct = matches!(case, GfxCase::DirectFault | GfxCase::WedgedPrimaryHqd);
     if direct {
         let device = &mut *bound;
         let vmid = device.sched.job_vmid(job.slot);
         assert_ne!(vmid, 0);
         device.sched.fault_ring(&device.submit, RING_GFX0, vmid);
-        bridge.gpu.stuck_direct = true;
+        bridge.gpu.stuck_direct = case == GfxCase::DirectFault;
     }
     let copy_seq = bound.submit.sdma[0].fence.next_seq();
     let outcome = {
@@ -1878,12 +1885,12 @@ fn exercise_gfx_recovery(case: GfxCase) {
         | sr::SOFT_RESET_CPF.mask
         | sr::SOFT_RESET_CPC.mask
         | sr::SOFT_RESET_CPG.mask;
-    if matches!(case, GfxCase::Restart | GfxCase::DirectFault | GfxCase::FailedTest) {
+    if matches!(case, GfxCase::Restart | GfxCase::DirectFault | GfxCase::WedgedPrimaryHqd | GfxCase::FailedTest) {
         assert_eq!(bridge.gpu.cp_reset_writes, vec![mask, 0]);
     } else {
         assert!(bridge.gpu.cp_reset_writes.is_empty());
     }
-    if !matches!(case, GfxCase::Restart | GfxCase::DirectFault | GfxCase::Queue) {
+    if !matches!(case, GfxCase::Restart | GfxCase::DirectFault | GfxCase::WedgedPrimaryHqd | GfxCase::Queue) {
         assert!(outcome.is_err());
         assert!(bound.sched.quarantined(RING_GFX0));
         assert_eq!(
@@ -2595,7 +2602,7 @@ fn vram_graphics_queue_posts_commands_and_pointer_before_returning() {
 #[test]
 fn requested_cache_sync_precedes_the_vm_switch_on_gfx_and_compute() {
     use slate_xtx::device::probe::with_submission;
-    use slate_xtx::ip::pm4::{packet3, ACQUIRE_MEM, WAIT_REG_MEM};
+    use slate_xtx::ip::pm4::{packet3, ACQUIRE_MEM, PFP_SYNC_ME, WAIT_REG_MEM};
     use slate_xtx::submit::ib::{schedule, JobDesc, IB_FLAG_EMIT_MEM_SYNC};
     use slate_xtx::submit::ring::IbRef;
     use slate_xtx::submit::state::{RING_COMPUTE0, RING_GFX0};
@@ -2621,7 +2628,12 @@ fn requested_cache_sync_precedes_the_vm_switch_on_gfx_and_compute() {
                     0
                 } else {
                     assert_eq!(word(hw, 0), packet3(ACQUIRE_MEM, 6));
-                    8
+                    if id == RING_GFX0 {
+                        assert_eq!(word(hw, 8), packet3(PFP_SYNC_ME, 0));
+                        10
+                    } else {
+                        8
+                    }
                 };
                 assert_eq!(word(hw, wait), packet3(WAIT_REG_MEM, 5));
             }
@@ -3209,6 +3221,88 @@ fn context_switch_and_cross_ring_dependency_emit_pipeline_and_cache_sync_on_gfx(
     })
     .unwrap();
     service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
+}
+
+#[test]
+fn service_power_work_holds_gfxoff_across_game_boost_and_respects_100ms_delay() {
+    use slate_xtx::device::probe::{next_power_work_delay_ms, service_jobs, service_power_work};
+    use slate_xtx::power::gfxoff::GFXOFF_DELAY_MS;
+    use slate_xtx::power::PowerManager;
+    use slate_xtx::submit::cs::{CsIb, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX};
+    use slate_xtx::submit::sched::VmBinding;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+
+    // Stamp the initial 100 ms GFXOFF idle deadline at t = 1000.
+    assert_eq!(next_power_work_delay_ms(&mut bound, 1_000), Some(GFXOFF_DELAY_MS));
+    assert!(!bound.gfxoff.state);
+
+    // Sustained 3D game burst triggers power_work early at t = 1010:
+    // GFXOFF must NOT be allowed early, WINDOW_3D must engage while GFX stays awake,
+    // and GFXOFF must receive a fresh 100 ms settle window afterwards.
+    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
+        let _ = bound.smu.manager.note_gfx_activity(600 + i * 12);
+    }
+    assert_eq!(next_power_work_delay_ms(&mut bound, 1_010), Some(0));
+    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, 1_010);
+    assert_eq!(gfxoff_res, Ok(false));
+    assert_eq!(next, Some(GFXOFF_DELAY_MS));
+    assert!(!bound.gfxoff.state);
+    assert_eq!(bound.gfxoff.allow_count, 0);
+    assert_eq!(bound.smu.manager.profiles.workload_mask, (1 << 0) | (1 << 7));
+
+    // A wakeup 1 ms before the fresh 100 ms deadline still keeps GFXOFF disallowed.
+    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, 1_109);
+    assert_eq!(gfxoff_res, Ok(false));
+    assert_eq!(next, Some(1));
+    assert!(!bound.gfxoff.state);
+
+    // At t = 1110 the full 100 ms window has elapsed, so GFXOFF is finally allowed.
+    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, 1_110);
+    assert_eq!(gfxoff_res, Ok(true));
+    assert!(bound.gfxoff.state);
+    assert_eq!(bound.gfxoff.allow_count, 1);
+    assert!(next.is_some());
+
+    // When the 5 s idle cooldown expires, GFXOFF is disallowed around the SMU switch
+    // and re-armed with a fresh 100 ms settle window.
+    let idle_ms = 1_010 + PowerManager::GFX_BOOST_IDLE_MS;
+    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, idle_ms);
+    assert_eq!(gfxoff_res, Ok(false));
+    assert_eq!(next, Some(GFXOFF_DELAY_MS));
+    assert!(!bound.gfxoff.state);
+    assert_eq!(bound.gfxoff.disallow_count, 1);
+    assert_eq!(bound.smu.manager.profiles.workload_mask, 1 << 0);
+
+    // While a GFX job is actively in flight on RING_GFX0, GFXOFF must stay deferred
+    // even once the 100 ms timer expires, and engage only after the job retires.
+    let gfx_db = bound.submit.gfx[0].place.doorbell_index.unwrap();
+    bridge.gpu.hung.insert(gfx_db);
+    let client = Caller { file: 9, may_raise_priority: false };
+    let ctx = bound.contexts.alloc(&client, 0).unwrap();
+    let prep = Prepared { vm: VmBinding { vm_id: 9, pd_address: 0x9001, generation: 1 }, ..Prepared::default() };
+    let gfx_ib = CsIb { va: 0x1000, bytes: 16, engine: (HW_IP_GFX, 0, 0), flags: 0 };
+    submit_cs(&mut bridge, &mut bound, &client, ctx, &[gfx_ib], &[], vec![], &prep).unwrap();
+    assert!(bound.sched.has_inflight_gfx(&bound.submit));
+    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, idle_ms + GFXOFF_DELAY_MS);
+    assert_eq!(gfxoff_res, Ok(false));
+    assert_eq!(next, Some(GFXOFF_DELAY_MS));
+    assert!(!bound.gfxoff.state);
+    bridge.gpu.hung.remove(&gfx_db);
+    let wptr = bound.submit.gfx[0].wptr;
+    bridge.gpu.doorbell(&mut bridge.psp, gfx_db, wptr);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    assert!(!bound.sched.has_inflight_gfx(&bound.submit));
+    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, idle_ms + GFXOFF_DELAY_MS * 2);
+    assert_eq!(gfxoff_res, Ok(true));
+    assert!(bound.gfxoff.state);
 
     remove(&mut bridge, &mut bound);
     assert_no_live_owners();

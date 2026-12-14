@@ -437,9 +437,12 @@ impl PowerManager {
     }
 
     /// Burst window, submission threshold and idle cooldown for Balanced game boost.
-    pub const GFX_BOOST_WINDOW_MS: u64 = 250;
-    pub const GFX_BOOST_MIN_SUBMITS: u16 = 4;
-    pub const GFX_BOOST_IDLE_MS: u64 = 1000;
+    /// Requires sustained 3D game frame throughput (>= 64 submits/s over 500 ms) so
+    /// 60 Hz desktop/browser/Xwayland redraws never thrash SMU workload masks, and
+    /// holds boost for 5 s of idle hysteresis before returning to BOOTUP_DEFAULT.
+    pub const GFX_BOOST_WINDOW_MS: u64 = 500;
+    pub const GFX_BOOST_MIN_SUBMITS: u16 = 32;
+    pub const GFX_BOOST_IDLE_MS: u64 = 5_000;
 
     fn effective_app_plan(&self) -> u8 {
         self.app_power_votes
@@ -539,6 +542,31 @@ impl PowerManager {
             return true;
         }
         false
+    }
+
+    /// True when `service_gfx_boost` needs to send an SMU workload-mask transition now.
+    pub fn gfx_boost_transition_due(&self, now_ms: u64) -> bool {
+        if !self.balanced_boost_eligible() {
+            return self.gfx_boost_active;
+        }
+        if self.gfx_boost_wanted && !self.gfx_boost_active {
+            return true;
+        }
+        self.gfx_boost_active && now_ms.saturating_sub(self.gfx_boost_last_ms) >= Self::GFX_BOOST_IDLE_MS
+    }
+
+    /// Pending delay in ms until the next Balanced game-boost transition, if any.
+    pub fn gfx_boost_pending_delay_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.balanced_boost_eligible() {
+            return self.gfx_boost_active.then_some(0);
+        }
+        if self.gfx_boost_wanted && !self.gfx_boost_active {
+            return Some(0);
+        }
+        if self.gfx_boost_active {
+            return Some(Self::GFX_BOOST_IDLE_MS.saturating_sub(now_ms.saturating_sub(self.gfx_boost_last_ms)));
+        }
+        None
     }
 
     /// Runs on `power_work`: promotes `Balanced` to `WINDOW_3D` on burst demand and drops

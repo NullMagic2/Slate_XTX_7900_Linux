@@ -7,7 +7,7 @@ rust-version = "1.85"
 [workspace]
 
 [dependencies]
-hex-toolkit = "=0.5.0"
+hex-toolkit = "0.5"
 
 [profile.dev]
 debug = 0

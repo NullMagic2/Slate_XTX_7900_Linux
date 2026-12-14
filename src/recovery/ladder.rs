@@ -274,8 +274,8 @@ pub struct RecoveryState {
 }
 
 /// Consecutive rapid hangs from one non-desktop process within RAPID_HANG_WINDOW_MS
-/// before last-resort termination frees its queues and VRAM.
-pub const PROCESS_KILL_HANGS: u32 = 4;
+/// before true last-resort termination frees its queues and VRAM.
+pub const PROCESS_KILL_HANGS: u32 = 12;
 pub const RAPID_HANG_WINDOW_MS: u64 = 30_000;
 
 impl RecoveryState {
@@ -490,7 +490,7 @@ where
                     recovery.killed_processes += 1;
                     recovery.consecutive_guilty_hangs = 0;
                     ops.trace(format_args!(
-                        "last resort: terminated repeatedly hanging process pid {}",
+                        "last resort: terminated runaway hanging process pid {}",
                         guilty_pid
                     ));
                 }

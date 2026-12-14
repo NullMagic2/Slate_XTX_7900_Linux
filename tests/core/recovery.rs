@@ -2622,7 +2622,7 @@ fn last_resort_kill_targets_only_runaway_or_unrecoverable_non_desktop_processes(
     rig.ops.killable_pids.push(4242);
 
     // Spaced-out hangs beyond the rapid window never trigger last-resort termination.
-    for _ in 0..PROCESS_KILL_HANGS {
+    for _ in 0..4 {
         rig.ops.clock_ms += RAPID_HANG_WINDOW_MS + 1_000;
         let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, rig.ops.clock_ms);
         reset_gfx(&mut rig, ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity, is_kernel: false });
@@ -2630,7 +2630,9 @@ fn last_resort_kill_targets_only_runaway_or_unrecoverable_non_desktop_processes(
         assert_eq!(rig.contexts.check_submit(file, ctx), Ok(()));
     }
 
-    // Rapid repeated hangs within the window terminate the misbehaving process on the 4th hang.
+    // Short bursts of recoverable hangs (e.g. 4 hangs on WebKitWebProcess) must NOT
+    // SIGKILL the process; only a sustained runaway up to PROCESS_KILL_HANGS (12) does.
+    const { assert!(PROCESS_KILL_HANGS >= 12) };
     rig.ops.clock_ms += RAPID_HANG_WINDOW_MS + 1_000;
     for pass in 1..=PROCESS_KILL_HANGS {
         rig.ops.clock_ms += 2_000;
