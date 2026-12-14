@@ -106,6 +106,7 @@ pub struct GpuModel {
     pub stuck_hqd: bool,
     pub stuck_direct: bool,
     pub drop_reset_ack: bool,
+    pub nack_gfx_reset: bool,
     pub fail_cp_test: bool,
     pub cp_reset_writes: Vec<u32>,
     pending: HashMap<u32, u64>,
@@ -212,6 +213,7 @@ impl GpuModel {
             stuck_hqd: false,
             stuck_direct: false,
             drop_reset_ack: false,
+            nack_gfx_reset: false,
             fail_cp_test: false,
             cp_reset_writes: Vec::new(),
             pending: HashMap::new(),
@@ -720,6 +722,9 @@ impl GpuModel {
             self.mes_frames.push(opcode);
             if self.drop_reset_ack && opcode == 8 {
                 return;
+            }
+            if self.nack_gfx_reset && opcode == 8 {
+                continue;
             }
             let field64 = |byte: usize| frame[byte / 4] as u64 | ((frame[byte / 4 + 1] as u64) << 32);
             let status = match opcode {

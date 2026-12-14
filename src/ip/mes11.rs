@@ -568,6 +568,14 @@ pub fn kiq_hw_fini<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState) -> 
     enable(hw, &firmware, false)
 }
 
+/// Dequeues the MES scheduler pipe HQD and halts MES before a CP restart re-maps
+/// s.mes_ring at wptr/rptr 0, even after sched_ready was cleared in software.
+pub(super) fn halt_for_cp_restart<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState) -> Result<()> {
+    kiq_dequeue(hw, &s.mes_ring)?;
+    let firmware = s.mes.firmware;
+    enable(hw, &firmware, false)
+}
+
 /// mes_v11_0_hw_init: the scheduler queue, hardware resources and a status check.
 /// After it the driver stops using the KIQ ring, which MES owns.
 pub fn hw_init<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState, resuming: bool) -> Result<()> {

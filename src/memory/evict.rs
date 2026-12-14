@@ -53,6 +53,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
         deferred: &mut Option<BoId>,
     ) -> Option<BoId> {
         // Walk from the oldest use (ttm_resource_manager LRU); the first fit wins.
+        let keep_kfd = self.bos[keep.slot as usize].kfd_exact;
+        let keep_client = self.bos[keep.slot as usize].client;
         let mut cursor = self.lru_head;
 
         while cursor != 0 {
@@ -69,6 +71,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 || reserved
                 || id == keep
                 || skip == Some(id)
+                || (keep_kfd && record.kfd_exact && keep_client != 0 && record.client == keep_client)
             {
                 continue;
             }

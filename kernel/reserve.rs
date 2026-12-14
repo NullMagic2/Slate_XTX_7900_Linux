@@ -534,13 +534,33 @@ pub fn ioctl(cookie: u64, file: u32, drm_file: u64, number: u32, argument: &mut 
 
     // SAFETY: drm_file is the calling file, live for the ioctl.
     let privileges = unsafe { slate_xtx_bridge_reserve_privileges(drm_file) };
-    let result = index_of(cookie)
-        .and_then(|index| {
-            with_memory(index, |state| {
+    let op = if argument.len() >= 4 {
+        u32::from_le_bytes([argument[0], argument[1], argument[2], argument[3]])
+    } else {
+        u32::MAX
+    };
+    let value = if argument.len() >= 16 {
+        u64::from_le_bytes([
+            argument[8], argument[9], argument[10], argument[11],
+            argument[12], argument[13], argument[14], argument[15],
+        ])
+    } else {
+        0
+    };
+    let index = index_of(cookie);
+    let mut result = index
+        .and_then(|idx| {
+            with_memory(idx, |state| {
                 slate_xtx::uapi::reserve::handle(&mut state.manager, FileId(file), privileges, argument)
             })
         })
         .unwrap_or(Err(Error::NoDevice));
+
+    if result.is_ok() && op == slate_xtx::uapi::reserve::op::SET_APP_POWER {
+        if let Some(idx) = index {
+            result = crate::power::set_app_power(idx, file, value as u8);
+        }
+    }
 
     Some(match result {
         Ok(()) => 0,

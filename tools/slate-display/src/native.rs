@@ -269,7 +269,11 @@ pub fn run(
             )?;
             dirty = false;
         }
-        let delay = if app.standalone || app.remaining().is_some() {
+        let delay = if app.standalone
+            || app.remaining().is_some()
+            || app.power.pending.is_some()
+            || app.memory.pending.is_some()
+        {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(1)
@@ -309,7 +313,7 @@ pub fn run(
                             if let Some(action) = hit {
                                 match ev.detail {
                                     1 => match action {
-                                        Action::Reserve | Action::Split | Action::Slider(_) => {
+                                        Action::Reserve | Action::PowerCap | Action::Split | Action::Slider(_) => {
                                             app.drag = Some(action);
                                             app.motion(x)
                                         }
@@ -385,6 +389,9 @@ pub fn run(
         }
         if Instant::now() >= next_refresh && app.remaining().is_none() {
             dirty |= app.refresh_monitors();
+            if app.dialog == Dialog::Power {
+                dirty |= app.power.refresh_telemetry();
+            }
             next_refresh = Instant::now() + Duration::from_secs(2);
         }
         let remaining = app.remaining();

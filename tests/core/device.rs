@@ -3055,3 +3055,161 @@ fn resume_rebinds_the_same_vm_before_reusing_its_graphics_context() {
     }
     remove(&mut bridge, &mut bound);
 }
+
+#[test]
+fn mes_nacked_gfx_reset_escalates_to_cp_restart_and_recovers_desktop() {
+    use slate_xtx::device::probe::{recovery_parts, service_jobs};
+    use slate_xtx::firmware::gates::GateInputs;
+    use slate_xtx::recovery::ladder::{recover, ResetOutcome, ResetSource};
+    use slate_xtx::reserve::pool::{reserve_pages, EmergencyPool, DEFAULT_RESERVE_MB};
+    use slate_xtx::submit::cs::{CsIb, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX, PRIORITY_NORMAL};
+    use slate_xtx::submit::state::RING_GFX0;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+
+    let guilty = Caller { file: 1, may_raise_priority: false };
+    let desktop = Caller { file: 2, may_raise_priority: false };
+    let guilty_ctx = bound.contexts.alloc(&guilty, PRIORITY_NORMAL).unwrap();
+    let desktop_ctx = bound.contexts.alloc(&desktop, PRIORITY_NORMAL).unwrap();
+    let gfx_ib = CsIb { flags: 0, va: ib, bytes: 20, engine: (HW_IP_GFX, 0, 0) };
+
+    bridge.gpu.hung.insert(bound.submit.gfx[0].place.doorbell_index.unwrap());
+    let hung = submit_cs(&mut bridge, &mut bound, &guilty, guilty_ctx, &[gfx_ib], &[], vec![], &Prepared::default()).unwrap();
+    let shell = submit_cs(&mut bridge, &mut bound, &desktop, desktop_ctx, &[gfx_ib], &[], vec![], &Prepared::default()).unwrap();
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    let job = bound.sched.oldest_inflight(&bound.submit, RING_GFX0).unwrap();
+
+    // MES processes OP_RESET and answers OP_QUERY_SCHEDULER_STATUS, but NACKs OP_RESET (status == 0).
+    bridge.gpu.stall_gfx_until_reset = true;
+    bridge.gpu.nack_gfx_reset = true;
+
+    let target = reserve_pages(DEFAULT_RESERVE_MB);
+    let mut pool = EmergencyPool::new(vec![0u64; target as usize], target).unwrap();
+    pool.refill(&(1..=target).collect::<Vec<u64>>());
+    let gates = GateInputs { files: bound.psp.firmware.versions, mes_sched_version: Some(bound.submit.mes.sched_version) };
+    let mut ops = ModelOps { gfx: None, pool, gates, wedged: Vec::new() };
+    let mut objects = bridge.objects();
+
+    let outcome = {
+        let parts = recovery_parts(&mut bound).unwrap();
+        ops.gfx = Some((parts.blocks.gfx, parts.userq));
+        let mut hw = ModelHw { bridge: &mut bridge, map: parts.blocks.map };
+        recover(
+            parts.recovery,
+            &mut hw,
+            parts.submit,
+            parts.sched,
+            parts.contexts,
+            &mut objects,
+            &mut ops,
+            ResetSource::JobTimeout {
+                ring: RING_GFX0,
+                slot: job.slot,
+                hw_seq: job.hw_seq,
+                entity: job.entity,
+                is_kernel: false,
+            },
+            &mut |_| {},
+        )
+    };
+
+    assert_eq!(outcome, Ok(ResetOutcome::QueueReset { ring: Some(RING_GFX0), reemitted: 1 }));
+    assert_eq!(bound.recovery.cp_restarts, 1);
+    assert!(!bound.sched.quarantined(RING_GFX0));
+    assert!(bound.submit.mes.sched_ready);
+    assert_eq!(fence_state(hung.leader_dma.unwrap()), Some(Some(Error::TimedOut.to_errno())));
+    for _ in 0..3 {
+        service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    }
+    assert_eq!(fence_state(shell.leader_dma.unwrap()), Some(Some(0)));
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
+}
+
+#[test]
+fn context_switch_and_cross_ring_dependency_emit_pipeline_and_cache_sync_on_gfx() {
+    use slate_xtx::device::probe::{service_jobs, with_submission};
+    use slate_xtx::ip::pm4::{packet3, ACQUIRE_MEM, WAIT_REG_MEM};
+    use slate_xtx::submit::copy::{submit_engine, EngineOp};
+    use slate_xtx::submit::cs::{CsIb, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX, PRIORITY_NORMAL};
+    use slate_xtx::submit::sched::VmBinding;
+    use slate_xtx::submit::state::RING_GFX0;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+
+    let client_a = Caller { file: 1, may_raise_priority: false };
+    let client_b = Caller { file: 2, may_raise_priority: false };
+    let ctx_a = bound.contexts.alloc(&client_a, PRIORITY_NORMAL).unwrap();
+    let ctx_b = bound.contexts.alloc(&client_b, PRIORITY_NORMAL).unwrap();
+    let gfx_ib = CsIb { flags: 0, va: ib, bytes: 20, engine: (HW_IP_GFX, 0, 0) };
+    let prep_a = Prepared { vm: VmBinding { vm_id: 1, pd_address: 0x1001, generation: 1 }, ..Prepared::default() };
+    let prep_b = Prepared { vm: VmBinding { vm_id: 2, pd_address: 0x2001, generation: 1 }, ..Prepared::default() };
+
+    // Bind both VMIDs first so subsequent submissions have vm_flush == None.
+    submit_cs(&mut bridge, &mut bound, &client_a, ctx_a, &[gfx_ib], &[], vec![], &prep_a).unwrap();
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    submit_cs(&mut bridge, &mut bound, &client_b, ctx_b, &[gfx_ib], &[], vec![], &prep_b).unwrap();
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+
+    // 1. Context switch B -> A with already-bound VMID must emit WAIT_REG_MEM and ACQUIRE_MEM.
+    let switched = submit_cs(&mut bridge, &mut bound, &client_a, ctx_a, &[gfx_ib], &[], vec![], &prep_a).unwrap();
+    let sw_trace = bound.sched.dispatch_trace(&switched.leader.unwrap()).unwrap();
+    assert!(sw_trace.context_switch && sw_trace.pipeline_wait.is_some());
+    let has_acquire = |bridge: &mut FakeBridge, bound: &mut _, start_dw: u32, end_dw: u32| {
+        with_submission(bridge, bound, |hw, submit, _, _, _| {
+            let ring = submit.ring(RING_GFX0).unwrap();
+            let mut count = 0;
+            let mut cur = start_dw;
+            while cur != end_dw {
+                let w = slate_xtx::submit::read_vram32(hw, ring.vram_offset + u64::from(cur) * 4).unwrap();
+                if w == packet3(ACQUIRE_MEM, 6) {
+                    count += 1;
+                }
+                cur = (cur + 1) & ring.buf_mask;
+            }
+            count
+        })
+        .unwrap()
+    };
+    assert!(has_acquire(&mut bridge, &mut bound, sw_trace.start_dw, sw_trace.end_dw) >= 1);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+
+    // 2. Back-to-back same-context frame A -> A without dependency omits both pipeline wait and ACQUIRE_MEM.
+    let same = submit_cs(&mut bridge, &mut bound, &client_a, ctx_a, &[gfx_ib], &[], vec![], &prep_a).unwrap();
+    let same_trace = bound.sched.dispatch_trace(&same.leader.unwrap()).unwrap();
+    assert!(!same_trace.context_switch && !same_trace.dependency && same_trace.pipeline_wait.is_none());
+    assert_eq!(has_acquire(&mut bridge, &mut bound, same_trace.start_dw, same_trace.end_dw), 0);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+
+    // 3. Cross-ring SDMA0 -> GFX0 implicit dependency on same context A must emit WAIT_REG_MEM and ACQUIRE_MEM.
+    let sdma_fence = with_submission(&mut bridge, &mut bound, |hw, submit, sched, _, objects| {
+        submit_engine(sched, submit, hw, objects, EngineOp::Fill { destination: ib, value: 0 }, 256).unwrap()
+    })
+    .unwrap();
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    let mut prep_dep = prep_a;
+    prep_dep.implicit[0] = Some(sdma_fence);
+    let after_sdma = submit_cs(&mut bridge, &mut bound, &client_a, ctx_a, &[gfx_ib], &[], vec![], &prep_dep).unwrap();
+    let dep_trace = bound.sched.dispatch_trace(&after_sdma.leader.unwrap()).unwrap();
+    assert!(!dep_trace.context_switch && dep_trace.dependency);
+    assert!(dep_trace.pipeline_wait.is_some());
+    assert!(has_acquire(&mut bridge, &mut bound, dep_trace.start_dw, dep_trace.end_dw) >= 1);
+    with_submission(&mut bridge, &mut bound, |hw, submit, _, _, _| {
+        let ring = submit.ring(RING_GFX0).unwrap();
+        let first = slate_xtx::submit::read_vram32(hw, ring.vram_offset + u64::from(dep_trace.start_dw) * 4).unwrap();
+        assert_eq!(first, packet3(WAIT_REG_MEM, 5));
+    })
+    .unwrap();
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
+}

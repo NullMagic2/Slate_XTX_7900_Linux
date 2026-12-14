@@ -110,18 +110,34 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Adopts a buffer imported from another device (amdgpu_dma_buf_create_obj): the
     /// bridge built the GEM object and a page array of the attachment's bus addresses.
-    /// It is a GTT buffer that never moves and is charged to the GTT budget. On error
-    /// nothing is adopted and the bridge frees both objects itself.
+    /// It is a GTT buffer that never moves and is charged to the GTT budget unless
+    /// `create::PREEMPTIBLE` (KFD USERPTR/SVM HMM pages, `AMDGPU_PL_PREEMPT`).
     pub fn import<B: MemoryBridge>(&mut self, bridge: &mut B, gem: u64, pages: u64, size: u64) -> Result<BoId> {
+        self.import_with_flags(bridge, gem, pages, size, 0)
+    }
+
+    pub fn import_with_flags<B: MemoryBridge>(
+        &mut self,
+        bridge: &mut B,
+        gem: u64,
+        pages: u64,
+        size: u64,
+        flags: u64,
+    ) -> Result<BoId> {
         let page_count = size >> VRAM_PAGE_SHIFT;
+        let charge_gtt = flags & crate::memory::bo::create::PREEMPTIBLE == 0;
 
         crate::owners::require_admission()?;
-        self.gtt.charge(page_count)?;
+        if charge_gtt {
+            self.gtt.charge(page_count)?;
+        }
 
         let id = match self.take_slot() {
             Ok(id) => id,
             Err(error) => {
-                self.gtt.uncharge(page_count);
+                if charge_gtt {
+                    self.gtt.uncharge(page_count);
+                }
                 return Err(error);
             }
         };
@@ -138,6 +154,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             size,
             preferred: DOMAIN_GTT,
             allowed: DOMAIN_GTT,
+            flags,
             pins: 1,
             imported: true,
             ..BoRecord::default()

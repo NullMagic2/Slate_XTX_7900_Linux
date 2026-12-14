@@ -114,16 +114,26 @@ pub(super) fn revalidate(index: usize, file: FileId) -> bool {
     let mut done = true;
     while let Some(invalid) = with_kfd(|kfd| next_invalid(kfd, process, cursor)) {
         cursor = invalid.index + 1;
-        let faulted = fault(drm, tgid, invalid.notifier, invalid.address, invalid.size, false);
-        let pages = match faulted {
-            Ok(out) => Some(out),
-            Err(Error::Fault) => None,
-            Err(_) => {
-                done = false;
-                continue;
+        let mut settled = false;
+        for _ in 0..4 {
+            let faulted = fault(drm, tgid, invalid.notifier, invalid.address, invalid.size, false);
+            let pages = match faulted {
+                Ok(out) => {
+                    if stale(invalid.notifier, out.seq) {
+                        drop_pages(out.pages);
+                        continue;
+                    }
+                    Some(out)
+                }
+                Err(Error::Fault) => None,
+                Err(_) => break,
+            };
+            if with_kfd(|kfd| install(kfd, process, index, &invalid, pages)) {
+                settled = true;
+                break;
             }
-        };
-        if !with_kfd(|kfd| install(kfd, process, index, &invalid, pages)) {
+        }
+        if !settled {
             done = false;
         }
     }
@@ -163,11 +173,13 @@ fn install(kfd: &mut KfdState, process: ProcessRef, index: usize, invalid: &Inva
         return true;
     };
 
-    let current = pages.filter(|out| !stale(invalid.notifier, out.seq));
-    if let (Some(out), None) = (pages, current) {
-        drop_pages(out.pages);
+    if let Some(out) = pages {
+        if stale(invalid.notifier, out.seq) {
+            drop_pages(out.pages);
+            return false;
+        }
     }
-    let handle = current.map(|out| out.pages);
+    let handle = pages.map(|out| out.pages);
     let replaced = with_memory(index, |state| {
         state.manager.kfd_replace_pages(&mut state.bridge, &mut state.fences, invalid.bo, handle)
     });
@@ -179,13 +191,13 @@ fn install(kfd: &mut KfdState, process: ProcessRef, index: usize, invalid: &Inva
     };
     flush_user_tlbs(index);
 
-    match (replaced, current) {
+    match (replaced, pages) {
         (Ok(()), Some(out)) => {
             entry.seq = out.seq;
             true
         }
-        // The range is gone: the buffer stays invalid until it is touched again.
-        (Ok(()), None) => pages.is_none(),
+        // The range is gone (-EFAULT): the buffer stays invalid until it is touched again.
+        (Ok(()), None) => true,
         (Err(_), _) => false,
     }
 }

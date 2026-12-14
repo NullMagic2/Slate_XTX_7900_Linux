@@ -1110,7 +1110,7 @@ impl Gfx11 {
             hw.write(gc::CP_INT_CNTL, saved & !mask)?;
             s.mes.sched_ready = false;
             s.set_ready(crate::submit::state::RING_MES, false);
-            let reset = Self::reset_cp(hw, &mut trace);
+            let reset = Self::reset_cp(hw, &mut trace).and_then(|()| mes11::halt_for_cp_restart(hw, s));
             let restore = update(hw, gc::CP_INT_CNTL, |v| (v & !mask) | (saved & mask));
             reset.and(restore)
         })();
@@ -1175,26 +1175,45 @@ impl Gfx11 {
                 return Ok(QueueRecovery::Stalled(Error::TimedOut));
             }
         } else {
-            if let Err(error) = mes11::reset_legacy_queue(hw, s, RING_GFX0, vmid) {
-                trace(format_args!("MES graphics reset failed: {:?}", error));
-                return Err(error);
-            }
-            match ring_test(hw, &mut s.gfx[0]) {
-                Ok(()) => {
-                    s.set_ready(RING_GFX0, true);
-                    return Ok(QueueRecovery::Ready);
+            match mes11::reset_legacy_queue(hw, s, RING_GFX0, vmid) {
+                Ok(()) => match ring_test(hw, &mut s.gfx[0]) {
+                    Ok(()) => {
+                        s.set_ready(RING_GFX0, true);
+                        return Ok(QueueRecovery::Ready);
+                    }
+                    Err(Error::TimedOut) => {
+                        trace(format_args!("MES reset acknowledged, graphics test stalled, rebuilding queue"))
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error) => {
+                    trace(format_args!("MES graphics reset failed: {:?}", error));
+                    let mes_seq = s.mes_ring.fence.sync_seq();
+                    if !s.mes_ring.fence.signaled(hw, mes_seq).unwrap_or(false) {
+                        return Err(error);
+                    }
+                    if (1..16).contains(&vmid) {
+                        trace(format_args!("MES reset NACKed, trying direct queue reset vmid={}", vmid));
+                        if !mes11::reset_queue_mmio_traced(hw, s, RING_GFX0, vmid, &mut trace)? {
+                            return Ok(QueueRecovery::Stalled(Error::TimedOut));
+                        }
+                    } else {
+                        return Ok(QueueRecovery::Stalled(error));
+                    }
                 }
-                Err(Error::TimedOut) => {
-                    trace(format_args!("MES reset acknowledged, graphics test stalled, rebuilding queue"))
-                }
-                Err(error) => return Err(error),
             }
         }
 
         // MES must give up the mapping and hardware must release the queue
         // before its ring or MQD can be overwritten.
-        mes11::unmap_legacy_queue(hw, s, RING_GFX0, mes11::RESET_QUEUES, (0, 0))
-            .inspect_err(|_| trace(format_args!("graphics reset: MES unmap failed")))?;
+        if let Err(error) = mes11::unmap_legacy_queue(hw, s, RING_GFX0, mes11::RESET_QUEUES, (0, 0)) {
+            trace(format_args!("graphics reset: MES unmap failed"));
+            let mes_seq = s.mes_ring.fence.sync_seq();
+            if s.mes_ring.fence.signaled(hw, mes_seq).unwrap_or(false) {
+                return Ok(QueueRecovery::Stalled(error));
+            }
+            return Err(error);
+        }
         let place = s.gfx[0].place;
         grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
         let active = hw.read(gc::CP_GFX_HQD_ACTIVE);

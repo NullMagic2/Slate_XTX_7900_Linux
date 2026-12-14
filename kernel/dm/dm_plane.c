@@ -177,12 +177,10 @@ static int slate_dm_surface_format(u32 fourcc, enum surface_pixel_format *format
 }
 
 /* fill_gfx9_attrs_from_modifiers for GFX 11 surfaces. */
-static int slate_dm_fill_tiling(struct slate_dm *dm, const struct drm_framebuffer *fb, u64 address,
-                                struct dc_plane_state *plane)
+static int slate_dm_fill_tiling_attrs(struct slate_dm *dm, const struct drm_framebuffer *fb,
+                                      struct dc_tiling_info *tiling, struct dc_plane_dcc_param *dcc)
 {
     const u64 modifier = fb->modifier;
-    struct dc_tiling_info *tiling = &plane->tiling_info;
-    struct dc_plane_dcc_param *dcc = &plane->dcc;
 
     memset(tiling, 0, sizeof(*tiling));
     memset(dcc, 0, sizeof(*dcc));
@@ -213,7 +211,6 @@ static int slate_dm_fill_tiling(struct slate_dm *dm, const struct drm_framebuffe
     }
 
     if (AMD_FMT_MOD_GET(DCC, modifier)) {
-        u64 meta = address + fb->offsets[1];
         bool ind_64b = AMD_FMT_MOD_GET(DCC_INDEPENDENT_64B, modifier);
         bool ind_128b = AMD_FMT_MOD_GET(DCC_INDEPENDENT_128B, modifier);
 
@@ -229,78 +226,124 @@ static int slate_dm_fill_tiling(struct slate_dm *dm, const struct drm_framebuffe
             dcc->dcc_ind_blk = hubp_ind_block_64b;
         else
             dcc->dcc_ind_blk = hubp_ind_block_unconstrained;
-
-        plane->address.grph.meta_addr.low_part = lower_32_bits(meta);
-        plane->address.grph.meta_addr.high_part = upper_32_bits(meta);
     }
 
     return 0;
 }
 
-/* fill_dc_plane_info_and_addr and fill_dc_scaling_info for one primary plane state:
- * format, size, tiling, address, blending and the source and destination rectangles. */
-int slate_dm_fill_plane(struct slate_dm *dm, struct slate_dm_plane_state *state, struct dc_plane_state *plane,
-                        const struct slate_dm_crtc_state *crtc)
+void slate_dm_fill_plane_addr(const struct drm_framebuffer *fb, u64 fb_addr, struct dc_plane_address *addr)
+{
+    u64 data = fb_addr + fb->offsets[0];
+
+    memset(addr, 0, sizeof(*addr));
+    addr->type = PLN_ADDR_TYPE_GRAPHICS;
+    addr->grph.addr.low_part = lower_32_bits(data);
+    addr->grph.addr.high_part = upper_32_bits(data);
+
+    if (IS_AMD_FMT_MOD(fb->modifier) && AMD_FMT_MOD_GET(DCC, fb->modifier)) {
+        u64 meta = fb_addr + fb->offsets[1];
+
+        addr->grph.meta_addr.low_part = lower_32_bits(meta);
+        addr->grph.meta_addr.high_part = upper_32_bits(meta);
+    }
+}
+
+/* Populate surface update structs without mutating a live shared dc_plane_state. */
+int slate_dm_fill_plane_info(struct slate_dm *dm, const struct slate_dm_plane_state *state,
+                             const struct slate_dm_crtc_state *crtc, struct dc_plane_info *info,
+                             struct dc_scaling_info *scaling, struct dc_transfer_func *in_tf)
 {
     const struct drm_plane_state *base = &state->base;
     const struct drm_framebuffer *fb = base->fb;
-    u64 address = state->address + fb->offsets[0];
     int error;
 
-    error = slate_dm_surface_format(fb->format->format, &plane->format);
+    memset(info, 0, sizeof(*info));
+    memset(scaling, 0, sizeof(*scaling));
+
+    error = slate_dm_surface_format(fb->format->format, &info->format);
     if (error)
         return error;
 
-    plane->rotation = ROTATION_ANGLE_0;
-    plane->horizontal_mirror = false;
-    plane->visible = true;
-    plane->stereo_format = PLANE_STEREO_FORMAT_NONE;
-    plane->layer_index = base->normalized_zpos;
-    plane->color_space = COLOR_SPACE_SRGB;
+    info->rotation = ROTATION_ANGLE_0;
+    info->horizontal_mirror = false;
+    info->visible = true;
+    info->stereo_format = PLANE_STEREO_FORMAT_NONE;
+    info->layer_index = base->normalized_zpos;
+    info->color_space = COLOR_SPACE_SRGB;
 
-    memset(&plane->address, 0, sizeof(plane->address));
-    plane->address.type = PLN_ADDR_TYPE_GRAPHICS;
-    plane->address.grph.addr.low_part = lower_32_bits(address);
-    plane->address.grph.addr.high_part = upper_32_bits(address);
+    info->plane_size.surface_size.width = fb->width;
+    info->plane_size.surface_size.height = fb->height;
+    info->plane_size.surface_pitch = fb->pitches[0] / fb->format->cpp[0];
 
-    memset(&plane->plane_size, 0, sizeof(plane->plane_size));
-    plane->plane_size.surface_size.width = fb->width;
-    plane->plane_size.surface_size.height = fb->height;
-    plane->plane_size.surface_pitch = fb->pitches[0] / fb->format->cpp[0];
-
-    error = slate_dm_fill_tiling(dm, fb, state->address, plane);
+    error = slate_dm_fill_tiling_attrs(dm, fb, &info->tiling_info, &info->dcc);
     if (error)
         return error;
 
-    plane->per_pixel_alpha = false;
-    plane->pre_multiplied_alpha = true;
-    plane->global_alpha = false;
-    plane->global_alpha_value = 0xff;
+    info->per_pixel_alpha = false;
+    info->pre_multiplied_alpha = true;
+    info->global_alpha = false;
+    info->global_alpha_value = 0xff;
 
     if (base->pixel_blend_mode != DRM_MODE_BLEND_PIXEL_NONE && fb->format->has_alpha) {
-        plane->per_pixel_alpha = true;
-        plane->pre_multiplied_alpha = base->pixel_blend_mode != DRM_MODE_BLEND_COVERAGE;
+        info->per_pixel_alpha = true;
+        info->pre_multiplied_alpha = base->pixel_blend_mode != DRM_MODE_BLEND_COVERAGE;
     }
 
     if (base->alpha < 0xffff) {
-        plane->global_alpha = true;
-        plane->global_alpha_value = base->alpha >> 8;
+        info->global_alpha = true;
+        info->global_alpha_value = base->alpha >> 8;
     }
 
-    plane->src_rect.x = base->src_x >> 16;
-    plane->src_rect.y = base->src_y >> 16;
-    plane->src_rect.width = base->src_w >> 16;
-    plane->src_rect.height = base->src_h >> 16;
-    plane->dst_rect.x = base->crtc_x;
-    plane->dst_rect.y = base->crtc_y;
-    plane->dst_rect.width = base->crtc_w;
-    plane->dst_rect.height = base->crtc_h;
-    plane->clip_rect = plane->dst_rect;
+    scaling->src_rect.x = base->src_x >> 16;
+    scaling->src_rect.y = base->src_y >> 16;
+    scaling->src_rect.width = base->src_w >> 16;
+    scaling->src_rect.height = base->src_h >> 16;
+    scaling->dst_rect.x = base->crtc_x;
+    scaling->dst_rect.y = base->crtc_y;
+    scaling->dst_rect.width = base->crtc_w;
+    scaling->dst_rect.height = base->crtc_h;
+    scaling->clip_rect = scaling->dst_rect;
 
-    if (!plane->src_rect.width || !plane->src_rect.height || !plane->dst_rect.width || !plane->dst_rect.height)
+    if (!scaling->src_rect.width || !scaling->src_rect.height || !scaling->dst_rect.width || !scaling->dst_rect.height)
         return -EINVAL;
 
-    return slate_dm_color_update_plane(crtc, plane);
+    return slate_dm_color_build_plane_tf(crtc, &dm->dc->caps.color, in_tf);
+}
+
+/* fill_dc_plane_info_and_addr and fill_dc_scaling_info for a newly-created, unshared
+ * dc_plane_state during atomic_check: format, size, tiling, address, blending and rects. */
+int slate_dm_fill_plane(struct slate_dm *dm, struct slate_dm_plane_state *state, struct dc_plane_state *plane,
+                        const struct slate_dm_crtc_state *crtc)
+{
+    struct dc_plane_info info;
+    struct dc_scaling_info scaling;
+    int error;
+
+    plane->gamut_remap_matrix.enable_remap = false;
+    plane->input_csc_color_matrix.enable_adjustment = false;
+    error = slate_dm_fill_plane_info(dm, state, crtc, &info, &scaling, &plane->in_transfer_func);
+    if (error)
+        return error;
+
+    slate_dm_fill_plane_addr(state->base.fb, state->address, &plane->address);
+    plane->format = info.format;
+    plane->rotation = info.rotation;
+    plane->horizontal_mirror = info.horizontal_mirror;
+    plane->visible = info.visible;
+    plane->stereo_format = info.stereo_format;
+    plane->layer_index = info.layer_index;
+    plane->color_space = info.color_space;
+    plane->plane_size = info.plane_size;
+    plane->tiling_info = info.tiling_info;
+    plane->dcc = info.dcc;
+    plane->per_pixel_alpha = info.per_pixel_alpha;
+    plane->pre_multiplied_alpha = info.pre_multiplied_alpha;
+    plane->global_alpha = info.global_alpha;
+    plane->global_alpha_value = info.global_alpha_value;
+    plane->src_rect = scaling.src_rect;
+    plane->dst_rect = scaling.dst_rect;
+    plane->clip_rect = scaling.clip_rect;
+    return 0;
 }
 
 struct slate_dm_plane {

@@ -24,6 +24,7 @@ use slate_xtx::regs::{resolve, Reg};
 pub const MODEL_PMFW_VERSION: u32 = 0x004e_7a00;
 /// The features the model's SKU runs once enabled (everything a 7900 XTX runs).
 pub const MODEL_FEATURES: u64 = features::DPM_GFXCLK
+    | features::DPM_GFX_POWER_OPTIMIZER
     | features::DPM_UCLK
     | features::DPM_FCLK
     | features::DPM_SOCCLK

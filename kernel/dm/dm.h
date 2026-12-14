@@ -227,6 +227,9 @@ struct slate_dm {
     unsigned long hdmi_ready;
     unsigned long hpd_pending;
     unsigned long hpd_rx_pending;
+
+    /* Persistent per-commit scratch under dc_lock: zero allocations on flips or live color updates. */
+    struct slate_dm_commit_scratch *commit_scratch;
 };
 
 static inline struct slate_dm *slate_dm_from_ctx(const struct dc_context *ctx)
@@ -297,12 +300,22 @@ void slate_dm_connector_detect_all(struct slate_dm *dm);
 
 /* dm_plane.c: primary and cursor planes. */
 struct drm_plane *slate_dm_plane_create(struct slate_dm *dm, enum drm_plane_type type, u32 possible_crtcs);
+void slate_dm_fill_plane_addr(const struct drm_framebuffer *fb, u64 fb_addr, struct dc_plane_address *addr);
+int slate_dm_fill_plane_info(struct slate_dm *dm, const struct slate_dm_plane_state *state,
+                             const struct slate_dm_crtc_state *crtc, struct dc_plane_info *info,
+                             struct dc_scaling_info *scaling, struct dc_transfer_func *in_tf);
 int slate_dm_fill_plane(struct slate_dm *dm, struct slate_dm_plane_state *state, struct dc_plane_state *plane,
                         const struct slate_dm_crtc_state *crtc);
 
 /* dm_color.c: degamma, CTM and gamma. */
+void slate_dm_color_init(void);
 int slate_dm_color_verify(const struct drm_crtc_state *state);
+void slate_dm_color_classify_crtc(struct slate_dm_crtc_state *state);
+int slate_dm_color_build_crtc(struct slate_dm_crtc_state *state, struct dc_transfer_func *out_tf,
+                              struct colorspace_transform *gamut_remap);
 int slate_dm_color_update_crtc(struct slate_dm_crtc_state *state);
+int slate_dm_color_build_plane_tf(const struct slate_dm_crtc_state *crtc, struct dc_color_caps *caps,
+                                  struct dc_transfer_func *in_tf);
 int slate_dm_color_update_plane(const struct slate_dm_crtc_state *crtc, struct dc_plane_state *plane);
 void slate_dm_cursor_update(struct slate_dm *dm, struct drm_plane *plane, struct drm_plane_state *old_state);
 

@@ -961,11 +961,42 @@ fn run_gem(
     let after = if let Some(range) = gem::va_unmap_range(ioctl, argument) {
         gem_va_remove(index, file, range, argument)?
     } else {
-        with_memory(index, |state| {
-            gem::handle(&mut state.manager, &mut state.bridge, &mut state.fences, file, ioctl, argument, staging)
-                .unwrap_or(Err(Error::InvalidArgument))
+        let mut oom_victim = None;
+        let outcome = with_memory(index, |state| {
+            let res = gem::handle(&mut state.manager, &mut state.bridge, &mut state.fences, file, ioctl, argument, staging)
+                .unwrap_or(Err(Error::InvalidArgument));
+            if ioctl == AmdgpuIoctl::GemCreate && res == Err(Error::OutOfMemory) && argument.len() >= 24 {
+                let req_size = u64::from_le_bytes([
+                    argument[0], argument[1], argument[2], argument[3],
+                    argument[4], argument[5], argument[6], argument[7],
+                ]);
+                let req_domains = u64::from_le_bytes([
+                    argument[16], argument[17], argument[18], argument[19],
+                    argument[20], argument[21], argument[22], argument[23],
+                ]) as u32;
+                let mem_domains = slate_xtx::memory::bo::DOMAIN_VRAM
+                    | slate_xtx::memory::bo::DOMAIN_GTT
+                    | slate_xtx::memory::bo::DOMAIN_CPU;
+                if req_domains & mem_domains != 0 {
+                    // SAFETY: reads the kernel's estimate of available system RAM.
+                    let avail_ram = unsafe { slate_xtx_bridge_available_ram_bytes() };
+                    oom_victim = state.manager.last_resort_oom_victim(file, req_size, avail_ram);
+                }
+            }
+            res
         })
-        .ok_or(Error::NoDevice)??
+        .ok_or(Error::NoDevice)?;
+        if let Some(pid) = oom_victim {
+            crate::log(
+                crate::LOG_WARNING,
+                format_args!("last resort: terminating process pid {} after VRAM and system RAM exhaustion", pid),
+            );
+            // SAFETY: validates pid, kthread/exiting flags, and protected desktop compositors.
+            unsafe {
+                let _ = crate::slate_xtx_bridge_kill_process(pid);
+            }
+        }
+        outcome?
     };
 
     let mut fences = JobFences::unlocked(index);

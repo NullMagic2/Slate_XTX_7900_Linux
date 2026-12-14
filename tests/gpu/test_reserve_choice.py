@@ -166,3 +166,62 @@ with tempfile.TemporaryDirectory() as tmp:
         target, picked, _ = ctl.choose_render_gpu(slot, "auto", 2 << 30)
         assert (target, picked) == ("dgpu", slot)
     print("PASS dynamic coordinated GPU offload routing")
+
+    # Power plans, dynamic power save toggle, custom power caps and reset.
+    perf = card_dir / "power_dpm_force_performance_level"
+    prof = card_dir / "pp_power_profile_mode"
+    hwmon = card_dir / "hwmon/hwmon0"
+    hwmon.mkdir(parents=True)
+    perf.write_text("auto\n")
+    prof.write_text(" 0 BOOTUP_DEFAULT*:\n 1 3D_FULL_SCREEN :\n 2   POWER_SAVING :\n 5        COMPUTE :\n")
+    (hwmon / "power1_average").write_text("42000000\n")
+    (hwmon / "power1_cap").write_text("303000000\n")
+    (hwmon / "power1_cap_min").write_text("272000000\n")
+    (hwmon / "power1_cap_max").write_text("350000000\n")
+    (hwmon / "power1_cap_default").write_text("303000000\n")
+    (hwmon / "temp1_input").write_text("50000\n")
+    (hwmon / "temp2_input").write_text("57000\n")
+    (hwmon / "fan1_input").write_text("0\n")
+    (hwmon / "pwm1_enable").write_text("1\n")
+
+    def sync_profile():
+        chosen = int(prof.read_text().strip())
+        lines = []
+        for idx, name in ((0, "BOOTUP_DEFAULT"), (1, "3D_FULL_SCREEN"), (2, "POWER_SAVING"), (5, "COMPUTE")):
+            mark = "*" if idx == chosen else " "
+            lines.append(f"{idx:2d} {name:>14s}{mark}:")
+        prof.write_text("\n".join(lines) + "\n")
+
+    run("--card", slot, "init-power")
+    sync_profile()
+    assert perf.read_text() == "auto\n"
+    assert prof.read_text().splitlines()[0].endswith("*:")
+    assert (hwmon / "pwm1_enable").read_text() == "2\n"
+    state = ctl.power_state(slot)
+    assert state["dynamic"] is True and state["plan"] == "balanced" and state["profile"] == 0 and state["cap_w"] == 303
+
+    # Power Saver uses profile 2 (POWER_SAVING) and preserves its plan even with a custom cap (290 W).
+    run("--card", slot, "set-power", "on", "power-saver", "290")
+    sync_profile()
+    assert perf.read_text() == "auto\n"
+    assert (hwmon / "power1_cap").read_text() == "290000000\n"
+    prule = ctl.power_rule_path(slot)
+    subprocess.run(["udevadm", "verify", prule], check=True)
+    state = ctl.power_state(slot)
+    assert state["dynamic"] is True and state["plan"] == "power-saver" and state["profile"] == 2 and state["cap_w"] == 290
+
+    # Dynamic power save off + Gaming -> profile_peak + profile 1.
+    run("--card", slot, "set-power", "off", "gaming", "default")
+    sync_profile()
+    assert perf.read_text() == "profile_peak\n"
+    assert (hwmon / "power1_cap").read_text() == "303000000\n"
+    state = ctl.power_state(slot)
+    assert state["dynamic"] is False and state["plan"] == "gaming"
+
+    # Reset restores dynamic balanced default and deletes the custom power udev rule.
+    run("--card", slot, "set-power", "reset")
+    sync_profile()
+    assert perf.read_text() == "auto\n" and not prule.exists()
+    state = ctl.power_state(slot)
+    assert state["dynamic"] is True and state["plan"] == "balanced" and state["cap_w"] == 303
+    print("PASS power plans, dynamic power save toggle, custom power cap and reset")

@@ -139,6 +139,8 @@ pub struct CsParsed {
     pub num_deps: usize,
     pub num_post: usize,
     pub num_foreign: usize,
+    /// True when pass 1/2 saw an input syncobj or dma_resv fence, even if already signaled.
+    pub has_sync_input: bool,
     /// The user fence buffer handle and the offset of the fence in it.
     pub user_fence: Option<(u32, u32)>,
     /// The BO_HANDLES chunk: entry count and the user array.
@@ -276,6 +278,7 @@ fn parse_chunk<U: UserBridge, S: SyncBridge>(
         }
         CHUNK_ID_SYNCOBJ_IN => {
             for entry in 0..size / CHUNK_SEM_BYTES {
+                parsed.has_sync_input = true;
                 let mut sem = [0u8; CHUNK_SEM_BYTES];
                 read_user(user, data + (entry * CHUNK_SEM_BYTES) as u64, &mut sem)?;
                 let dep = syncobj_dependency(sync, drm_file, get32(&sem, 0), 0, 0, token)?;
@@ -284,6 +287,7 @@ fn parse_chunk<U: UserBridge, S: SyncBridge>(
         }
         CHUNK_ID_SYNCOBJ_TIMELINE_WAIT => {
             for entry in 0..size / CHUNK_SYNCOBJ_BYTES {
+                parsed.has_sync_input = true;
                 let mut syncobj = [0u8; CHUNK_SYNCOBJ_BYTES];
                 read_user(user, data + (entry * CHUNK_SYNCOBJ_BYTES) as u64, &mut syncobj)?;
                 let (handle, flags, point) = (get32(&syncobj, 0), get32(&syncobj, 4), get64(&syncobj, 8));
@@ -353,6 +357,7 @@ pub fn keep_reservation_fence<S: SyncBridge>(
     bufs: &mut CsBuffers<'_>,
     fence: FenceHold,
 ) -> Result<()> {
+    parsed.has_sync_input = true;
     if bufs.foreign[..parsed.num_foreign].iter().flatten().any(|dep| dep.dma_handle() == Some(fence.handle())) {
         return Ok(());
     }
@@ -534,10 +539,9 @@ pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
     // Explicit sync replaces client dependencies only. The driver still owns
     // the initial SDMA clear, including for unlisted VM_ALWAYS_VALID buffers.
     let mut implicit = 0;
-    if let Some(clear) = vm.pending_clear {
-        prepared.implicit[0] = Some(clear);
-        implicit = 1;
-    }
+    vm.pending_clears.for_each(|clear, _write| {
+        let _ = add_fence(&mut prepared.implicit, &mut implicit, *clear, fences);
+    });
     for entry in entries {
         let mut overflow = false;
         let mut collect = |fence| {
@@ -746,6 +750,9 @@ pub struct Plan {
     pub waits: [Option<FenceRef>; MAX_PLAN_DEPS],
     /// A VCN entity that must move to instance 0 before its jobs are pushed.
     pub vcn_limit: Option<usize>,
+    /// True when an input syncobj, cross-entity chunk dep or cross-owner/kernel fence was
+    /// consumed (even if already signaled), requiring cache/pipeline acquire on dispatch.
+    pub external_sync: bool,
 }
 
 impl Default for Plan {
@@ -761,6 +768,7 @@ impl Default for Plan {
             deps: [None; JOB_DEPS_KEEP],
             waits: [None; MAX_PLAN_DEPS],
             vcn_limit: None,
+            external_sync: false,
         }
     }
 }
@@ -813,6 +821,7 @@ pub fn plan_submit<B: ObjectBridge>(
         context_generation: ctx.generation(file, parsed.ctx_id).ok_or(Error::InvalidArgument)?,
         vram_lost: ctx.counters.vram_lost,
         gpu_reset: ctx.counters.gpu_reset,
+        external_sync: parsed.has_sync_input,
         ..Plan::default()
     };
     let mut de_preempt = 0;
@@ -870,11 +879,16 @@ pub fn plan_submit<B: ObjectBridge>(
         }
     }
 
-    // Implicit sync skips fences of the same file (AMDGPU_SYNC_NE_OWNER).
+    // Implicit sync skips fences of the same file (AMDGPU_SYNC_NE_OWNER), while still
+    // noting cross-owner and kernel SDMA fences (even if already signaled) so the target
+    // ring invalidates private L1/GLK/GLI caches before reading updated buffers.
     for fence in prepared.implicit.iter().flatten() {
         let owner = Scheduler::fence_entity(fence).and_then(|entity| ctx.entity_file(entity));
-        if owner != Some(file) && !sched.is_signaled(fence) {
-            add_dep(&mut candidates, &mut count, *fence, false)?;
+        if owner != Some(file) {
+            plan.external_sync = true;
+            if !sched.is_signaled(fence) {
+                add_dep(&mut candidates, &mut count, *fence, false)?;
+            }
         }
     }
 
@@ -884,6 +898,9 @@ pub fn plan_submit<B: ObjectBridge>(
         // FIFO order protects only this entity. Another engine in a gang
         // still needs the dependency on the first engine's previous job.
         let own = plan.gang_size == 1 && Scheduler::fence_entity(fence) == plan.gang[0].map(|m| m.0);
+        if !own {
+            plan.external_sync = true;
+        }
         if own || sched.is_signaled(fence) {
             continue;
         }
@@ -1174,6 +1191,10 @@ fn push_job<B: ObjectBridge>(
     firsts: &[Option<FenceRef>; GANG_SIZE],
     first_pushed: Option<FenceRef>,
 ) -> Result<FenceRef> {
+    let mut desc = desc;
+    if first_job && plan.external_sync {
+        desc.explicit_sync = true;
+    }
     let mut deps: [Option<Dependency>; MAX_DEPS] = [const { None }; MAX_DEPS];
     let mut count = 0;
 

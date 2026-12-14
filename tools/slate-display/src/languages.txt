@@ -74,7 +74,7 @@ GNOME could not apply this layout.|Το GNOME δεν μπόρεσε να εφα�
 Confirm or revert the other preview first.|Επιβεβαιώστε ή αναιρέστε την άλλη προεπισκόπηση.|Confirma o revierte primero la otra vista previa.|Confirme ou reverta a outra prévia primeiro.|Confirme ou reverta a outra pré-visualização primeiro.
 This layout is already active.|Η διάταξη είναι ήδη ενεργή.|Esta disposición ya está activa.|Esta disposição já está ativa.|Esta disposição já está ativa.
 Preset|Προρύθμιση|Ajuste|Ajuste|Predefinição
-+  Save|+  Αποθήκευση|+  Guardar|+  Salvar|+  Guardar
+Save|Αποθήκευση|Guardar|Salvar|Guardar
 Save new preset|Νέα προρύθμιση|Guardar nuevo ajuste|Salvar novo ajuste|Guardar predefinição
 Save preset|Αποθήκευση|Guardar ajuste|Salvar ajuste|Guardar predefinição
 Delete preset?|Διαγραφή προρύθμισης;|¿Eliminar ajuste?|Excluir ajuste?|Eliminar predefinição?
@@ -130,3 +130,33 @@ Discrete|Διακριτή|Dedicada|Dedicada|Dedicada
 Invalid application list.|Μη έγκυρη λίστα εφαρμογών.|Lista de aplicaciones no válida.|Lista de aplicativos inválida.|Lista de aplicações inválida.
 Invalid desktop launcher.|Μη έγκυρος εκκινητής.|Lanzador no válido.|Atalho inválido.|Atalho inválido.
 Choose a desktop launcher, executable or text list.|Επιλέξτε εκκινητή, εκτελέσιμο ή λίστα κειμένου.|Elige un lanzador, ejecutable o lista de texto.|Escolha um atalho, executável ou lista de texto.|Escolha um atalho, executável ou lista de texto.
+Application GPU assignments|Αναθέσεις GPU εφαρμογών|Asignaciones de GPU por aplicación|Atribuições de GPU por aplicativo|Atribuições de GPU por aplicação
+Pin applications to the external or integrated GPU, or leave automatic.|Καρφιτσώστε εφαρμογές στην εξωτερική ή ενσωματωμένη GPU ή αφήστε αυτόματη επιλογή.|Fija aplicaciones en la GPU externa o integrada, o déjalas en automático.|Fixe aplicativos na GPU externa ou integrada, ou mantenha no modo automático.|Fixe aplicações na GPU externa ou integrada, ou mantenha em modo automático.
+Automatic (Coordinated)|Αυτόματο (Συντονισμένο)|Automático (Coordinado)|Automático (Coordenado)|Automático (Coordenado)
+External GPU (forced)|Εξωτερική GPU (καρφιτσωμένη)|GPU externa (forzada)|GPU externa (forçada)|GPU externa (forçada)
+Integrated GPU (forced)|Ενσωματωμένη GPU (καρφιτσωμένη)|GPU integrada (forzada)|GPU integrada (forçada)|GPU integrada (forçada)
+Power|Ενέργεια|Energía|Energia|Energia
+Power & Cooling|Ενέργεια και ψύξη|Energía y refrigeración|Energia e resfriamento|Energia e arrefecimento
+Zero RPM|Μηδενικές στροφές|Cero RPM|Zero RPM|Zero RPM
+Dynamic power save|Δυναμική εξοικονόμηση ενέργειας|Ahorro dinámico de energía|Economia dinâmica de energia|Poupança dinâmica de energia
+Scale clocks, voltage and Zero-RPM fans automatically to reduce fan noise.|Αυτόματη προσαρμογή χρονισμών, τάσης και ανεμιστήρων Zero-RPM για λιγότερο θόρυβο.|Ajusta frecuencias, voltaje y ventiladores Zero-RPM automáticamente para reducir el ruido.|Ajusta frequências, tensão e ventoinhas Zero-RPM automaticamente para reduzir o ruído.|Ajusta frequências, tensão e ventoinhas Zero-RPM automaticamente para reduzir o ruído.
+Power plan|Σχέδιο ενέργειας|Plan de energía|Plano de energia|Plano de energia
+Power Saver|Εξοικονόμηση ενέργειας|Ahorro de energía|Economia de energia|Poupança de energia
+Quietest fans, lower power cap|Αθόρυβοι ανεμιστήρες, χαμηλότερο όριο ισχύος|Ventiladores más silenciosos, menor límite|Ventoinhas silenciosas, menor limite de energia|Ventoinhas silenciosas, menor limite de energia
+Balanced|Ισορροπημένο|Equilibrado|Equilibrado|Equilibrado
+Quiet moderate gaming, full boost|Ήσυχο σε ελαφριά παιχνίδια, πλήρης απόδοση|Juegos ligeros silenciosos, máximo impulso|Jogos leves silenciosos, impulso completo|Jogos leves silenciosos, impulso completo
+Gaming|Παιχνίδια|Juegos|Jogos|Jogos
+Responsive 3D clock curve|Άμεση απόκριση χρονισμών 3D|Curva de frecuencia 3D ágil|Curva de frequência 3D responsiva|Curva de frequência 3D reativa
+Compute|Υπολογισμοί|Cómputo|Computação|Computação
+Sustained ROCm & AI workloads|Σταθερή απόδοση ROCm και AI|Cargas sostenidas de ROCm e IA|Cargas sustentadas de ROCm e IA|Cargas sustentadas de ROCm e IA
+Power limit|Όριο ισχύος|Límite de potencia|Limite de energia|Limite de energia
+Power controls unavailable|Μη διαθέσιμες ρυθμίσεις ενέργειας|Controles de energía no disponibles|Controles de energia indisponíveis|Controlos de energia indisponíveis
+Power settings saved|Οι ρυθμίσεις ενέργειας αποθηκεύτηκαν|Ajustes de energía guardados|Configurações de energia salvas|Definições de energia guardadas
+Could not apply power settings|Αδυναμία εφαρμογής ρυθμίσεων ενέργειας|No se pudieron aplicar los ajustes de energía|Não foi possível aplicar as configurações de energia|Não foi possível aplicar as definições de energia
+Choose GPU & Power|Επιλογή GPU και ενέργειας|Elegir GPU y energía|Escolher GPU e energia|Escolher GPU e energia
+Graphics processor|Επεξεργαστής γραφικών|Procesador gráfico|Processador gráfico|Processador gráfico
+Power profile|Προφίλ ενέργειας|Perfil de energía|Perfil de energia|Perfil de energia
+Active while running|Ενεργό κατά την εκτέλεση|Activo durante la ejecución|Ativo durante a execução|Ativo durante a execução
+Global plan (default)|Γενικό σχέδιο (προεπιλογή)|Plan global (predeterminado)|Plano global (padrão)|Plano global (predefinição)
+Application assignment removed|Η ανάθεση εφαρμογής αφαιρέθηκε|Asignación de aplicación eliminada|Atribuição do aplicativo removida|Atribuição da aplicação removida
+Power profile unavailable|Μη διαθέσιμο προφίλ ενέργειας|Perfil de energía no disponible|Perfil de energia indisponível|Perfil de energia indisponível

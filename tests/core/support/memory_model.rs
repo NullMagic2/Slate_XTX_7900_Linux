@@ -112,6 +112,7 @@ pub struct ModelBridge {
     pub virtual_vram: bool,
     /// A copy engine that resolves MC addresses through VRAM and the GART table.
     pub engine: bool,
+    pub engine_ring_override: Option<u32>,
     pub engine_jobs: u64,
     pub engine_fills: u64,
     /// Copies submitted on the low-priority background entity.
@@ -436,7 +437,7 @@ impl MemoryBridge for ModelBridge {
         }
 
         self.engine_jobs += 1;
-        Ok(FenceRef::new(ENGINE_RING, self.engine_jobs))
+        Ok(FenceRef::new(self.engine_ring_override.unwrap_or(ENGINE_RING), self.engine_jobs))
     }
 
     fn engine_copy_background(&mut self, source: u64, destination: u64, bytes: u64) -> Result<FenceRef> {
@@ -453,7 +454,7 @@ impl MemoryBridge for ModelBridge {
         }
 
         self.engine_jobs += 1;
-        Ok(FenceRef::new(ENGINE_RING, self.engine_jobs))
+        Ok(FenceRef::new(self.engine_ring_override.unwrap_or(ENGINE_RING), self.engine_jobs))
     }
 }
 

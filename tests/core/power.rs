@@ -400,6 +400,19 @@ fn pm02_umd_pstates_turn_deep_sleep_off_and_profile_exit_restores_the_level() {
 }
 
 #[test]
+fn pm02_late_init_enables_auto_dpm_range_and_gpo_when_supported() {
+    let mut hw = PowerHw::new();
+    let mut block = bring_up(&mut hw);
+    assert_eq!(hw.smu.soft_max[&PPCLK_GFXCLK], 0xffff);
+    assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
+    assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW), vec![1]);
+
+    block.manager.force_performance_level(&mut hw, PerfLevel::Low).unwrap();
+    block.manager.force_performance_level(&mut hw, PerfLevel::Auto).unwrap();
+    assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW), vec![1, 1]);
+}
+
+#[test]
 fn pm02_manual_masks_survive_resume() {
     let mut hw = PowerHw::new();
     let mut block = bring_up(&mut hw);
@@ -678,6 +691,97 @@ fn pm08_power_cap_above_the_message_limit_becomes_the_od_ppt_percentage() {
     let od = hw.smu.od_uploads.last().unwrap();
     assert_eq!(i16::from_le_bytes([od[28], od[29]]), 0);
     assert!(power.write_hwmon(&mut hw, HwmonAttr::Power1Cap, 500 * 1_000_000).is_err());
+}
+
+#[test]
+fn pm08_power_cap_without_overdrive_skips_od_table_and_clamps_to_message_limit() {
+    let mut hw = PowerHw::new();
+    let mut block = bring_up(&mut hw);
+    let power = &mut block.manager;
+    assert!(!power.od_enabled);
+
+    let uploads_before = hw.smu.od_uploads.len();
+    assert_eq!(power.read_hwmon(&mut hw, 0, HwmonAttr::Power1CapMin).unwrap(), 272 * 1_000_000);
+    assert_eq!(power.read_hwmon(&mut hw, 0, HwmonAttr::Power1CapDefault).unwrap(), 303 * 1_000_000);
+    assert_eq!(
+        power.read_hwmon(&mut hw, 0, HwmonAttr::Power1CapMax).unwrap(),
+        smu_model::MSG_POWER_LIMIT_W as i64 * 1_000_000
+    );
+
+    power.write_hwmon(&mut hw, HwmonAttr::Power1Cap, 280 * 1_000_000).unwrap();
+    assert_eq!(hw.smu.ppt_limit, 280);
+    assert_eq!(power.read_hwmon(&mut hw, 0, HwmonAttr::Power1Cap).unwrap(), 280 * 1_000_000);
+    assert_eq!(hw.smu.od_uploads.len(), uploads_before);
+    assert!(power
+        .write_hwmon(&mut hw, HwmonAttr::Power1Cap, (smu_model::MSG_POWER_LIMIT_W as i64 + 1) * 1_000_000)
+        .is_err());
+}
+
+#[test]
+fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idle() {
+    let mut hw = PowerHw::new();
+    let mut block = bring_up(&mut hw);
+    let power = &mut block.manager;
+
+    // Single isolated frame does not promote Balanced out of BOOTUP_DEFAULT (bit 0).
+    assert!(!power.note_gfx_activity(100));
+    assert_eq!(power.service_gfx_boost(&mut hw, 100), None);
+    assert_eq!(hw.smu.workload_mask, 1 << 0);
+
+    // Four rapid game frames within 250 ms request immediate WINDOW_3D (bit 7) boost.
+    assert!(!power.note_gfx_activity(500));
+    assert!(!power.note_gfx_activity(516));
+    assert!(!power.note_gfx_activity(532));
+    assert!(power.note_gfx_activity(548));
+    assert_eq!(power.service_gfx_boost(&mut hw, 548), Some(PowerManager::GFX_BOOST_IDLE_MS));
+    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
+    assert_eq!(power.profiles.user_profile, 0);
+
+    // Ongoing frames extend the active window without redundant wakeup requests.
+    assert!(!power.note_gfx_activity(900));
+    assert_eq!(power.service_gfx_boost(&mut hw, 1548), Some(352));
+    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
+
+    // After 1000 ms with no game frames, WINDOW_3D drops back to quiet BOOTUP_DEFAULT.
+    assert_eq!(power.service_gfx_boost(&mut hw, 1900), None);
+    assert_eq!(hw.smu.workload_mask, 1 << 0);
+
+    // Power Saver (profile 2) never auto-boosts, and drops an active boost immediately.
+    for t in [2000, 2016, 2032, 2048] {
+        power.note_gfx_activity(t);
+    }
+    power.service_gfx_boost(&mut hw, 2048);
+    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
+    power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "2").unwrap();
+    assert_eq!(hw.smu.workload_mask, 1 << 2);
+    assert!(!power.note_gfx_activity(2100));
+    assert!(!power.note_gfx_activity(2116));
+    assert!(!power.note_gfx_activity(2132));
+    assert!(!power.note_gfx_activity(2148));
+}
+
+#[test]
+fn pm07_per_app_power_plan_overrides_global_plan_until_file_closes() {
+    let mut hw = PowerHw::new();
+    let mut block = bring_up(&mut hw);
+    let power = &mut block.manager;
+
+    // Global plan is Gaming (profile 1), but app fd 7 requests Power Saver (code 1 -> profile 2).
+    power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "1").unwrap();
+    assert_eq!(hw.smu.workload_mask, 1 << 1);
+    power.set_app_power_plan(&mut hw, 7, 1).unwrap();
+    assert_eq!(hw.smu.workload_mask, 1 << 2);
+    assert_eq!(power.profiles.user_profile, 1);
+
+    // App fd 9 opens with Compute (code 4 -> profile 5), taking priority while open.
+    power.set_app_power_plan(&mut hw, 9, 4).unwrap();
+    assert_eq!(hw.smu.workload_mask, (1 << 5) | (1 << 2));
+
+    // Closing fd 9 falls back to fd 7's Power Saver; closing fd 7 restores global Gaming.
+    power.set_app_power_plan(&mut hw, 9, 0).unwrap();
+    assert_eq!(hw.smu.workload_mask, 1 << 2);
+    power.set_app_power_plan(&mut hw, 7, 0).unwrap();
+    assert_eq!(hw.smu.workload_mask, 1 << 1);
 }
 
 #[test]

@@ -40,6 +40,9 @@ if [ -d /run/systemd/system ]; then
         udevadm trigger --action=change /sys/devices/virtual/slate_kfd/slate_kfd || true
         systemctl start slate-xtx-kfd.service || true
     fi
+    if [ -d /sys/bus/pci/drivers/slate_xtx_7900 ]; then
+        /usr/bin/slate-xtx-ctl init-power || true
+    fi
 fi
 if [ "$built_running" = 1 ] && [ -d /run/systemd/system ] &&
    [ -x /etc/grub.d/10_linux ] && [ -x /etc/grub.d/09_slate_xtx ] &&

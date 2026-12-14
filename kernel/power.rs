@@ -273,14 +273,52 @@ pub(crate) fn poll(index: usize, device: &ProbedDevice) {
     }
 }
 
-/// The GFXOFF delayed work (amdgpu_device_delay_enable_gfx_off).
+/// Sets or clears (`plan == 0`) a per-file power plan vote; called outside the memory lock.
+pub(crate) fn set_app_power(index: usize, file: u32, plan: u8) -> Result<()> {
+    with_device(index, |bridge, device| {
+        let _active = AwakeGuard::if_active(index, bridge.pdev)?;
+        probe::with_power(bridge, device, |hw, power, _| power.set_app_power_plan(hw, file, plan))?
+    })
+    .unwrap_or(Err(Error::NoDevice))
+}
+
+/// Drops any per-file power plan vote held by `file` when the DRM fd closes.
+pub(crate) fn file_close(cookie: u64, file: u32) {
+    if let Some(index) = index_of(cookie) {
+        let _ = set_app_power(index, file, 0);
+    }
+}
+
+/// Under the device lock on a non-compositor GFX/compute submit: records frame activity
+/// and wakes `power_work` immediately on the first sustained game burst.
+pub(crate) fn note_gfx_activity_locked(index: usize, device: &mut ProbedDevice) {
+    if !SLOTS.get(index).is_some_and(|slot| slot.attached.load(Ordering::Acquire)) {
+        return;
+    }
+    // SAFETY: reads the monotonic millisecond clock.
+    let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
+    if device.smu.manager.note_gfx_activity(now_ms) {
+        schedule_gfxoff(index, 0);
+    }
+}
+
+/// The GFXOFF and Balanced game-boost delayed work (`slate_xtx_rust_power_work`).
 pub(crate) fn work_run(index: usize) {
     if !SLOTS.get(index).is_some_and(|slot| slot.attached.load(Ordering::Acquire)) {
         return;
     }
-    let result = with_device(index, probe::gfxoff_delay_expired);
-    if let Some(Err(error)) = result {
-        log(LOG_WARNING, format_args!("gfxoff enable failed: {:?}", error));
+    // SAFETY: reads the monotonic millisecond clock.
+    let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
+    let outcome = with_device(index, |bridge, device| probe::service_power_work(bridge, device, now_ms));
+    if let Some((gfxoff_res, next_delay)) = outcome {
+        if let Err(error) = gfxoff_res {
+            log(LOG_WARNING, format_args!("gfxoff enable failed: {:?}", error));
+        }
+        if let Some(delay_ms) = next_delay {
+            if SLOTS.get(index).is_some_and(|slot| slot.attached.load(Ordering::Acquire)) {
+                schedule_gfxoff(index, delay_ms);
+            }
+        }
     }
 }
 

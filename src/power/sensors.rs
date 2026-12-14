@@ -417,8 +417,9 @@ impl SensorState {
             let msg = info.msg_power_limit[source] as u32;
             let (low, high) = (pp.min(msg), pp.max(msg));
             let min = low * PERCENT.saturating_sub(lower) / PERCENT;
+            let non_od_max = if msg != 0 { msg } else { high };
             self.ppt[source] =
-                PptRange { default_value: pp, min, max: high, od_min: min, od_max: high * (PERCENT + upper) / PERCENT };
+                PptRange { default_value: pp, min, max: non_od_max, od_min: min, od_max: high * (PERCENT + upper) / PERCENT };
         }
     }
 
@@ -458,13 +459,14 @@ impl SensorState {
         mailbox: &mut SmuMailbox,
         table_offset: u64,
         enabled: u64,
+        od_enabled: bool,
     ) -> Result<u32> {
         if enabled & features::PPT == 0 {
             return Err(Error::InvalidArgument);
         }
         let source = if self.ac_power { POWER_SOURCE_AC } else { POWER_SOURCE_DC };
         let limit = mailbox.send(hw, PPSMC_MSG_GET_PPT_LIMIT, source << 16)?;
-        let ppt = OverdriveState::read_ppt(hw, mailbox, table_offset)?;
+        let ppt = if od_enabled { OverdriveState::read_ppt(hw, mailbox, table_offset)? } else { 0 };
         Ok(if ppt > 0 { limit * (PERCENT + ppt as u32) / PERCENT } else { limit })
     }
 
@@ -495,7 +497,7 @@ impl SensorState {
 
         let msg_limit = info.msg_power_limit[POWER_SOURCE_AC as usize] as u32;
         if limit <= msg_limit {
-            if OverdriveState::read_ppt(hw, mailbox, table_offset)? != 0 {
+            if od_enabled && OverdriveState::read_ppt(hw, mailbox, table_offset)? != 0 {
                 overdrive.upload_ppt(hw, mailbox, table_offset, info, 0)?;
             }
             mailbox.send(hw, PPSMC_MSG_SET_PPT_LIMIT, limit)?;

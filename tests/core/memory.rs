@@ -1571,6 +1571,23 @@ fn preemptible_buffers_stay_out_of_the_gtt_budget() {
     manager.move_to(&mut bridge, &mut fences, id, Domain::Gtt).unwrap();
     assert_eq!(manager.gtt().used_pages(), 0);
 
+    // Preemptible KFD USERPTR/SVM imports also stay out of the GTT budget across HMM replacements.
+    let gem = bridge.gem_create(3 * PAGE, 0).unwrap();
+    let first = bridge.pages_alloc(3, true).unwrap();
+    let uptr = manager.import_with_flags(&mut bridge, gem, first, 3 * PAGE, create::PREEMPTIBLE).unwrap();
+    assert_eq!(manager.gtt().used_pages(), 0);
+    let second = bridge.pages_alloc(3, true).unwrap();
+    manager.kfd_replace_pages(&mut bridge, &mut fences, uptr, Some(second)).unwrap();
+    assert_eq!(manager.gtt().used_pages(), 0);
+    manager.kfd_replace_pages(&mut bridge, &mut fences, uptr, None).unwrap();
+    assert_eq!(manager.gtt().used_pages(), 0);
+    let third = bridge.pages_alloc(3, true).unwrap();
+    manager.kfd_replace_pages(&mut bridge, &mut fences, uptr, Some(third)).unwrap();
+    assert_eq!(manager.gtt().used_pages(), 0);
+    manager.gem_released(&mut bridge, &mut fences, uptr);
+    manager.reap(&mut bridge, &mut fences);
+    assert_eq!(manager.gtt().used_pages(), 0);
+
     manager.file_close(&mut bridge, &mut fences, file);
 }
 
@@ -2428,4 +2445,94 @@ fn pte_fragments_respect_physical_alignment_and_cap_at_2mib() {
     assert_eq!(fragment_of_aligned(0x200, 0x202, 0x200, 0x400, VM_BLOCK_SIZE), 1);
     // 2 MiB-aligned VA with 64 KiB-aligned physical (bit 4 set) must cap at fragment 4.
     assert_eq!(fragment_of_aligned(0x200, 0x210, 0x200, 0x400, VM_BLOCK_SIZE), 4);
+}
+
+#[test]
+fn multiple_always_valid_async_clears_preserve_all_timelines_and_16mib_cpu_slab_clears_sync() {
+    use slate_xtx::submit::cs::{prepare_resolved_buffers, CsParsed, Prepared};
+
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    bridge.engine = true;
+    bridge.vram.fill(0xcc);
+
+    // 1. A 16 MiB visible CPU-accessible command/descriptor slab clears synchronously via BAR 0.
+    let slab_req = CreateRequest {
+        size: 16 * MIB,
+        alignment: 0,
+        domains: DOMAIN_VRAM,
+        flags: create::CPU_ACCESS_REQUIRED | create::CPU_GTT_USWC | create::VRAM_CLEARED | create::VM_ALWAYS_VALID,
+    };
+    let (slab, _) = manager.create(&mut bridge, &mut fences, file, &slab_req).unwrap();
+    assert_eq!(bridge.engine_fills, 0, "16 MiB visible CPU_ACCESS_REQUIRED slab must clear synchronously");
+    let slab_off = manager.bo_ref(slab).unwrap().placement().offset as usize;
+    assert_eq!(&bridge.vram[slab_off..slab_off + 64], &[0u8; 64]);
+    manager.gem_released(&mut bridge, &mut fences, slab);
+    manager.reap(&mut bridge, &mut fences);
+
+    // 2. Multiple unlisted VM_ALWAYS_VALID async clears across timelines must preserve all fences.
+    let gpu_av = CreateRequest {
+        size: PAGE,
+        alignment: 0,
+        domains: DOMAIN_VRAM,
+        flags: create::VRAM_CLEARED | create::VM_ALWAYS_VALID | create::EXPLICIT_SYNC,
+    };
+    bridge.engine_ring_override = Some(ENGINE_RING);
+    let (_av1, _) = manager.create(&mut bridge, &mut fences, file, &gpu_av).unwrap();
+    let clear1 = FenceRef::new(ENGINE_RING, bridge.engine_jobs);
+
+    bridge.engine_ring_override = Some(ENGINE_RING + 1);
+    let (_av2, _) = manager.create(&mut bridge, &mut fences, file, &gpu_av).unwrap();
+    let clear2 = FenceRef::new(ENGINE_RING + 1, bridge.engine_jobs);
+
+    let mut prepared = Prepared::default();
+    let reservation = prepare_resolved_buffers(
+        &mut manager,
+        &mut bridge,
+        &mut fences,
+        file,
+        &CsParsed::default(),
+        &[],
+        &mut prepared,
+    )
+    .unwrap();
+    manager.release(reservation);
+
+    assert!(prepared.implicit.contains(&Some(clear1)), "first VM_ALWAYS_VALID clear fence must not be overwritten");
+    assert!(prepared.implicit.contains(&Some(clear2)), "second VM_ALWAYS_VALID clear fence must be tracked");
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn last_resort_oom_victim_spares_desktop_and_probes_but_selects_ram_hog() {
+    let _guard = serial();
+    let mut cfg = config(&RESERVED);
+    cfg.gtt_limit_bytes = 512 * MIB;
+    let mut manager = slate_xtx::memory::manager::MemoryManager::new(parts(64, 256), &cfg).unwrap();
+    let mut bridge = ModelBridge::new();
+    let mut fences = ModelFences::default();
+
+    let desktop = manager.file_open(&mut bridge, DRM_FILE).unwrap();
+    manager.attach_client(desktop, 1000).unwrap();
+    manager.register_desktop(desktop).unwrap();
+
+    let app = manager.file_open(&mut bridge, DRM_FILE + 1).unwrap();
+    manager.attach_client(app, 4242).unwrap();
+
+    // 1. Oversized single-buffer capability probe on idle GPU must NOT terminate the client.
+    assert_eq!(manager.last_resort_oom_victim(app, 2048 * MIB, 8192 * MIB), None);
+    // 2. Failure with plenty of RAM/GTT remaining and 0 resident bytes must NOT terminate.
+    assert_eq!(manager.last_resort_oom_victim(app, 16 * MIB, 8192 * MIB), None);
+
+    // 3. Once the non-desktop app holds >= 256 MiB and RAM/GTT cannot fit the next buffer, select it.
+    let (_bo, _) = manager.create(&mut bridge, &mut fences, app, &request(300 * MIB, DOMAIN_GTT, 0)).unwrap();
+    assert_eq!(manager.last_resort_oom_victim(app, 256 * MIB, 128 * MIB), Some(4242));
+
+    // 4. Desktop client alone is NEVER selected even under critical RAM shortage.
+    let (_dbo, _) = manager.create(&mut bridge, &mut fences, desktop, &request(16 * MIB, DOMAIN_VRAM, 0)).unwrap();
+    manager.file_close(&mut bridge, &mut fences, app);
+    manager.reap(&mut bridge, &mut fences);
+    assert_eq!(manager.last_resort_oom_victim(desktop, 16 * MIB, 32 * MIB), None);
+
+    manager.file_close(&mut bridge, &mut fences, desktop);
 }

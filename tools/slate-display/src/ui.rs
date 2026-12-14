@@ -1,6 +1,5 @@
 // Stable language tags in the preferences file. The menu always uses native names.
-use crate::{Failure, canvas::Canvas};
-use serde_json::{Value, json};
+use crate::{Failure, canvas::Canvas, json::{self as serde_json, Value}};
 use std::sync::OnceLock;
 use std::{env, fs};
 

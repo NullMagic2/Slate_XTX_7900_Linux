@@ -171,6 +171,10 @@ fn hold_device_fence(index: usize, fence: &FenceRef) -> Result<Option<FenceHold>
 
 pub(crate) static MEMORY_WAIT: [MemoryWait; MAX_DEVICES] = [const { MemoryWait::idle() }; MAX_DEVICES];
 
+/// Maximum time any caller may sleep on a fence while holding the device memory
+/// mutex so a wedged or quarantined queue can never deadlock other DRM clients.
+const LOCKED_WAIT_MAX_MS: u64 = 10_000;
+
 /// GEM_WAIT_IDLE and gathered user-queue waits have already unlocked memory.
 pub struct JobFences {
     index: usize,
@@ -186,6 +190,14 @@ impl JobFences {
         Self { index, memory_locked: false }
     }
 
+    fn effective_timeout(&self, timeout_ms: u64) -> u64 {
+        if self.memory_locked {
+            timeout_ms.min(LOCKED_WAIT_MAX_MS)
+        } else {
+            timeout_ms
+        }
+    }
+
     fn waiting<T>(&self, fence: &FenceRef, wait: impl FnOnce() -> T) -> T {
         if !self.memory_locked {
             return wait();
@@ -197,6 +209,7 @@ impl JobFences {
 
     fn wait_user_queue(&self, fence: &FenceRef, timeout_ms: u64) -> Option<Result<()>> {
         let driver = slate_xtx::userq::fence::FenceDrivers::driver_of(fence)?;
+        let timeout_ms = self.effective_timeout(timeout_ms);
         Some(self.waiting(fence, || crate::userq::wait_user_fence(self.index, driver, fence.seqno(), timeout_ms)))
     }
 }
@@ -210,6 +223,7 @@ impl FenceOps for JobFences {
     }
 
     fn wait(&mut self, fence: &FenceRef, timeout_ms: u64) -> Result<()> {
+        let timeout_ms = self.effective_timeout(timeout_ms);
         if let Some(result) = self.wait_user_queue(fence, timeout_ms) {
             return result;
         }
@@ -218,7 +232,7 @@ impl FenceOps for JobFences {
         // The transfer window and destination can be reused as soon as this
         // wait returns. A client signal cannot cancel an issued SDMA copy.
         // Preserve the existing deadline and polling for a stalled engine.
-        let mut sync = if kernel_job && self.memory_locked && timeout_ms != u64::MAX {
+        let mut sync = if kernel_job && self.memory_locked {
             KernelSync::MemoryTransfer
         } else {
             KernelSync::Client
@@ -806,6 +820,12 @@ fn plan_and_push(
     let fences = &mut state.fences;
     let index = fences.index;
     let file = FileId(caller.file);
+    // SAFETY: reads current->tgid in ioctl process context.
+    let tgid = unsafe { slate_xtx_bridge_current_tgid() };
+    let game_gfx = crate::reserve::display_owner(index) != Some(tgid)
+        && bufs.ibs[..parsed.num_ibs].iter().any(|ib| {
+            matches!(ib.engine.0, slate_xtx::submit::ctx::HW_IP_GFX | slate_xtx::submit::ctx::HW_IP_COMPUTE)
+        });
     // User-queue fences on the buffers are no scheduler dependency: CS waits for them on
     // the CPU first (amdgpu_sync_resv would add them as foreign fences).
     for fence in prepared.implicit.iter().flatten() {
@@ -845,6 +865,9 @@ fn plan_and_push(
         // begin_use for jobs on a gated video instance, then end_use arms the idle work.
         crate::video::begin_use(bridge, device);
         crate::video::poll(index, device);
+        if game_gfx {
+            crate::power::note_gfx_activity_locked(index, device);
+        }
         crate::recovery::refresh_watchdog_locked(index, device);
         Ok(submitted)
     };

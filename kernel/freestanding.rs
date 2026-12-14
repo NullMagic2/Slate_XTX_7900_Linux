@@ -1693,6 +1693,7 @@ pub extern "C" fn slate_xtx_rust_file_close(cookie: u64, file: u32) {
     userq::file_close(cookie, file);
     submit::file_close(cookie, file);
     memory::file_close(cookie, file);
+    power::file_close(cookie, file);
 }
 
 #[no_mangle]

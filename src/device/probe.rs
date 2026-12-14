@@ -2361,6 +2361,33 @@ pub fn gfxoff_delay_expired<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedD
     with_power(bridge, device, |hw, power, gfxoff| power.gfxoff_delay_expired(hw, gfxoff))?
 }
 
+/// Services both the GFXOFF delayed enable and Balanced dynamic 3D game boost on
+/// `power_work` under the device lock; returns any follow-up delay in ms.
+pub fn service_power_work<B: ProbeBridge>(
+    bridge: &mut B,
+    device: &mut ProbedDevice,
+    now_ms: u64,
+) -> (Result<bool, Error>, Option<u64>) {
+    let gfxoff_due = gfxoff_delay_pending(device);
+    let mut gfxoff_res = Ok(false);
+    let mut next_boost = None;
+    let res = with_power(bridge, device, |hw, power, gfxoff| {
+        if gfxoff_due {
+            gfxoff_res = power.gfxoff_delay_expired(hw, gfxoff);
+        }
+        next_boost = power.service_gfx_boost(hw, now_ms);
+    });
+    if let Err(err) = res {
+        return (Err(err), None);
+    }
+    let next = match (gfxoff_delay_pending(device), next_boost) {
+        (true, Some(ms)) => Some(crate::power::gfxoff::GFXOFF_DELAY_MS.min(ms)),
+        (true, None) => Some(crate::power::gfxoff::GFXOFF_DELAY_MS),
+        (false, other) => other,
+    };
+    (gfxoff_res, next)
+}
+
 /// True when a GFXOFF release left the delayed enable to be armed.
 pub fn gfxoff_delay_pending(device: &ProbedDevice) -> bool {
     device.gfxoff.delay_pending && device.gfxoff.req_count == 0 && !device.gfxoff.state

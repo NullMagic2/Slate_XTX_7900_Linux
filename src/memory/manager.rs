@@ -30,7 +30,7 @@ use crate::uapi::file::FileId;
 pub const BO_CAPACITY: usize = 16384;
 pub const EXTENT_CAPACITY: usize = 131072;
 pub const MAPPING_CAPACITY: usize = 65536;
-pub const DIRECTORY_CAPACITY: usize = 1024;
+pub const DIRECTORY_CAPACITY: usize = 4096;
 pub const METADATA_CAPACITY: usize = 1024;
 pub const FILE_CAPACITY: usize = 256;
 
@@ -989,6 +989,80 @@ impl<S: MemoryStorage> MemoryManager<S> {
             let _ = own.add_fresh(&clear, Usage::Write);
         }
         Ok((own, vm))
+    }
+
+    /// Extreme last-resort RAM OOM containment: selects a non-desktop memory hog PID
+    /// only when a VRAM/GTT buffer allocation fails with OutOfMemory after exhausting
+    /// both VRAM and GTT/system RAM capacity. Desktop clients are never returned.
+    pub fn last_resort_oom_victim(
+        &self,
+        caller_file: FileId,
+        requested_bytes: u64,
+        available_ram_bytes: u64,
+    ) -> Option<u64> {
+        const LOW_RAM_FLOOR_BYTES: u64 = 512 << 20;
+        const CRITICAL_RAM_FLOOR_BYTES: u64 = 256 << 20;
+        const MIN_CLIENT_RESIDENT_BYTES: u64 = 256 << 20;
+        const MIN_HOG_RESIDENT_BYTES: u64 = 1 << 30;
+
+        if requested_bytes == 0 {
+            return None;
+        }
+        let info = self.memory_info();
+        if requested_bytes >= info.vram_usable.max(info.gtt_usable) {
+            return None;
+        }
+        let gtt_avail_bytes = self.gtt.available_for(false) << VRAM_PAGE_SHIFT;
+        if available_ram_bytes >= requested_bytes.max(LOW_RAM_FLOOR_BYTES) && gtt_avail_bytes >= requested_bytes {
+            return None;
+        }
+
+        let caller_raw = self.file(caller_file).ok().map(|f| f.client).unwrap_or(0);
+        let client_resident_bytes = |raw: u16| -> u64 {
+            if raw == 0 {
+                return 0;
+            }
+            let mut sum = 0u64;
+            for record in self.bos.iter() {
+                if record.state == BoState::Live
+                    && record.client == raw
+                    && matches!(record.domain, Domain::Vram | Domain::Gtt)
+                {
+                    sum = sum.saturating_add(record.size);
+                }
+            }
+            sum
+        };
+
+        for (cid, client) in self.ledger.clients() {
+            if cid.to_raw() == caller_raw {
+                if !client.is_desktop() && client.key > 1 {
+                    let held = client_resident_bytes(caller_raw);
+                    if held >= MIN_CLIENT_RESIDENT_BYTES
+                        || (held > 0 && available_ram_bytes < CRITICAL_RAM_FLOOR_BYTES)
+                    {
+                        return Some(client.key);
+                    }
+                }
+                break;
+            }
+        }
+
+        let pool_capacity = info.vram_usable.saturating_add(info.gtt_usable);
+        let mut largest: Option<(u64, u64)> = None;
+        for (cid, client) in self.ledger.clients() {
+            if client.is_desktop() || client.key <= 1 {
+                continue;
+            }
+            let held = client_resident_bytes(cid.to_raw());
+            if held >= MIN_HOG_RESIDENT_BYTES
+                && (held.saturating_mul(2) >= pool_capacity || available_ram_bytes < LOW_RAM_FLOOR_BYTES)
+                && largest.is_none_or(|(best, _)| held > best)
+            {
+                largest = Some((held, client.key));
+            }
+        }
+        largest.map(|(_, pid)| pid)
     }
 }
 

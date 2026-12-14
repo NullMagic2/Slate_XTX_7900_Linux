@@ -8,4 +8,5 @@ Before=display-manager.service graphical.target
 Type=oneshot
 ExecStart=/usr/lib/slate-xtx-7900/activate
 ExecStartPost=-/usr/bin/slate-xtx-ctl init-gui
+ExecStartPost=-/usr/bin/slate-xtx-ctl init-power
 RemainAfterExit=yes

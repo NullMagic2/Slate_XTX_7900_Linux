@@ -1,5 +1,5 @@
 use super::{DEFAULTS, Failure, LIMITS, Settings};
-use serde_json::{Value, json};
+use crate::json::{self as serde_json, Value};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},

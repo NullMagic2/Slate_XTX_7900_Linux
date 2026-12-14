@@ -73,7 +73,9 @@ fn run(cookie: u64, drm_file: u64, argument: &[u8]) -> Result<()> {
         device_info::snapshot(bridge, device, &mut facts[0]);
         facts[0].ras_features = crate::observe::ras_features_locked(index);
         let mut no_crtc = |_| Err(Error::InvalidArgument);
-        device_info::answer(bridge, device, &request, &facts[0], &mut out, &mut no_crtc)
+        let answer = device_info::answer(bridge, device, &request, &facts[0], &mut out, &mut no_crtc);
+        crate::power::poll(index, device);
+        answer
     })
     .ok_or(Error::NoDevice)??;
 

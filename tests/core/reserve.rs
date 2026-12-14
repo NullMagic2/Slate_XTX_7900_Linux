@@ -1254,6 +1254,45 @@ fn impossible_model_request_does_not_evict_every_other_buffer() {
 }
 
 #[test]
+fn large_gpu_kfd_budget_deducts_safety_and_never_cannibalises_own_weights() {
+    let _guard = serial();
+    let mut storage = parts(256, 4096);
+    storage.vram_words = vec![0; slate_xtx::memory::buddy::Buddy::<Vec<u64>>::storage_words(8 * GIB / PAGE)];
+    let config = MemoryConfig {
+        vram_bytes: 8 * GIB,
+        visible_bytes: 8 * GIB,
+        reserved_vram: 512 * MIB,
+        gtt_limit_bytes: 12 * GIB,
+        floor: KernelFloor::default(),
+        ..config(&RESERVED)
+    };
+    let mut manager = MemoryManager::new(storage, &config).unwrap();
+    let mut bridge = ModelBridge { now_ns: START_NS, virtual_vram: true, ..ModelBridge::new() };
+    let mut fences = ModelFences::default();
+    let model = open(&mut manager, &mut bridge, 77);
+
+    // On >=1 GiB GPUs, kfd_available_vram deducts 1/64 VRAM safety headroom (128 MiB on 8 GiB, capped at 256 MiB)
+    // so the full reported budget actually passes admit_vram.
+    let budget = manager.kfd_available_vram(model);
+    let free_bytes = manager.ordinary_free_pages() * PAGE;
+    assert_eq!(budget, free_bytes - 512 * MIB - 128 * MIB - slate_xtx::memory::vram::VM_RESERVED_VRAM);
+
+    let (weights, pending, _) = manager.kfd_create(&mut bridge, &mut fences, model, budget, DOMAIN_VRAM, 0).unwrap();
+    pending.publish(&mut bridge).unwrap();
+    assert_eq!(domain(&manager, weights), Domain::Vram);
+    assert_eq!(manager.kfd_available_vram(model), 0);
+
+    // Over-allocating beyond the budget returns OutOfMemory instead of spilling to GTT or evicting own weights.
+    assert!(matches!(
+        manager.kfd_create(&mut bridge, &mut fences, model, 64 * MIB, DOMAIN_VRAM, 0),
+        Err(Error::OutOfMemory)
+    ));
+    assert_eq!(domain(&manager, weights), Domain::Vram);
+    assert_eq!(manager.evictions(), 0);
+    manager.file_close(&mut bridge, &mut fences, model);
+}
+
+#[test]
 fn shared_gui_uses_one_budget_and_preserves_scanout_and_application_placement() {
     let _guard = serial();
     let mut storage = parts(256, 4096);
@@ -1577,8 +1616,10 @@ fn radv_vulkan_ib_preserves_contents_and_tracks_kernel_fence_across_eviction() {
     let radv_flags = create::CPU_ACCESS_REQUIRED | create::CPU_GTT_USWC | create::VRAM_CLEARED | create::EXPLICIT_SYNC;
     let ib_req = CreateRequest { flags: radv_flags, ..request(4 * MIB, DOMAIN_VRAM) };
 
-    // A released buffer with an unsignaled SDMA clear fence must not be reaped early.
-    let (ephemeral, _) = manager.create(&mut bridge, &mut fences, nautilus, &ib_req).unwrap();
+    // A released GPU-only buffer with an unsignaled SDMA clear fence must not be reaped early,
+    // whereas visible CPU-accessible command slabs <= 16 MiB clear synchronously through BAR 0.
+    let async_clear_req = CreateRequest { flags: create::VRAM_CLEARED | create::EXPLICIT_SYNC, ..request(4 * MIB, DOMAIN_VRAM) };
+    let (ephemeral, _) = manager.create(&mut bridge, &mut fences, nautilus, &async_clear_req).unwrap();
     let mut clear_fence = None;
     manager.for_each_fence(ephemeral, |fence, _| clear_fence = Some(*fence)).unwrap();
     let clear_fence = clear_fence.expect("SDMA clear fence");

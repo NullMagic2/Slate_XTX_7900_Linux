@@ -42,7 +42,7 @@ static int slate_xtx_rust_pm_resume(u64 cookie, bool s3) {
     return 0;
 }
 """ + pci[pci.index("static int slate_xtx_pm_prepare("):pci.index("/* As in amdgpu_pci_shutdown")] + r"""
-struct drm_crtc_state { bool enable, active, active_changed, connectors_changed, mode_changed; int mode; };
+struct drm_crtc_state { bool enable, active, active_changed, connectors_changed, mode_changed, color_mgmt_changed; int mode; };
 struct dc_stream_state { int refs; } stream_obj;
 struct slate_dm_crtc_state { struct drm_crtc_state base; struct dc_stream_state *stream; };
 struct drm_atomic_state { struct slate_dm_crtc_state a, b; };
@@ -62,6 +62,7 @@ struct slate_dm_connector;
 #define dc_validate_stream(...) 0
 #define DC_OK 0
 #define slate_dm_color_update_crtc(s) 0
+#define slate_dm_color_classify_crtc(s) ((void)0)
 #define slate_dm_vrr_config(s,c) ((void)0)
 """ + kms[kms.index("static int slate_dm_check_streams("):kms.index("/* New DC planes")] + r"""
 int main(void) {

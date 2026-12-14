@@ -27,6 +27,8 @@ pub mod op {
     pub const REGISTER_DESKTOP: u32 = 2;
     /// Sets the reserved VRAM minimum to bytes, at least 512 MiB (CAP_SYS_ADMIN).
     pub const SET_RESERVED_VRAM: u32 = 3;
+    /// Sets a per-file power plan while this DRM fd remains open (0..=4).
+    pub const SET_APP_POWER: u32 = 4;
 }
 
 /// Privilege bits the bridge reports for the calling file.
@@ -71,6 +73,7 @@ pub fn handle<S: MemoryStorage>(
         op::REGISTER_DESKTOP => manager.register_desktop(file),
         op::SET_RESERVED_VRAM if privileges & privilege::SYS_ADMIN == 0 => Err(Error::NotPermitted),
         op::SET_RESERVED_VRAM => manager.set_reserved_vram(bytes),
+        op::SET_APP_POWER if bytes <= 4 => Ok(()),
         _ => Err(Error::InvalidArgument),
     };
 

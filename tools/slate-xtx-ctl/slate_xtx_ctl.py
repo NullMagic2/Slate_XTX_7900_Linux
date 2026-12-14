@@ -45,6 +45,8 @@ RESERVE_IOCTL = (
 OP_QUERY = 0
 OP_SET_APP = 1
 OP_REGISTER_DESKTOP = 2
+OP_SET_APP_POWER = 4
+APP_POWER_CODES = {"power-saver": 1, "balanced": 2, "gaming": 3, "compute": 4}
 
 FIELDS = ("vram_bytes", "kernel_floor", "reserved_vram", "app_reserved", "protected_total", "client_reserved")
 UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}
@@ -112,6 +114,212 @@ def command_show(arguments):
 def rule_path(card):
     slot = card.replace(":", "_").replace(".", "_")
     return RULES_DIR / f"80-slate-xtx-vram-{slot}.rules"
+
+
+def power_rule_path(card):
+    slot = card.replace(":", "_").replace(".", "_")
+    return RULES_DIR / f"80-slate-xtx-power-{slot}.rules"
+
+
+POWER_PLANS = ("power-saver", "balanced", "gaming", "compute")
+
+
+def hwmon_dir(card):
+    root = DRIVER_DIR / card / "hwmon"
+    if not root.is_dir():
+        return None
+    dirs = sorted(entry for entry in root.iterdir() if entry.is_dir() and entry.name.startswith("hwmon"))
+    return dirs[0] if dirs else None
+
+
+def read_int(path, scale=1, default=0):
+    try:
+        return int(path.read_text().strip()) // scale
+    except (OSError, ValueError):
+        return default
+
+
+def active_profile_index(card):
+    path = DRIVER_DIR / card / "pp_power_profile_mode"
+    try:
+        for line in path.read_text().splitlines():
+            match = re.match(r"^\s*([0-9]+)\s+[A-Z0-9_]+\s*\*:", line)
+            if match:
+                return int(match.group(1))
+    except OSError:
+        pass
+    return 0
+
+
+def power_state(card):
+    card_dir = DRIVER_DIR / card
+    perf_path = card_dir / "power_dpm_force_performance_level"
+    prof_path = card_dir / "pp_power_profile_mode"
+    supported = perf_path.exists() and prof_path.exists()
+    perf_level = perf_path.read_text().strip() if perf_path.exists() else "auto"
+    profile = active_profile_index(card) if prof_path.exists() else 0
+    hwmon = hwmon_dir(card)
+    power_w = read_int(hwmon / "power1_average", 1_000_000) if hwmon else 0
+    cap_w = read_int(hwmon / "power1_cap", 1_000_000) if hwmon else 0
+    cap_min_w = read_int(hwmon / "power1_cap_min", 1_000_000) if hwmon else 0
+    cap_max_w = read_int(hwmon / "power1_cap_max", 1_000_000) if hwmon else 0
+    cap_default_w = read_int(hwmon / "power1_cap_default", 1_000_000) if hwmon else 0
+    temp_c = read_int(hwmon / "temp1_input", 1000) if hwmon else 0
+    hotspot_c = read_int(hwmon / "temp2_input", 1000) if hwmon else 0
+    fan_rpm = read_int(hwmon / "fan1_input", 1) if hwmon else 0
+
+    dynamic = perf_level == "auto"
+    if profile == 5:
+        plan = "compute"
+    elif profile == 1:
+        plan = "gaming"
+    elif perf_level == "low" or profile == 2:
+        plan = "power-saver"
+    else:
+        plan = "balanced"
+
+    return dict(
+        card=card,
+        supported=supported,
+        dynamic=dynamic,
+        plan=plan,
+        perf_level=perf_level,
+        profile=profile,
+        power_w=power_w,
+        cap_w=cap_w,
+        cap_min_w=cap_min_w,
+        cap_max_w=cap_max_w,
+        cap_default_w=cap_default_w,
+        temp_c=temp_c,
+        hotspot_c=hotspot_c,
+        fan_rpm=fan_rpm,
+    )
+
+
+def power_status(arguments):
+    found = cards()
+    if not arguments.card and not found:
+        print(json.dumps(dict(card="", supported=False, dynamic=True, plan="balanced")))
+        return
+    print(json.dumps(power_state(pick_card(arguments.card))))
+
+
+def apply_power(card, dynamic_on, plan, cap_arg="default", temporary=False, reset=False):
+    if plan not in POWER_PLANS:
+        sys.exit(f"error: unknown power plan {plan}")
+    card_dir = DRIVER_DIR / card
+    perf_path = card_dir / "power_dpm_force_performance_level"
+    prof_path = card_dir / "pp_power_profile_mode"
+    if not (perf_path.exists() and prof_path.exists()):
+        sys.exit(f"error: {card} does not expose SMU power controls")
+
+    hwmon = hwmon_dir(card)
+    cap_min = read_int(hwmon / "power1_cap_min", 1_000_000) if hwmon else 0
+    cap_max = read_int(hwmon / "power1_cap_max", 1_000_000) if hwmon else 0
+    cap_def = read_int(hwmon / "power1_cap_default", 1_000_000) if hwmon else 0
+
+    if cap_arg == "default":
+        target_cap = cap_min if plan == "power-saver" and cap_min > 0 else cap_def
+    elif str(cap_arg).isascii() and str(cap_arg).isdecimal():
+        target_cap = int(cap_arg)
+        if cap_min > 0 and cap_max >= cap_min:
+            target_cap = max(cap_min, min(cap_max, target_cap))
+    else:
+        sys.exit("error: power cap must be an integer watt limit or 'default'")
+
+    if dynamic_on:
+        target_level = "auto"
+        target_profile = {"power-saver": 2, "balanced": 0, "gaming": 1, "compute": 5}[plan]
+    else:
+        target_level = {
+            "power-saver": "low",
+            "balanced": "profile_standard",
+            "gaming": "profile_peak",
+            "compute": "profile_peak",
+        }[plan]
+        target_profile = {"power-saver": 2, "balanced": 0, "gaming": 1, "compute": 5}[plan]
+
+    if hwmon and (hwmon / "pwm1_enable").exists():
+        try:
+            if read_int(hwmon / "pwm1_enable", 1, 2) != 2:
+                (hwmon / "pwm1_enable").write_text("2\n")
+        except OSError:
+            pass
+
+    perf_path.write_text(f"{target_level}\n")
+    prof_path.write_text(f"{target_profile}\n")
+    if hwmon and target_cap > 0 and (hwmon / "power1_cap").exists():
+        (hwmon / "power1_cap").write_text(f"{target_cap * 1_000_000}\n")
+
+    if temporary:
+        return
+
+    rule = power_rule_path(card)
+    if reset:
+        rule.unlink(missing_ok=True)
+        return
+
+    RULES_DIR.mkdir(parents=True, exist_ok=True)
+    dyn_word = "on" if dynamic_on else "off"
+    cap_word = str(target_cap) if cap_arg != "default" and target_cap > 0 else "default"
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=RULES_DIR, delete=False) as file:
+            pending = pathlib.Path(file.name)
+            file.write(
+                f'ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="slate_xtx_7900", KERNEL=="{card}", '
+                f'RUN+="/usr/bin/slate-xtx-ctl --card {card} set-power {dyn_word} {plan} {cap_word} --temporary"\n'
+            )
+            os.fchmod(file.fileno(), 0o644)
+            file.flush()
+            os.fsync(file.fileno())
+        pending.replace(rule)
+        pending = None
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def set_power(arguments):
+    card = pick_card(arguments.card)
+    if arguments.dynamic == "reset":
+        if arguments.temporary:
+            sys.exit("error: reset clears the saved choice, omit --temporary")
+        apply_power(card, True, "balanced", "default", temporary=False, reset=True)
+        return
+    apply_power(
+        card,
+        arguments.dynamic == "on",
+        arguments.plan,
+        arguments.cap,
+        temporary=arguments.temporary,
+    )
+
+
+def init_power(arguments):
+    """Enable dynamic power save on bound cards at boot unless a saved rule overrides it."""
+    targets = [pick_card(arguments.card)] if arguments.card else cards()
+    for card in targets:
+        if not (DRIVER_DIR / card / "power_dpm_force_performance_level").exists():
+            continue
+        rule = power_rule_path(card)
+        dynamic_on, plan, cap_word = True, "balanced", "default"
+        if rule.exists():
+            try:
+                match = re.search(
+                    r" set-power (on|off) (power-saver|balanced|gaming|compute) ([0-9]+|default) --temporary",
+                    rule.read_text(),
+                )
+                if match:
+                    dynamic_on = match.group(1) == "on"
+                    plan = match.group(2)
+                    cap_word = match.group(3)
+            except OSError:
+                pass
+        try:
+            apply_power(card, dynamic_on, plan, cap_word, temporary=True)
+        except OSError:
+            continue
 
 
 def integrated_gpu():
@@ -307,15 +515,75 @@ def gpu_env(pci_slot):
     return env
 
 
-def choose_render_gpu(card, mode, required_bytes):
+def assigned_policy_for_program(program):
+    """Checks environment and gpu-assignments.json for per-app (gpu, power) overrides."""
+    forced_gpu = os.environ.get("SLATE_XTX_FORCE_GPU", "").strip()
+    forced_power = os.environ.get("SLATE_XTX_APP_POWER", "").strip()
+    if forced_power not in APP_POWER_CODES:
+        forced_power = ""
+    if not program:
+        return forced_gpu, forced_power
+    config_root = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or (pathlib.Path.home() / ".config"))
+    table_path = config_root / "slate-display" / "gpu-assignments.json"
+    if not table_path.is_file():
+        return forced_gpu, forced_power
+    try:
+        table = json.loads(table_path.read_text())
+        by_bin = table.get("executables", {})
+        by_power = table.get("executable_power", {})
+        first = pathlib.Path(program[0])
+        candidates = [str(first), first.name]
+        try:
+            resolved = first.resolve()
+            candidates.extend([str(resolved), resolved.name])
+        except OSError:
+            pass
+        if not forced_gpu and isinstance(by_bin, dict):
+            for key in candidates:
+                if key in by_bin and isinstance(by_bin[key], str) and by_bin[key]:
+                    forced_gpu = by_bin[key]
+                    break
+        if not forced_power and isinstance(by_power, dict):
+            for key in candidates:
+                if key in by_power and by_power[key] in APP_POWER_CODES:
+                    forced_power = by_power[key]
+                    break
+    except (OSError, ValueError, TypeError):
+        pass
+    return forced_gpu, forced_power
+
+
+def assigned_gpu_for_program(program):
+    """Checks SLATE_XTX_FORCE_GPU or user gpu-assignments.json for a forced PCI GPU."""
+    return assigned_policy_for_program(program)[0]
+
+
+def raise_oom_score_for_app(score=500):
+    """Ensures non-desktop apps are selected before desktop compositors on extreme RAM OOM."""
+    adj = pathlib.Path("/proc/self/oom_score_adj")
+    try:
+        current = int(adj.read_text().strip())
+        if current < score:
+            adj.write_text(f"{score}\n")
+    except (OSError, ValueError):
+        pass
+
+
+def choose_render_gpu(card, mode, required_bytes, program=()):
     """Selects ('dgpu'|'igpu', pci_slot, reason) dynamically under coordinated mode."""
     state = gui_state(card)
     igpu = state["integrated_card"]
+    if mode == "auto":
+        forced = assigned_gpu_for_program(program)
+        if forced == card:
+            return "dgpu", card, "pinned to eGPU"
+        if igpu and forced == igpu:
+            return "igpu", igpu, "pinned to iGPU"
     if mode == "igpu":
         if not igpu:
             sys.exit("error: --offload igpu requested, but no active integrated GPU was found")
         return "igpu", igpu, "requested"
-    if mode == "dgpu":
+    if mode in ("dgpu", "egpu"):
         return "dgpu", card, "requested"
 
     if state["shared"] and igpu:
@@ -337,7 +605,14 @@ def command_run(arguments):
     card = pick_card(arguments.card)
     reserve_req = size_bytes(arguments.reserve) if arguments.reserve else 0
     min_free = size_bytes(arguments.min_free) if arguments.min_free else (reserve_req or size_bytes(DEFAULT_MIN_FREE))
-    target, target_slot, reason = choose_render_gpu(card, arguments.offload, min_free)
+    forced_slot, saved_power = assigned_policy_for_program(arguments.program)
+    if arguments.offload != "auto":
+        forced_slot = ""
+    app_power = saved_power if getattr(arguments, "power", "auto") == "auto" else arguments.power
+    if app_power == "auto":
+        app_power = ""
+    effective_mode = "egpu" if forced_slot == card else ("igpu" if forced_slot else arguments.offload)
+    target, target_slot, reason = choose_render_gpu(card, arguments.offload, min_free, arguments.program)
 
     fd = None
     if target == "dgpu" and (reserve_req or arguments.desktop):
@@ -357,14 +632,27 @@ def command_run(arguments):
             os.close(fd)
             fd = None
             state = gui_state(card)
-            if arguments.offload == "auto" and state["shared"] and state["integrated_card"] and not arguments.desktop:
+            if effective_mode == "auto" and state["shared"] and state["integrated_card"] and not arguments.desktop:
                 target = "igpu"
                 target_slot = state["integrated_card"]
                 reason = f"dGPU reservation refused ({error.strerror})"
             else:
                 sys.exit(f"error: reservation refused: {error.strerror}")
 
+    if app_power in APP_POWER_CODES:
+        try:
+            if fd is None:
+                fd = os.open(render_node(card), os.O_RDWR)
+                os.set_inheritable(fd, True)
+            reserve_ioctl(fd, OP_SET_APP_POWER, APP_POWER_CODES[app_power])
+        except (OSError, SystemExit):
+            pass
+
+    if not arguments.desktop:
+        raise_oom_score_for_app()
     os.environ.update(gpu_env(target_slot))
+    if app_power:
+        os.environ["SLATE_XTX_APP_POWER"] = app_power
     print(f"slate-xtx-ctl: rendering on {target} {target_slot} ({reason})", file=sys.stderr)
     os.execvp(arguments.program[0], arguments.program)
 
@@ -382,6 +670,18 @@ def main():
     gui.add_argument("megabytes")
     gui.add_argument("--temporary", action="store_true")
     gui.set_defaults(run=set_gui)
+    commands.add_parser("power-status", help="report SMU power plan, dynamic power save and sensors").set_defaults(
+        run=power_status
+    )
+    commands.add_parser("init-power", help="enable dynamic power save or restore saved power plan").set_defaults(
+        run=init_power
+    )
+    power = commands.add_parser("set-power", help="configure dynamic power save and power plan (root)")
+    power.add_argument("dynamic", choices=("on", "off", "reset"))
+    power.add_argument("plan", nargs="?", default="balanced", choices=POWER_PLANS)
+    power.add_argument("cap", nargs="?", default="default", help="optional PPT limit in watts, or default")
+    power.add_argument("--temporary", action="store_true")
+    power.set_defaults(run=set_power)
     query = commands.add_parser("query", help="ledger figures through the ioctl")
     query.add_argument("--vram-bytes", action="store_true", help="print only the physical VRAM size in bytes")
     query.set_defaults(run=command_query)
@@ -393,8 +693,10 @@ def main():
 
     run = commands.add_parser("run", help="run a program with dynamic coordinated GPU routing and optional VRAM reservation")
     run.add_argument("--reserve", help="optional VRAM reservation on the dGPU, such as 4G")
-    run.add_argument("--offload", choices=("auto", "dgpu", "igpu"), default="auto",
-                     help="GPU routing policy (auto offloads to iGPU when coordinated mode is on and dGPU VRAM is tight)")
+    run.add_argument("--offload", choices=("auto", "egpu", "dgpu", "igpu"), default="auto",
+                     help="GPU routing policy (auto offloads to iGPU when coordinated mode is on and eGPU VRAM is tight)")
+    run.add_argument("--power", choices=("auto", "power-saver", "balanced", "gaming", "compute"), default="auto",
+                     help="optional per-application power plan held while the application runs")
     run.add_argument("--min-free", help=f"free dGPU VRAM required before auto-offloading (default: --reserve or {DEFAULT_MIN_FREE})")
     run.add_argument("--desktop", action="store_true", help="also register as a desktop client (root or master)")
     run.add_argument("program", nargs=argparse.REMAINDER)

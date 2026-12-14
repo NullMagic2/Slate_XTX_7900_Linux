@@ -1,6 +1,6 @@
 // Projection choices use compositor output IDs. Display numbers are for labels only.
 use crate::{Action, App, Canvas, Failure, HEIGHT, Hit, WIDTH, button, card};
-use serde_json::{Value, json};
+use crate::json::Value;
 
 pub const SIZE: [i32; 2] = [552, 530];
 pub const CONFIRM_SECONDS: u64 = 30;
@@ -219,7 +219,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             (Action::Commit, "Keep changes", right - 206, true),
         ] {
             button(p, c, xx, y + 462, 206, t(label), primary);
-            hits.push(Hit(a, xx, y + 462, 206, 40));
+            hits.push(Hit(a, xx, y + 462, 206, 40, 10));
         }
         return;
     }
@@ -287,7 +287,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             p.line(right - 24, top + 26, right - 16, top + 17, c.accent);
         }
         if enabled {
-            hits.push(Hit(Action::Choose(i), left, top, w - 48, 68))
+            hits.push(Hit(Action::Choose(i), left, top, w - 48, 68, 12))
         }
     }
     if app.warning.is_empty() {
@@ -328,7 +328,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     ] {
         if show {
             button(p, c, xx, y + 462, width, t(label), false);
-            hits.push(Hit(a, xx, y + 462, width, 40))
+            hits.push(Hit(a, xx, y + 462, width, 40, 10))
         }
     }
 }

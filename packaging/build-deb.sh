@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-11"
+deb_version="$version~$target-17"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -112,7 +112,10 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
         'Reset VMID 0 with SE broadcast during GFX11 queue release and CP restart, fix MEC dequeue selection, and log corrupted nested-IB leading words.' \
         'Add dynamic coordinated GPU offload routing (DRI_PRIME and MESA_VK_DEVICE_SELECT) to slate-xtx-ctl run.' \
         'Reject imported cross-GPU framebuffers during plane atomic_check so direct-scanout tests fall back cleanly to compositing.' \
-        'Remove redundant pipeline stalls on GFX context switches and signaled dependencies, reclaim completed ring credits before queueing, pool per-CS scratch buffers, keep runtime PM active while displays are lit, and skip per-flip display power/VRR churn.'
+        'Remove redundant pipeline stalls on GFX context switches and signaled dependencies, reclaim completed ring credits before queueing, pool per-CS scratch buffers, keep runtime PM active while displays are lit, and skip per-flip display power/VRR churn.' \
+        'Enable SMU13 dynamic power save (GFXOFF re-arming, boot GPO and Auto DPM ranges) and add Power & Cooling plans and wattage limits to Slate Display and slate-xtx-ctl.' \
+        'Render full rounded hover highlights across Slate Display controls and build strictly against system libhextk-dev.' \
+        'Allow pinning applications to the external RX 7900 XTX or integrated GPU across OpenGL and Vulkan, with last-resort RAM OOM termination across both cards.'
     printf '\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
         "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")"
 } | gzip -9n > "$doc/changelog.Debian.gz"

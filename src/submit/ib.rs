@@ -275,9 +275,9 @@ pub(super) fn schedule_traced(
 
     let previous_seq = ring.fence.sync_seq();
     let need_ctx_switch = ring.current_ctx != job.fence_context;
-    // Bare-metal GFX11 overlaps independent contexts via CONTEXT_CONTROL; only
-    // true pipelined dependencies and VM flushes need a full EOP pipeline sync.
-    let need_pipe_sync = job.explicit_sync || job.vm_flush.is_some();
+    // Bare-metal GFX11 shares single-banked SH/UCONFIG state without MCBP register
+    // shadowing; drain prior work across context switches, dependencies and VM flushes.
+    let need_pipe_sync = need_ctx_switch || job.explicit_sync || job.vm_flush.is_some();
 
     let mut trace = DispatchTrace {
         start_dw: ring.wptr as u32 & ring.buf_mask,
@@ -306,8 +306,11 @@ pub(super) fn schedule_traced(
     if let (Some(pd), Some(flush)) = (job.vm_flush, funcs.emit_vm_flush) {
         flush(ring, job.vmid, pd);
         trace.flush_fence = Some(ring.emit_fence_polling());
-        // Always invalidate L1/GLV/GL2 after a VM switch or buffer move so caches
-        // never serve stale texture or glyph lines, even if IB0 synced pre-switch.
+    }
+    if need_pipe_sync && (job.vm_flush.is_some() || matches!(funcs.ring_type, RingType::Gfx | RingType::Compute)) {
+        // Always invalidate L1/GLV/GLK/GLI/GL2 after a pipeline wait, context switch,
+        // cross-ring dependency or VM switch so caches never serve stale instruction,
+        // descriptor, texture or glyph lines, even if IB0 synced pre-switch.
         if let Some(sync) = funcs.emit_mem_sync {
             sync(ring);
         }

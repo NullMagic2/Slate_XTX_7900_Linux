@@ -109,6 +109,8 @@ pub struct ProfileState {
     pub workload_mask: u32,
     /// The user's pp_power_profile_mode choice.
     pub user_profile: usize,
+    /// Optional per-application profile override active while an app DRM fd is open.
+    pub app_override: Option<usize>,
     pub custom: [i64; CUSTOM_CLOCK_COUNT * CUSTOM_PARAMS_COUNT],
     pub custom_set: bool,
     /// The backend WORKLOAD_PPLIB mask PMFW last accepted.
@@ -125,6 +127,7 @@ impl ProfileState {
             refcount,
             workload_mask: 0,
             user_profile: PROFILE_BOOTUP_DEFAULT,
+            app_override: None,
             custom: [0; CUSTOM_CLOCK_COUNT * CUSTOM_PARAMS_COUNT],
             custom_set: false,
             backend_mask: 0,
@@ -135,9 +138,21 @@ impl ProfileState {
     fn requested_mask(&self) -> u32 {
         let mut mask = 0;
         for (profile, count) in self.refcount.iter().enumerate() {
-            if *count != 0 {
+            let mut effective = *count;
+            if self.app_override.is_some() && profile == self.user_profile {
+                effective = effective.saturating_sub(1);
+            }
+            if effective != 0 {
                 mask |= 1 << profile;
             }
+        }
+        if let Some(app_profile) = self.app_override {
+            if app_profile < PROFILE_COUNT {
+                mask |= 1 << app_profile;
+            }
+        }
+        if mask == 0 {
+            mask = 1 << PROFILE_BOOTUP_DEFAULT;
         }
         mask
     }
@@ -290,7 +305,7 @@ impl ProfileState {
         profile: usize,
         enable: bool,
     ) -> Result<()> {
-        if profile >= PROFILE_CUSTOM {
+        if profile >= PROFILE_CUSTOM && profile != PROFILE_WINDOW3D {
             return Err(Error::InvalidArgument);
         }
         if enable {

@@ -1,10 +1,17 @@
-use crate::{Action, App, Canvas, Dialog, Failure, Hit, button, card};
-use serde_json::Value;
+use crate::{Action, App, Canvas, Dialog, Failure, Hit, button, card, json::{self as serde_json, Value}};
 use std::process::{Child, Command};
 
 const CTL: &str = "/usr/bin/slate-xtx-ctl";
 const PAGE: usize = 6;
+const GPU_PAGE: usize = 3;
 const DESCRIPTION: &str = "Keep the desktop responsive using shared graphics memory while maximizing external GPU memory available to applications.";
+pub const APP_POWER_PLANS: [(&str, &str); 5] = [
+    ("", "Global plan (default)"),
+    ("power-saver", "Power Saver"),
+    ("balanced", "Balanced"),
+    ("gaming", "Gaming"),
+    ("compute", "Compute"),
+];
 
 pub struct Search(pub hex_toolkit::editable::EditableModel);
 
@@ -122,9 +129,10 @@ fn draw_search(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         170,
         if text.is_empty() { 632 } else { 590 },
         42,
+        10,
     ));
     if !text.is_empty() {
-        hits.push(Hit(Action::ClearSearch, 769, 170, 42, 42));
+        hits.push(Hit(Action::ClearSearch, 769, 170, 42, 42, 10));
     }
 }
 
@@ -136,6 +144,8 @@ pub struct Memory {
     pub supported: bool,
     pub shared: bool,
     pub steps: i32,
+    initial_shared: bool,
+    initial_steps: i32,
     pub pending: Option<Child>,
     pub list: Value,
     pub search: Search,
@@ -159,23 +169,33 @@ impl Memory {
         let supported = state["supported"] == true;
         let available = supported && state["integrated"] == true;
         let shared = available && state["shared"] == true;
+        let steps = ((state["mib"].as_i64().unwrap_or(2048) + 256) / 512).clamp(1, 16) as i32;
         Self {
             integrated_card: field(&state, "integrated_card").into(),
             card: state["card"].as_str().unwrap_or_default().into(),
             available,
             supported,
             shared,
-            steps: ((state["mib"].as_i64().unwrap_or(2048) + 256) / 512).clamp(1, 16) as i32,
+            steps,
+            initial_shared: shared,
+            initial_steps: steps,
             ..Default::default()
         }
     }
 
-    pub fn apply(&mut self) -> Result<(), Failure> {
+    pub fn changed(&self) -> bool {
+        self.shared != self.initial_shared || self.steps != self.initial_steps
+    }
+
+    pub fn apply(&mut self) -> Result<bool, Failure> {
         if self.card.is_empty()
             || (self.shared && !self.available)
             || !(1..=16).contains(&self.steps)
         {
             return Err("Memory controls unavailable".into());
+        }
+        if !self.changed() {
+            return Ok(false);
         }
         self.pending = Some(
             Command::new("/usr/bin/pkexec")
@@ -189,7 +209,7 @@ impl Memory {
                 ])
                 .spawn()?,
         );
-        Ok(())
+        Ok(true)
     }
 
     pub fn rows(&self, dialog: Dialog) -> Vec<&Value> {
@@ -205,7 +225,7 @@ impl Memory {
                     return true;
                 }
                 if self.filter == 1 && r["running"] != true
-                    || self.filter == 2 && field(r, "gpu").is_empty()
+                    || self.filter == 2 && field(r, "gpu").is_empty() && field(r, "power").is_empty()
                 {
                     return false;
                 }
@@ -232,8 +252,8 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     card(p, c, 145, 50, 700, 566);
     let title = match app.dialog {
         Dialog::Memory => "Video RAM Coordination",
-        Dialog::Apps => "Discrete GPU assignments",
-        _ => "Choose a GPU",
+        Dialog::Apps => "Application GPU assignments",
+        _ => "Choose GPU & Power",
     };
     p.text_fit(179, 96, t(title), 23, true, c.text, 0, 530);
     if app.dialog != Dialog::Apps {
@@ -268,7 +288,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             },
         );
         if m.available {
-            hits.push(Hit(Coordination, x - 6, 76, 62, 40));
+            hits.push(Hit(Coordination, x, 83, 50, 26, 13));
         }
         let desc = t(DESCRIPTION);
         let mut start = 0;
@@ -325,7 +345,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             }
             p.dot(187 + w, 313, 9, c.text);
             p.dot(187 + w, 313, 5, color);
-            hits.push(Hit(Reserve, 177, 296, 635, 34));
+            hits.push(Hit(Reserve, 177, 296, 635, 34, 8));
         }
         p.text(179, 348, &format(1), 13, false, c.muted, 0);
         p.text(811, 348, &format(16), 13, false, c.muted, 2);
@@ -334,7 +354,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         p.text_fit(
             197,
             428,
-            t("Discrete GPU assignments"),
+            t("Application GPU assignments"),
             16,
             true,
             c.text,
@@ -344,7 +364,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         p.text_fit(
             197,
             456,
-            t("Only selected applications use a GPU override."),
+            t("Pin applications to the external or integrated GPU, or leave automatic."),
             14,
             false,
             c.muted,
@@ -353,7 +373,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         );
         p.line(781, 437, 787, 443, c.text);
         p.line(787, 443, 781, 449, c.text);
-        hits.push(Hit(Apps, 179, 403, 632, 80));
+        hits.push(Hit(Apps, 179, 403, 632, 80, 12));
         if !m.card.is_empty() {
             button(
                 p,
@@ -366,11 +386,11 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 } else {
                     t("Apply changes")
                 },
-                true,
+                m.changed(),
             );
-            hits.push(Hit(Commit, 619, 548, 192, 40));
+            hits.push(Hit(Commit, 619, 548, 192, 40, 10));
             button(p, c, 381, 548, 218, t("Reset to defaults"), false);
-            hits.push(Hit(Reset, 381, 548, 218, 40));
+            hits.push(Hit(Reset, 381, 548, 218, 40, 10));
         }
     } else {
         if !gpu_page {
@@ -381,7 +401,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 let x = [179, 395, 611][i];
                 let w = 200;
                 button(p, c, x, 119, w, t(label), m.filter == i);
-                hits.push(Hit(Filter(i), x, 119, w, 40));
+                hits.push(Hit(Filter(i), x, 119, w, 40, 10));
             }
         }
         let selected = if let Dialog::Gpus(i) = app.dialog {
@@ -395,96 +415,153 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 field(item, "name"),
                 t("Takes effect on next launch")
             );
-            p.text_fit(179, 160, &info, 15, false, c.muted, 0, 630);
+            p.text_fit(179, 152, &info, 14, false, c.muted, 0, 630);
+            p.text_fit(179, 179, t("Graphics processor"), 16, true, c.text, 0, 420);
         } else {
             draw_search(p, app, hits);
             button(p, c, 334, 548, 143, t("From file…"), m.file.is_some());
-            hits.push(Hit(FromFile, 334, 548, 143, 40));
+            hits.push(Hit(FromFile, 334, 548, 143, 40, 10));
         }
+        let default_label = if m.shared {
+            t("Automatic (Coordinated)")
+        } else {
+            t("System default")
+        };
         let rows = m.rows(app.dialog);
-        let pages = rows.len().div_ceil(PAGE).max(1);
-        for (i, item) in rows.iter().enumerate().skip(app.page * PAGE).take(PAGE) {
-            let y = (if gpu_page { 193 } else { 222 }) + 47 * (i % PAGE) as i32;
+        let per_page = if gpu_page { GPU_PAGE } else { PAGE };
+        let pages = rows.len().div_ceil(per_page).max(1);
+        for (i, item) in rows.iter().enumerate().skip(app.page * per_page).take(per_page) {
+            let y = (if gpu_page { 196 } else { 222 }) + (if gpu_page { 44 } else { 47 }) * (i % per_page) as i32;
+            let row_h = if gpu_page { 39 } else { 42 };
+            let mid_y = y + row_h / 2;
             let id = field(item, "id");
             let gpu = field(item, "gpu");
-            let active = selected.map_or(!gpu.is_empty(), |a| field(a, "gpu") == id);
+            let power_id = field(item, "power");
+            let active = selected.map_or(
+                !gpu.is_empty() || !power_id.is_empty(),
+                |a| field(a, "gpu") == id,
+            );
             let label = if id.is_empty() {
-                t("System default")
+                default_label
             } else {
                 field(item, "name")
             };
-            let sub = if gpu_page {
-                id
-            } else if gpu.is_empty() {
-                t("System default")
+            let gpu_name = if gpu.is_empty() {
+                default_label
             } else {
                 m.list["gpus"]
                     .as_array()
                     .and_then(|v| v.iter().find(|g| field(g, "id") == gpu))
                     .map_or(gpu, |g| field(g, "name"))
             };
+            let power_label = APP_POWER_PLANS
+                .iter()
+                .find(|&&(pid, _)| !pid.is_empty() && pid == power_id)
+                .map(|&(_, pname)| t(pname));
+            let summary = if gpu_page {
+                id.to_owned()
+            } else if let Some(pname) = power_label {
+                format!("{} · {}", gpu_name, pname)
+            } else {
+                gpu_name.to_owned()
+            };
             let remove = active && !gpu_page;
             p.round(
                 179,
                 y,
                 632,
-                42,
+                row_h,
                 9,
                 if active { c.selected } else { c.button },
             );
             if active {
-                p.dot(196, y + 21, 4, c.accent);
+                p.dot(196, mid_y, 4, c.accent);
             }
             let role = if !gpu_page || id.is_empty() {
                 ""
             } else if id == m.integrated_card {
-                t("Integrated")
+                t("Integrated GPU (forced)")
             } else if id == m.card {
-                t("Discrete")
+                t("External GPU (forced)")
             } else {
-                ""
+                t("Discrete")
             };
             p.text_fit(
                 211,
-                y + 21,
+                mid_y,
                 label,
                 15,
                 true,
                 c.text,
                 0,
                 if gpu_page {
-                    300
+                    250
                 } else if remove {
-                    190
+                    185
                 } else {
-                    280
+                    270
                 },
             );
             if !role.is_empty() {
-                p.text_fit(616, y + 21, role, 13, true, c.text, 2, 100);
+                p.text_fit(626, mid_y, role, 13, true, c.text, 2, 160);
             }
             p.text_fit(
                 if remove { 688 } else { 794 },
-                y + 21,
-                sub,
+                mid_y,
+                &summary,
                 14,
                 false,
                 if active { c.text } else { c.muted },
                 2,
                 if gpu_page {
-                    165
+                    155
                 } else if remove {
-                    275
+                    285
                 } else {
-                    290
+                    300
                 },
             );
-            hits.push(Hit(Choose(i), 179, y, if remove { 518 } else { 632 }, 42));
+            hits.push(Hit(Choose(i), 179, y, if remove { 518 } else { 632 }, row_h, 9));
             if remove {
                 p.round(699, y + 5, 105, 32, 7, c.panel);
-                p.text_fit(752, y + 21, t("Remove"), 13, true, c.text, 1, 95);
-                hits.push(Hit(Remove(i), 699, y + 5, 105, 32));
+                p.text_fit(752, mid_y, t("Remove"), 13, true, c.text, 1, 95);
+                hits.push(Hit(Remove(i), 699, y + 5, 105, 32, 7));
             }
+        }
+        if let Some(item) = selected {
+            let cur_power = field(item, "power");
+            p.rect(179, 336, 632, 1, c.border);
+            p.text_fit(179, 362, t("Power profile"), 16, true, c.text, 0, 380);
+            p.text_fit(811, 362, t("Active while running"), 13, false, c.muted, 2, 230);
+            let slots: [(i32, i32, i32); 5] = [
+                (179, 382, 308),
+                (503, 382, 308),
+                (179, 430, 200),
+                (395, 430, 200),
+                (611, 430, 200),
+            ];
+            for (idx, (&(pid, pname), &(sx, sy, sw))) in
+                APP_POWER_PLANS.iter().zip(slots.iter()).enumerate()
+            {
+                let active = cur_power == pid;
+                p.round(sx, sy, sw, 40, 9, if active { c.selected } else { c.button });
+                if active {
+                    p.dot(sx + 16, sy + 20, 4, c.accent);
+                }
+                p.text_fit(
+                    sx + if active { 28 } else { 16 },
+                    sy + 20,
+                    t(pname),
+                    14,
+                    true,
+                    if active { c.accent } else { c.text },
+                    0,
+                    sw - if active { 38 } else { 28 },
+                );
+                hits.push(Hit(AppPower(idx), sx, sy, sw, 40, 9));
+            }
+            button(p, c, 676, 548, 135, t("Done"), true);
+            hits.push(Hit(Commit, 676, 548, 135, 40, 10));
         }
         if rows.is_empty() {
             p.text(
@@ -504,17 +581,20 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         if gpu_page && rows.len() == 1 {
             p.text(
                 495,
-                316,
+                262,
                 t("No compatible GPU detected"),
-                16,
+                15,
                 false,
                 c.muted,
                 1,
             );
         }
         if pages > 1 {
+            let nav_x = if gpu_page { 485 } else { 654 };
+            let prev_x = if gpu_page { 334 } else { 488 };
+            let next_x = if gpu_page { 535 } else { 704 };
             p.text(
-                654,
+                nav_x,
                 568,
                 &format!("{} / {}", app.page + 1, pages),
                 14,
@@ -523,12 +603,12 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 1,
             );
             if app.page > 0 {
-                button(p, c, 488, 548, 107, t("Previous"), false);
-                hits.push(Hit(Previous, 488, 548, 107, 40));
+                button(p, c, prev_x, 548, 107, t("Previous"), false);
+                hits.push(Hit(Previous, prev_x, 548, 107, 40, 10));
             }
             if app.page + 1 < pages {
-                button(p, c, 704, 548, 107, t("Next"), false);
-                hits.push(Hit(Next, 704, 548, 107, 40));
+                button(p, c, next_x, 548, 107, t("Next"), false);
+                hits.push(Hit(Next, next_x, 548, 107, 40, 10));
             }
         }
     }
@@ -559,7 +639,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
         },
         false,
     );
-    hits.push(Hit(Cancel, 179, 548, 135, 40));
+    hits.push(Hit(Cancel, 179, 548, 135, 40, 10));
     if busy || m.picker.is_some() {
         hits.clear();
     }
@@ -568,7 +648,6 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     #[test]
     fn search_edits_unicode_and_filters_running_apps() {
         let mut m = Memory::default();
@@ -590,12 +669,17 @@ mod tests {
     #[test]
     fn coordination_needs_integrated_graphics() {
         for (integrated, supported) in [(false, true), (true, false), (true, true)] {
-            let m = Memory::from_state(
-                json!({"integrated":integrated,"supported":supported,"shared":true,"mib":4096}),
+            let mut m = Memory::from_state(
+                json!({"card":"0000:03:00.0","integrated":integrated,"supported":supported,"shared":true,"mib":4096}),
             );
             assert_eq!(m.available, integrated && supported);
             assert_eq!(m.shared, m.available);
             assert_eq!(m.steps, 8);
+            assert!(!m.changed());
+            assert_eq!(m.apply().unwrap(), false);
+            assert!(m.pending.is_none());
+            m.steps = 6;
+            assert!(m.changed());
         }
     }
 }

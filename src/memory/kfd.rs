@@ -39,7 +39,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let drm_file = self.file(file)?.drm_file;
         let client = self.creating_client(file);
         let size = size.next_multiple_of(KFD_ALIGNMENT);
-        let id = self.create_object(bridge, fences, size, KFD_ALIGNMENT, domain, flags, client)?;
+        let id = self.create_object_kfd(bridge, fences, size, KFD_ALIGNMENT, domain, flags, client)?;
         self.note_created(bridge, id);
 
         let gem = self.record(id)?.gem.as_ref().map(GemObject::handle).ok_or(Error::NoDevice)?;
@@ -126,13 +126,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Err(Error::InvalidArgument);
         }
         let had = record.pages.is_some();
+        let charge_gtt = record.flags & create::PREEMPTIBLE == 0;
         let gem = record.gem.as_ref().map(GemObject::handle);
 
         self.wait_mapped_vms(fences, id)?;
-        match (had, fresh.is_some()) {
-            (false, true) => self.gtt.charge(count)?,
-            (true, false) => self.gtt.uncharge(count),
-            _ => {}
+        if charge_gtt {
+            match (had, fresh.is_some()) {
+                (false, true) => self.gtt.charge(count)?,
+                (true, false) => self.gtt.uncharge(count),
+                _ => {}
+            }
         }
         if let Some(gem) = gem {
             bridge.gem_unmap_cpu(gem);
@@ -213,10 +216,18 @@ impl<S: MemoryStorage> MemoryManager<S> {
     }
 
     /// amdgpu_amdkfd_get_available_memory with Slate's reserve: free ordinary VRAM less
-    /// the protection other clients have not used yet, plus the file's own reservation.
+    /// the page-table reserve, safety headroom (for non-desktop unprotected clients,
+    /// matching admit_vram), and other clients' unused protection, plus own reservation.
     pub fn kfd_available_vram(&self, file: FileId) -> u64 {
-        let free = self.ordinary_free_pages().saturating_sub(VM_RESERVED_VRAM >> VRAM_PAGE_SHIFT);
-        self.ledger.available_pages(self.client_of(file).ok(), free) << VRAM_PAGE_SHIFT
+        let client = self.client_of(file).ok();
+        let safety = if self.ledger.is_desktop(client) || self.ledger.is_protected(client) {
+            0
+        } else {
+            self.vram_safety_pages()
+        };
+        let reserved = (VM_RESERVED_VRAM >> VRAM_PAGE_SHIFT).saturating_add(safety);
+        let free = self.ordinary_free_pages().saturating_sub(reserved);
+        self.ledger.available_pages(client, free) << VRAM_PAGE_SHIFT
     }
 
     /// The VRAM KFD reports as the node's memory bank: all of it less what the ledger

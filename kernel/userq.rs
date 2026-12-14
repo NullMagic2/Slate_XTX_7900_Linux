@@ -707,7 +707,14 @@ fn signal_locked(
 
     let wptr = state.manager.userq_read_u64(&mut state.bridge, file, wptr_va)?;
 
+    // SAFETY: reads current->tgid in ioctl process context.
+    let tgid = unsafe { crate::slate_xtx_bridge_current_tgid() };
+    let non_display = crate::reserve::display_owner(index) != Some(tgid);
+
     let (created, hold, next) = with_device(index, |bridge, device| {
+        if non_display {
+            crate::power::note_gfx_activity_locked(index, device);
+        }
         with_user_queues(bridge, device, |hw, _, userq, timeouts, objects| {
             let created = userq.signal(hw, objects, slot, wptr, now_ms(), timeouts)?;
             let hold = match created {

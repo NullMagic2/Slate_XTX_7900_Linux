@@ -8,6 +8,7 @@ if [[ ${1:-} != --stage ]]; then
 fi
 root=$(realpath -- "${2:?missing package staging directory}")
 [[ -d "$root/DEBIAN" && -d "$root/usr/src" ]] || { echo 'Expected the driver package staging tree' >&2; exit 2; }
+[[ -d /usr/share/hextk/rust-vendor ]] && compgen -G '/usr/share/hextk/rust-vendor/hex-toolkit*' >/dev/null || { echo 'libhextk-dev (/usr/share/hextk/rust-vendor) is required to build against system HexTk' >&2; exit 1; }
 export PYTHONDONTWRITEBYTECODE=1 LC_ALL=C
 target_dir=${CARGO_TARGET_DIR:-target}
 cargo build --release --locked --offline --target-dir "$target_dir"

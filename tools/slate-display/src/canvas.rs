@@ -144,6 +144,47 @@ impl Canvas<'_> {
             );
         }
     }
+    pub fn tint_round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Pixel) {
+        let d = self.density;
+        self.tint_round_physical(x * d, y * d, w * d, h * d, r * d, c);
+    }
+    fn tint_round_physical(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Pixel) {
+        if w <= 0 || h <= 0 || c.alpha == 0 {
+            return;
+        }
+        let r = r.max(0).min(w / 2).min(h / 2);
+        if h > 2 * r {
+            self.surface.composite_rect(
+                PixelRect::new(x.into(), (y + r).into(), w as u32, (h - 2 * r) as u32).unwrap(),
+                c,
+            );
+        }
+        for row in 0..r {
+            let a = r as f32 - ((r * r) as f32 - (r as f32 - row as f32 - 0.5).powi(2)).sqrt();
+            let offset = a.ceil() as i32;
+            let span = w - 2 * offset;
+            let edge_alpha = ((c.alpha as f32) * (offset as f32 - a)).round() as u8;
+            for yy in [y + row, y + h - 1 - row] {
+                if span > 0 {
+                    self.surface.composite_rect(
+                        PixelRect::new((x + offset).into(), yy.into(), span as u32, 1).unwrap(),
+                        c,
+                    );
+                }
+                if edge_alpha > 0 {
+                    let mut edge = c;
+                    edge.alpha = edge_alpha;
+                    for xx in [x + offset - 1, x + w - offset] {
+                        if xx >= 0 && yy >= 0 {
+                            if let Some(bg) = self.surface.pixel(xx as u32, yy as u32) {
+                                let _ = self.surface.set_pixel(xx as u32, yy as u32, edge.source_over(bg));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     pub fn round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: Color) {
         let d = self.density;
         self.round_physical(x * d, y * d, w * d, h * d, r * d, c)

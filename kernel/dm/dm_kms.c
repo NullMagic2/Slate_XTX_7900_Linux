@@ -47,6 +47,26 @@
 
 extern const struct cgs_ops slate_dm_cgs_ops;
 
+/* One surface update: the address always, everything else on a full update.
+ * Transfer functions live in persistent commit scratch (under dc_lock) so DC's
+ * update copies never mutate live dc->current_state in place, never self-alias
+ * memcpy, and never allocate on 60+ Hz flips or live colour changes. */
+struct slate_dm_surface {
+    struct dc_surface_update update;
+    struct dc_flip_addrs flip;
+    struct dc_scaling_info scaling;
+    struct dc_plane_info info;
+    struct dc_transfer_func in_tf;
+};
+
+struct slate_dm_commit_scratch {
+    struct slate_dm_surface surfaces[MAX_SURFACES];
+    struct dc_surface_update updates[MAX_SURFACES];
+    struct dc_stream_update stream_update;
+    struct dc_transfer_func out_tf;
+    struct colorspace_transform gamut_remap;
+};
+
 /* drm_device.dev_private carries the Rust cookie, which also names the manager. */
 static struct slate_dm *slate_dm_of(struct drm_device *drm)
 {
@@ -98,6 +118,16 @@ int slate_dm_hw_init(struct slate_dm *dm)
         if (error)
             goto out;
     }
+
+    if (!dm->commit_scratch) {
+        dm->commit_scratch = kvzalloc(sizeof(*dm->commit_scratch), GFP_KERNEL);
+        if (!dm->commit_scratch) {
+            error = -ENOMEM;
+            goto out;
+        }
+    }
+
+    slate_dm_color_init();
 
     error = slate_dm_dmub_hw_init(dm);
     if (error)
@@ -173,6 +203,9 @@ void slate_dm_hw_fini(struct slate_dm *dm)
 
         dc_destroy(&dm->dc);
     }
+
+    kvfree(dm->commit_scratch);
+    dm->commit_scratch = NULL;
 
     mutex_unlock(&dm->dc_lock);
 }
@@ -747,6 +780,9 @@ static int slate_dm_check_streams(struct slate_dm *dm, struct drm_atomic_state *
                 if (error)
                     return error;
             }
+        } else if (new_base->color_mgmt_changed) {
+            /* Update cm_has_degamma / cm_is_degamma_srgb without mutating shared stream. */
+            slate_dm_color_classify_crtc(new_state);
         }
 
         if (new_state->stream)
@@ -1009,55 +1045,31 @@ static void slate_dm_update_vrr(struct slate_dm *dm, struct slate_dm_crtc *crtc,
     dc_stream_adjust_vmin_vmax(dm->dc, state->stream, &params.adjust);
 }
 
-/* One surface update: the address always, everything else on a full update. */
-struct slate_dm_surface {
-    struct dc_surface_update update;
-    struct dc_flip_addrs flip;
-    struct dc_scaling_info scaling;
-    struct dc_plane_info info;
-};
-
-static bool slate_dm_fill_surface(struct slate_dm *dm, struct drm_plane_state *base, struct slate_dm_surface *surface,
+static bool slate_dm_fill_surface(struct slate_dm *dm, struct drm_plane_state *base,
+                                  const struct slate_dm_crtc_state *crtc_state, struct slate_dm_surface *surface,
                                   bool full)
 {
     struct slate_dm_plane_state *plane_state = to_slate_plane_state(base);
     struct dc_plane_state *plane = plane_state->dc_state;
-    u64 address;
 
     /* The address is only known once prepare_fb pinned the framebuffer. */
-    if (!plane || !base->fb || !base->crtc ||
-        slate_dm_fill_plane(dm, plane_state, plane, to_slate_crtc_state(base->crtc->state)))
+    if (!plane || !base->fb || !base->crtc)
         return false;
 
-    memset(surface, 0, sizeof(*surface));
-    address = plane_state->address + base->fb->offsets[0];
-    surface->flip.address = plane->address;
-    surface->flip.address.grph.addr.low_part = lower_32_bits(address);
-    surface->flip.address.grph.addr.high_part = upper_32_bits(address);
+    memset(&surface->update, 0, sizeof(surface->update));
+    memset(&surface->flip, 0, sizeof(surface->flip));
+    slate_dm_fill_plane_addr(base->fb, plane_state->address, &surface->flip.address);
     surface->flip.flip_timestamp_in_us = ktime_to_us(ktime_get());
     surface->update.surface = plane;
     surface->update.flip_addr = &surface->flip;
 
     if (full) {
-        surface->info.plane_size = plane->plane_size;
-        surface->info.tiling_info = plane->tiling_info;
-        surface->info.dcc = plane->dcc;
-        surface->info.format = plane->format;
-        surface->info.rotation = plane->rotation;
-        surface->info.stereo_format = plane->stereo_format;
-        surface->info.color_space = plane->color_space;
-        surface->info.visible = plane->visible;
-        surface->info.per_pixel_alpha = plane->per_pixel_alpha;
-        surface->info.pre_multiplied_alpha = plane->pre_multiplied_alpha;
-        surface->info.global_alpha = plane->global_alpha;
-        surface->info.global_alpha_value = plane->global_alpha_value;
-        surface->info.layer_index = plane->layer_index;
-        surface->scaling.src_rect = plane->src_rect;
-        surface->scaling.dst_rect = plane->dst_rect;
-        surface->scaling.clip_rect = plane->clip_rect;
+        if (slate_dm_fill_plane_info(dm, plane_state, crtc_state, &surface->info, &surface->scaling, &surface->in_tf))
+            return false;
+
         surface->update.plane_info = &surface->info;
         surface->update.scaling_info = &surface->scaling;
-        surface->update.in_transfer_func = &plane->in_transfer_func;
+        surface->update.in_transfer_func = &surface->in_tf;
     }
 
     return true;
@@ -1066,27 +1078,44 @@ static bool slate_dm_fill_surface(struct slate_dm *dm, struct drm_plane_state *b
 /* amdgpu_dm_commit_planes for one CRTC: every plane on it (primary and overlays, MPO),
  * in z order, through dc_update_planes_and_stream, with the commit's event armed for
  * the flip interrupt first. After the state swap plane->state is the new state of
- * every plane, in the commit or not. */
+ * every plane, in the commit or not. Caller holds dm->dc_lock. */
 static bool slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, struct slate_dm_crtc_state *crtc_state,
                                    bool full)
 {
-    struct slate_dm_surface *surfaces;
+    struct slate_dm_commit_scratch *scratch = dm->commit_scratch;
+    struct dc_stream_update *stream_update = NULL;
     struct drm_plane *plane;
+    bool owned = false;
     bool armed, applied = false;
     int count = 0;
+    int index;
 
     if (!crtc_state->stream)
         return false;
 
-    surfaces = kcalloc(MAX_SURFACES, sizeof(*surfaces), GFP_KERNEL);
-    if (!surfaces)
-        return false;
+    if (!scratch) {
+        scratch = kvzalloc(sizeof(*scratch), GFP_KERNEL);
+        if (!scratch)
+            return false;
+        owned = true;
+    }
+
+    if (full && crtc_state->base.color_mgmt_changed) {
+        if (slate_dm_color_build_crtc(crtc_state, &scratch->out_tf, &scratch->gamut_remap))
+            goto out;
+
+        memset(&scratch->stream_update, 0, sizeof(scratch->stream_update));
+        scratch->stream_update.stream = crtc_state->stream;
+        scratch->stream_update.out_transfer_func = &scratch->out_tf;
+        scratch->stream_update.gamut_remap = &scratch->gamut_remap;
+        stream_update = &scratch->stream_update;
+    }
 
     drm_for_each_plane_mask(plane, crtc->dev, crtc_state->base.plane_mask) {
         if (plane->type == DRM_PLANE_TYPE_CURSOR || !plane->state->visible)
             continue;
 
-        if (count == MAX_SURFACES || !slate_dm_fill_surface(dm, plane->state, &surfaces[count], full))
+        if (count == MAX_SURFACES || !slate_dm_fill_surface(dm, plane->state, crtc_state, &scratch->surfaces[count], full))
             goto out;
         count++;
     }
@@ -1094,27 +1123,17 @@ static bool slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, s
     if (!count || !crtc->primary->state->visible)
         goto out;
 
+    for (index = 0; index < count; index++)
+        scratch->updates[index] = scratch->surfaces[index].update;
+
     armed = slate_dm_arm_flip(dm, crtc, &crtc_state->base);
-
-    {
-        struct dc_surface_update updates[MAX_SURFACES];
-        struct dc_stream_update stream_update = { 0 };
-        int index;
-
-        for (index = 0; index < count; index++)
-            updates[index] = surfaces[index].update;
-
-        stream_update.stream = crtc_state->stream;
-        stream_update.out_transfer_func = &crtc_state->stream->out_transfer_func;
-        stream_update.gamut_remap = &crtc_state->stream->gamut_remap_matrix;
-        applied = dc_update_planes_and_stream(dm->dc, updates, count, crtc_state->stream,
-                                              full && crtc_state->base.color_mgmt_changed ? &stream_update : NULL);
-        if (!applied && armed)
-            slate_dm_flip_done(dm, to_slate_crtc(crtc));
-    }
+    applied = dc_update_planes_and_stream(dm->dc, scratch->updates, count, crtc_state->stream, stream_update);
+    if (!applied && armed)
+        slate_dm_flip_done(dm, to_slate_crtc(crtc));
 
 out:
-    kfree(surfaces);
+    if (owned)
+        kvfree(scratch);
     return applied;
 }
 
@@ -1149,6 +1168,7 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     unsigned long failed = 0;
     int index;
     bool committed = true;
+    bool modeset_needed = false;
 
     /* As amdgpu_dm_atomic_commit_tail: the vblank code times each CRTC from the mode set here. */
     drm_atomic_helper_update_legacy_modeset_state(drm, state);
@@ -1157,6 +1177,8 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     slate_dm_lock_commit(dm);
 
     for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
+        if (drm_atomic_crtc_needs_modeset(new_base) || old_base->active != new_base->active)
+            modeset_needed = true;
         if (old_base->active && (!new_base->active || drm_atomic_crtc_needs_modeset(new_base))) {
             drm_crtc_vblank_off(crtc);
             WRITE_ONCE(to_slate_crtc(crtc)->otg_inst, -1);
@@ -1168,7 +1190,7 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     drm_atomic_helper_calc_timestamping_constants(state);
 
     if (!dm->lost && dm->hw_ready) {
-        if (dm_state->context) {
+        if (dm_state->context && modeset_needed) {
             struct dc_commit_streams_params params = { 0 };
 
             params.streams = dm_state->context->streams;
@@ -1200,10 +1222,7 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
                 continue;
             }
 
-            /* A colour-only change rides a stream update (amdgpu_dm_commit_planes). */
-            if (new_base->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(new_base))
-                slate_dm_color_update_crtc(crtc_state);
-
+            /* Plane and colour changes without modeset commit seamlessly via dc_update_planes_and_stream. */
             if (!slate_dm_commit_planes(dm, crtc, crtc_state, dm_state->context || new_base->color_mgmt_changed)) {
                 dev_err_ratelimited(drm->dev, "CRTC %u: framebuffer update failed\n", crtc->base.id);
                 failed |= BIT(index);
@@ -1312,6 +1331,7 @@ int slate_dm_kms_init(struct slate_dm *dm, struct drm_device *drm)
 
     dm->drm = drm;
     dm->adev.ddev = drm;
+    slate_dm_color_init();
     dm->num_crtcs = min_t(int, dm->dc->caps.max_streams, SLATE_DM_MAX_CRTCS);
     dm->num_crtcs = min_t(int, dm->num_crtcs, SLATE_DM_STREAMS);
 

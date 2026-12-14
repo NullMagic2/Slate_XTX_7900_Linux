@@ -408,10 +408,11 @@ where
     }
 
     // A successful queue reset and ring test suffice for fresh submissions.
-    // An explicitly faulted or previously blocked context stays blocked.
+    // An explicitly faulted, malformed-PM4 or previously blocked context stays blocked.
+    let bad_gfx_header = recovery.coredump.gfx_headers.is_some_and(|h| h.has_invalid_pm4_header());
     let resume_gfx = match source {
         ResetSource::JobTimeout { ring: RING_GFX0, slot, entity, hw_seq, is_kernel: false }
-            if sched.clean_gfx_timeout(slot, entity, hw_seq) && contexts.can_resume_gfx(entity) =>
+            if !bad_gfx_header && sched.clean_gfx_timeout(slot, entity, hw_seq) && contexts.can_resume_gfx(entity) =>
         {
             Some(entity)
         }
@@ -507,6 +508,7 @@ where
                 // Preflight failures leave its original writeback trustworthy.
                 if sched.is_ring_paused(ring) {
                     sched.quarantine(s, ring);
+                    sched.fail_quarantined_queued(objects, done);
                     ops.trace(format_args!("queue {} offline, retaining in-flight buffers", ring));
                 } else {
                     sched.defer_watchdog(ring, ops.now_ms());
@@ -661,7 +663,12 @@ where
     let reset_res = match ring_type {
         RingType::Gfx if ring_id == RING_GFX0 => {
             let vmid = guilty_slot.map_or(0, |slot| sched.job_vmid(slot));
-            let cp_fault = !is_kernel && guilty_slot.is_some_and(|slot| sched.gfx_cp_fault(s, slot));
+            let bad_gfx_header = recovery.coredump.gfx_headers.is_some_and(|h| h.has_invalid_pm4_header());
+            let cp_fault = !is_kernel
+                && (1..16).contains(&vmid)
+                && (matches!(source, ResetSource::CpFault { .. })
+                    || bad_gfx_header
+                    || guilty_slot.is_some_and(|slot| sched.gfx_cp_fault(s, slot)));
             match Gfx11::try_reset_kgq(hw, s, vmid, cp_fault, |msg| ops.trace(msg)) {
                 Ok(QueueRecovery::Ready) => Ok(()),
                 Ok(QueueRecovery::Stalled(reason)) => {
@@ -834,6 +841,7 @@ fn recover_other_compute(
         .and_then(|()| sched.recover_ring_after_queue_reset(hw, s, objects, ring, guilty, now_ms, done).map(|_| ()));
     if result.is_err() {
         sched.quarantine(s, ring);
+        sched.fail_quarantined_queued(objects, done);
     }
     result
 }

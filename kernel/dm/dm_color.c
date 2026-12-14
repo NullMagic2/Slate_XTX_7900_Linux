@@ -24,6 +24,18 @@
 #define SLATE_DM_LEGACY_LUT_ENTRIES 256
 #define SLATE_DM_LUT_MAX 0xffff
 
+static bool slate_dm_x_points_ready;
+
+/* amdgpu_dm_init_color_mod: populates DC's global coordinates_x table before any
+ * gamma/degamma curve is computed; without it every LUT point samples x=0 (black). */
+void slate_dm_color_init(void)
+{
+    if (!READ_ONCE(slate_dm_x_points_ready)) {
+        setup_x_points_distribution();
+        WRITE_ONCE(slate_dm_x_points_ready, true);
+    }
+}
+
 static const struct drm_color_lut *slate_dm_blob_lut(const struct drm_property_blob *blob, u32 *size)
 {
     *size = blob ? drm_color_lut_size(blob) : 0;
@@ -108,7 +120,8 @@ int slate_dm_color_verify(const struct drm_crtc_state *state)
 }
 
 /* __set_legacy_tf and __set_output_tf: a gamma LUT on an sRGB base, as DC's regamma. */
-static int slate_dm_output_tf(struct dc_transfer_func *tf, const struct drm_color_lut *lut, u32 size, bool legacy)
+static int slate_dm_output_tf(struct dc_color_caps *caps, struct dc_transfer_func *tf,
+                              const struct drm_color_lut *lut, u32 size, bool legacy)
 {
     struct calculate_buffer buffer = { 0 };
     struct dc_gamma *gamma = dc_create_gamma();
@@ -117,6 +130,7 @@ static int slate_dm_output_tf(struct dc_transfer_func *tf, const struct drm_colo
     if (!gamma)
         return -ENOMEM;
 
+    slate_dm_color_init();
     buffer.buffer_index = -1;
     gamma->type = legacy ? GAMMA_RGB_256 : GAMMA_CUSTOM;
     gamma->num_entries = size;
@@ -130,72 +144,93 @@ static int slate_dm_output_tf(struct dc_transfer_func *tf, const struct drm_colo
         /* A linear base: the colour module builds the curve with its degamma path. */
         tf->type = TF_TYPE_DISTRIBUTED_POINTS;
         tf->tf = TRANSFER_FUNCTION_LINEAR;
-        done = mod_color_calculate_degamma_params(NULL, tf, gamma, true);
+        done = mod_color_calculate_degamma_params(caps, tf, gamma, true);
     }
 
     dc_gamma_release(&gamma);
     return done ? 0 : -ENOMEM;
 }
 
-/* amdgpu_dm_check_crtc_color_mgmt and amdgpu_dm_update_crtc_color_mgmt on the CRTC's
- * stream: regamma from the gamma LUT (or bypass), CTM into the gamut remap. */
-int slate_dm_color_update_crtc(struct slate_dm_crtc_state *state)
+/* Classify whether planes on this CRTC need custom DPP degamma or implicit sRGB degamma
+ * without mutating a live shared dc_stream_state during atomic_check. */
+void slate_dm_color_classify_crtc(struct slate_dm_crtc_state *state)
 {
-    struct dc_stream_state *stream = state->stream;
     const struct drm_color_lut *degamma, *regamma;
     u32 degamma_size, regamma_size;
-    int error = 0;
-
-    if (!stream)
-        return 0;
 
     degamma = slate_dm_blob_lut(state->base.degamma_lut, &degamma_size);
     regamma = slate_dm_blob_lut(state->base.gamma_lut, &regamma_size);
     state->cm_has_degamma = degamma && !slate_dm_lut_linear(degamma, degamma_size);
-    state->cm_is_degamma_srgb = false;
+    state->cm_is_degamma_srgb = regamma && regamma_size == SLATE_DM_LEGACY_LUT_ENTRIES;
+}
+
+/* Build output transfer function and CTM gamut remap into distinct destination structs so
+ * live colour updates never mutate dc->current_state in place or self-alias memcpy. */
+int slate_dm_color_build_crtc(struct slate_dm_crtc_state *state, struct dc_transfer_func *out_tf,
+                              struct colorspace_transform *gamut_remap)
+{
+    struct dc_color_caps *caps = state->stream ? &state->stream->ctx->dc->caps.color : NULL;
+    const struct drm_color_lut *regamma;
+    u32 regamma_size;
+    int error = 0;
+
+    memset(out_tf, 0, sizeof(*out_tf));
+    memset(gamut_remap, 0, sizeof(*gamut_remap));
+    slate_dm_color_classify_crtc(state);
+    regamma = slate_dm_blob_lut(state->base.gamma_lut, &regamma_size);
 
     if (regamma && regamma_size == SLATE_DM_LEGACY_LUT_ENTRIES) {
-        /* Legacy gamma needs linear input, so planes get an implicit sRGB degamma. */
-        state->cm_is_degamma_srgb = true;
-        error = slate_dm_output_tf(&stream->out_transfer_func, regamma, regamma_size, true);
+        error = slate_dm_output_tf(caps, out_tf, regamma, regamma_size, true);
     } else if (regamma && !slate_dm_lut_linear(regamma, regamma_size)) {
-        error = slate_dm_output_tf(&stream->out_transfer_func, regamma, regamma_size, false);
+        error = slate_dm_output_tf(caps, out_tf, regamma, regamma_size, false);
     } else {
-        stream->out_transfer_func.type = TF_TYPE_BYPASS;
-        stream->out_transfer_func.tf = TRANSFER_FUNCTION_LINEAR;
+        out_tf->type = TF_TYPE_BYPASS;
+        out_tf->tf = TRANSFER_FUNCTION_LINEAR;
     }
 
     if (state->base.ctm) {
-        slate_dm_ctm_to_matrix(state->base.ctm->data, stream->gamut_remap_matrix.matrix);
-        stream->gamut_remap_matrix.enable_remap = true;
+        slate_dm_ctm_to_matrix(state->base.ctm->data, gamut_remap->matrix);
+        gamut_remap->enable_remap = true;
     } else {
-        stream->gamut_remap_matrix.enable_remap = false;
+        gamut_remap->enable_remap = false;
     }
 
+    return error;
+}
+
+/* amdgpu_dm_check_crtc_color_mgmt on a newly-created, unshared stream during modeset. */
+int slate_dm_color_update_crtc(struct slate_dm_crtc_state *state)
+{
+    struct dc_stream_state *stream = state->stream;
+    int error;
+
+    if (!stream)
+        return 0;
+
+    error = slate_dm_color_build_crtc(state, &stream->out_transfer_func, &stream->gamut_remap_matrix);
     stream->csc_color_matrix.enable_adjustment = false;
     return error;
 }
 
-/* map_crtc_degamma_to_dc_plane: AMD has no post-blend degamma, so the CRTC's degamma
- * (or the implicit sRGB one legacy gamma needs) goes into every plane's DPP. */
-int slate_dm_color_update_plane(const struct slate_dm_crtc_state *crtc, struct dc_plane_state *plane)
+/* Build a plane's DPP degamma transfer function into a distinct destination struct. */
+int slate_dm_color_build_plane_tf(const struct slate_dm_crtc_state *crtc, struct dc_color_caps *caps,
+                                  struct dc_transfer_func *in_tf)
 {
     const struct drm_color_lut *lut;
     struct dc_gamma *gamma;
     u32 size;
     bool done;
 
-    plane->in_transfer_func.type = TF_TYPE_BYPASS;
-    plane->in_transfer_func.tf = TRANSFER_FUNCTION_LINEAR;
-    plane->gamut_remap_matrix.enable_remap = false;
-    plane->input_csc_color_matrix.enable_adjustment = false;
+    memset(in_tf, 0, sizeof(*in_tf));
+    in_tf->type = TF_TYPE_BYPASS;
+    in_tf->tf = TRANSFER_FUNCTION_LINEAR;
 
     if (!crtc || (!crtc->cm_has_degamma && !crtc->cm_is_degamma_srgb))
         return 0;
 
     if (!crtc->cm_has_degamma) {
-        plane->in_transfer_func.type = TF_TYPE_PREDEFINED;
-        plane->in_transfer_func.tf = TRANSFER_FUNCTION_SRGB;
+        in_tf->type = TF_TYPE_PREDEFINED;
+        in_tf->tf = TRANSFER_FUNCTION_SRGB;
         return 0;
     }
 
@@ -204,13 +239,22 @@ int slate_dm_color_update_plane(const struct slate_dm_crtc_state *crtc, struct d
     if (!gamma)
         return -ENOMEM;
 
+    slate_dm_color_init();
     gamma->type = GAMMA_CUSTOM;
     gamma->num_entries = size;
     slate_dm_lut_to_gamma(lut, gamma, false);
-    plane->in_transfer_func.type = TF_TYPE_DISTRIBUTED_POINTS;
-    plane->in_transfer_func.tf = crtc->cm_is_degamma_srgb ? TRANSFER_FUNCTION_SRGB : TRANSFER_FUNCTION_LINEAR;
-    done = mod_color_calculate_degamma_params(&plane->ctx->dc->caps.color, &plane->in_transfer_func, gamma, true);
+    in_tf->type = TF_TYPE_DISTRIBUTED_POINTS;
+    in_tf->tf = crtc->cm_is_degamma_srgb ? TRANSFER_FUNCTION_SRGB : TRANSFER_FUNCTION_LINEAR;
+    done = mod_color_calculate_degamma_params(caps, in_tf, gamma, true);
     dc_gamma_release(&gamma);
 
     return done ? 0 : -ENOMEM;
+}
+
+/* map_crtc_degamma_to_dc_plane on a newly-created, unshared dc_plane_state. */
+int slate_dm_color_update_plane(const struct slate_dm_crtc_state *crtc, struct dc_plane_state *plane)
+{
+    plane->gamut_remap_matrix.enable_remap = false;
+    plane->input_csc_color_matrix.enable_adjustment = false;
+    return slate_dm_color_build_plane_tf(crtc, &plane->ctx->dc->caps.color, &plane->in_transfer_func);
 }

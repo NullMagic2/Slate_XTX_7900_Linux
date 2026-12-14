@@ -1,4 +1,7 @@
+#[macro_use]
+mod json;
 mod memory;
+mod power;
 mod project;
 mod ui;
 use ui::Colors;
@@ -86,8 +89,8 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
     let device = app.display();
     p.rect(0, 84, WIDTH, 1, c.border);
     toolbar(p, app, &mut hits);
-    hits.push(Hit(Display, 676, 12, 284, 61));
-    hits.push(Hit(Compare, 383, 123, 121, 32));
+    hits.push(Hit(Display, 676, 12, 284, 61, 12));
+    hits.push(Hit(Compare, 383, 123, 121, 32, 8));
     for i in 0..3 {
         for j in 0..10 {
             p.round(
@@ -159,7 +162,7 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
         }
     }
     if app.compare {
-        hits.push(Hit(Split, 50, 168, 454, 227));
+        hits.push(Hit(Split, 50, 168, 454, 227, 10));
         let x = 50 + app.split;
         p.rect(x, 168, 2, 227, c.text);
         p.dot(x + 1, 282, 14, c.text);
@@ -196,15 +199,15 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
     }
     p.text_fit(220, 499, app.profile_label(), 14, false, c.text, 0, 123);
     chevron(p, c, 358, 499);
-    button(p, c, 385, 479, 119, t("+  Save"), false);
-    hits.push(Hit(Profiles, 178, 479, 199, 40));
-    hits.push(Hit(Save, 385, 479, 119, 40));
+    button(p, c, 385, 479, 119, t("Save"), false);
+    hits.push(Hit(Profiles, 178, 479, 199, 40, 10));
+    hits.push(Hit(Save, 385, 479, 119, 40, 10));
     p.text_fit(48, 549, t("Monitor ICC"), 15, true, c.text, 0, 124);
     p.round(178, 529, 326, 40, 10, c.button);
     if let Some(entry) = app.icc.get(app.icc_index) {
         p.text_fit(193, 549, &entry.1, 14, false, c.text, 0, 270);
         chevron(p, c, 484, 549);
-        hits.push(Hit(Icc, 178, 529, 326, 40));
+        hits.push(Hit(Icc, 178, 529, 326, 40, 10));
     } else {
         p.text_fit(193, 549, t("Unavailable"), 14, false, c.muted, 0, 286);
     }
@@ -218,7 +221,7 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
         } else {
             417 + (i as i32 - 3) * 57
         };
-        hits.push(Hit(Slider(i), 558, y - 15, 388, 52));
+        hits.push(Hit(Slider(i), 558, y - 15, 388, 52, 8));
         let tone = if i < 3 { c.accent } else { c.channels[i - 3] };
         p.text(568, y, t(LABELS[i]), 16, false, c.text, 0);
         p.text(
@@ -244,24 +247,26 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
         p.dot(568 + w, y + 23, 4, tone);
     }
     p.rect(0, 603, WIDTH, 1, c.border);
-    button(p, c, 30, 615, 145, t("Memory"), false);
-    hits.push(Hit(Memory, 30, 615, 145, 40));
+    button(p, c, 30, 615, 126, t("Memory"), false);
+    hits.push(Hit(Memory, 30, 615, 126, 40, 10));
+    button(p, c, 166, 615, 126, t("Power"), false);
+    hits.push(Hit(Power, 166, 615, 126, 40, 10));
     let problem = if !app.warning.is_empty() {
         &app.warning
     } else {
         device.map_or("No display detected", |d| &d.reason)
     };
     if !problem.is_empty() {
-        p.text_fit(190, 635, app.ui.tr(problem), 14, false, c.warning, 0, 344)
+        p.text_fit(306, 635, app.ui.tr(problem), 14, false, c.warning, 0, 232)
     } else if !app.note.is_empty() {
-        p.text_fit(190, 635, app.ui.tr(&app.note), 14, false, c.muted, 0, 344)
+        p.text_fit(306, 635, app.ui.tr(&app.note), 14, false, c.muted, 0, 232)
     }
     p.text_fit(740, 635, t("Reset to defaults"), 14, true, c.muted, 2, 191);
     let available = device.is_some_and(|d| d.reason.is_empty());
     button(p, c, 769, 615, 191, t("Apply changes"), available);
-    hits.push(Hit(Reset, 544, 615, 205, 40));
+    hits.push(Hit(Reset, 544, 615, 205, 40, 10));
     if available {
-        hits.push(Hit(Apply, 769, 615, 191, 40));
+        hits.push(Hit(Apply, 769, 615, 191, 40, 10));
     }
     if app.dialog == Dialog::Languages {
         hits.clear();
@@ -279,20 +284,21 @@ fn render(p: &mut Canvas, scene: &[u32], app: &App) -> Vec<Hit> {
 fn highlights(p: &mut Canvas, app: &App, hits: Vec<Hit>) -> Vec<Hit> {
     use Action::*;
     let c = app.ui.colors();
-    for Hit(a, x, y, w, h) in &hits {
+    for Hit(a, x, y, w, h, r) in &hits {
         if Some(*a) == app.focus && *a != Search {
             p.rect(*x + 5, y + h + 1, w - 10, 2, c.accent)
         }
-        if Some(*a) == app.hover && !matches!(a, Slider(_) | Split | Reserve | Search) {
-            p.tint(
-                x + 3,
-                y + 3,
-                w - 6,
-                h - 6,
+        if Some(*a) == app.hover && !matches!(a, Slider(_) | Split | Reserve | PowerCap | Search) {
+            p.tint_round(
+                *x,
+                *y,
+                *w,
+                *h,
+                *r,
                 if app.ui.light {
-                    hex_toolkit::RgbaPixel::new(5, 49, 83, 18)
+                    hex_toolkit::RgbaPixel::new(5, 49, 83, 22)
                 } else {
-                    hex_toolkit::RgbaPixel::new(255, 255, 255, 13)
+                    hex_toolkit::RgbaPixel::new(255, 255, 255, 18)
                 },
             );
         }
@@ -300,7 +306,7 @@ fn highlights(p: &mut Canvas, app: &App, hits: Vec<Hit>) -> Vec<Hit> {
     hits
 }
 
-struct Hit(Action, i32, i32, i32, i32);
+struct Hit(Action, i32, i32, i32, i32, i32);
 impl Hit {
     fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.1 && x < self.1 + self.3 && y >= self.2 && y < self.2 + self.4
@@ -313,6 +319,7 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     let (title, subtitle, submit) = match app.dialog {
         Dialog::Project | Dialog::ProjectConfirm(..) | Dialog::MonitorConfirm(..) => return project::render(p, app, hits),
         Dialog::Memory | Dialog::Apps | Dialog::Gpus(_) => return memory::render(p, app, hits),
+        Dialog::Power => return power::render(p, app, hits),
         Dialog::Languages | Dialog::Main => return,
         Dialog::Save => (
             "Save new preset",
@@ -346,7 +353,7 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     p.text(272, y + 36, app.ui.tr(title), 21, true, c.text, 0);
     small(p, c, 272, y + 66, app.ui.tr(subtitle));
     let mut button_at = |a, x, w, label: &str, main| {
-        hits.push(Hit(a, x, bottom - 65, w, 40));
+        hits.push(Hit(a, x, bottom - 65, w, 40, 10));
         button(p, c, x, bottom - 65, w, app.ui.tr(label), main)
     };
     button_at(
@@ -444,10 +451,10 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                         415,
                     )
                 }
-                hits.push(Hit(Choose(i), 272, top, w, 46));
+                hits.push(Hit(Choose(i), 272, top, w, 46, 8));
                 if delete {
                     p.text(675, top + 23, t("Delete"), 14, true, c.warning, 1);
-                    hits.push(Hit(Remove(i), 632, top, 86, 46))
+                    hits.push(Hit(Remove(i), 632, top, 86, 46, 8))
                 }
             }
             if displays && len == 0 {
@@ -455,18 +462,18 @@ fn modal(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             }
             if displays {
                 button(p, c, 467, bottom - 65, 120, t("Detect"), false);
-                hits.push(Hit(Detect, 467, bottom - 65, 120, 40));
+                hits.push(Hit(Detect, 467, bottom - 65, 120, 40, 10));
             }
             if app.page > 0 {
-                hits.push(Hit(Previous, 272, bottom - 65, 90, 40));
+                hits.push(Hit(Previous, 272, bottom - 65, 90, 40, 10));
                 button(p, c, 272, bottom - 65, 90, t("Back"), false)
             }
             if start + per < len {
-                hits.push(Hit(Next, 370, bottom - 65, 90, 40));
+                hits.push(Hit(Next, 370, bottom - 65, 90, 40, 10));
                 button(p, c, 370, bottom - 65, 90, t("Next"), false)
             }
         }
-        Dialog::Memory | Dialog::Apps | Dialog::Gpus(_) | Dialog::Languages | Dialog::Main | Dialog::Project | Dialog::ProjectConfirm(..) | Dialog::MonitorConfirm(..) => (),
+        Dialog::Memory | Dialog::Power | Dialog::Apps | Dialog::Gpus(_) | Dialog::Languages | Dialog::Main | Dialog::Project | Dialog::ProjectConfirm(..) | Dialog::MonitorConfirm(..) => (),
     }
     if !app.warning.is_empty() {
         p.text_fit(
@@ -491,7 +498,7 @@ fn toolbar(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     p.round(400, 38, 19, 14, 3, icon);
     p.round(402, 40, 15, 10, 1, c.button);
     p.text_fit(456, 42, app.ui.tr("Project"), 14, true, c.text, 1, 72);
-    hits.push(Hit(Action::Project, 382, 21, 118, 42));
+    hits.push(Hit(Action::Project, 382, 21, 118, 42, 11));
     p.round(512, 21, 46, 42, 11, c.button);
     if app.ui.light {
         p.dot(535, 42, 11, icon);
@@ -525,8 +532,8 @@ fn toolbar(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
     );
     ui::flag(p, app.ui.lang, 586, 33);
     chevron(p, c, 633, 42);
-    hits.push(Hit(Action::Theme, 512, 21, 46, 42));
-    hits.push(Hit(Action::Language, 570, 21, 82, 42));
+    hits.push(Hit(Action::Theme, 512, 21, 46, 42, 11));
+    hits.push(Hit(Action::Language, 570, 21, 82, 42, 11));
     if app.hover == Some(Action::Theme) || app.focus == Some(Action::Theme) {
         let hint = app.ui.tr(if app.ui.light {
             "Dark theme"
@@ -572,7 +579,7 @@ fn language_menu(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             p.line(618, y + 22, 622, y + 26, c.accent);
             p.line(622, y + 26, 630, y + 17, c.accent)
         }
-        hits.push(Hit(Action::Choose(i), 394, y, 250, 44));
+        hits.push(Hit(Action::Choose(i), 394, y, 250, 44, 9));
     }
 }
 fn main() -> Result<(), Failure> {
@@ -618,6 +625,8 @@ fn main() -> Result<(), Failure> {
                 Some("project") => app.activate(Action::Project),
                 Some("picker") => (),
                 Some("memory") => app.activate(Action::Memory),
+                Some("power") => app.activate(Action::Power),
+                Some("save-hover") => app.hover = Some(Action::Save),
                 Some("apps" | "gpus" | "running") => {
                     app.activate(Action::Memory);
                     app.activate(Action::Apps);

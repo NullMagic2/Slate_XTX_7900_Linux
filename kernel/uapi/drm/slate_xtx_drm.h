@@ -24,6 +24,8 @@
 #define SLATE_XTX_RESERVE_OP_REGISTER_DESKTOP 2
 /* Set the reserved VRAM minimum to bytes, at least 512 MiB (CAP_SYS_ADMIN). */
 #define SLATE_XTX_RESERVE_OP_SET_RESERVED_VRAM 3
+/* Set a per-file power plan while this DRM fd stays open (0=clear, 1=saver, 2=balanced, 3=gaming, 4=compute). */
+#define SLATE_XTX_RESERVE_OP_SET_APP_POWER 4
 
 /*
  * A reservation belongs to the process (thread group) and ends when its last file

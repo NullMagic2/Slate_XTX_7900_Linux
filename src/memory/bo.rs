@@ -282,6 +282,8 @@ pub struct BoRecord {
     pub restore_in_owner: bool,
     /// Kept in the scanout window of the kernel floor while it is pinned for display.
     pub scanout: bool,
+    /// KFD exact-domain buffer: never silently spills to GTT on allocation or cannibalises same-client KFD VRAM.
+    pub kfd_exact: bool,
     /// The dmem cgroup charge of the VRAM backing; it travels with the VRAM chain.
     pub dmem: Option<crate::reserve::ledger::DmemCharge>,
 }

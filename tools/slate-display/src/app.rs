@@ -1,10 +1,13 @@
 use crate::{DEFAULTS, Failure, LIMITS, Settings, model::*};
-use serde_json::json;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Action {
     Memory,
+    Power,
+    DynamicPower,
+    PowerCap,
+    AppPower(usize),
     Apps,
     Filter(usize),
     Search,
@@ -35,6 +38,7 @@ pub enum Action {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Dialog {
     Memory,
+    Power,
     Apps,
     Gpus(usize),
     Project,
@@ -53,6 +57,7 @@ pub struct App {
     pub layout: crate::project::Layout,
     pub ui: crate::ui::Preferences,
     pub memory: crate::memory::Memory,
+    pub power: crate::power::Power,
     bridge: Bridge,
     pub displays: Vec<Device>,
     pub selected: usize,
@@ -84,6 +89,7 @@ impl App {
             layout: Default::default(),
             ui: crate::ui::Preferences::load(),
             memory: Default::default(),
+            power: Default::default(),
             bridge: Bridge::open()?,
             displays: vec![],
             selected: 0,
@@ -230,8 +236,21 @@ impl App {
             match self.bridge.current(&device.id) {
                 Ok(s) => {
                     if let Ok(data) = self.bridge.request(json!({"op":"icc","id":device.id})) {
-                        self.icc =
-                            serde_json::from_value(data["items"].clone()).unwrap_or_default();
+                        self.icc = data["items"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|it| {
+                                        let pair = it.as_array()?;
+                                        Some((
+                                            pair.first()?.as_str()?.to_owned(),
+                                            pair.get(1)?.as_str()?.to_owned(),
+                                        ))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         self.icc_index = self
                             .icc
                             .iter()
@@ -291,13 +310,30 @@ impl App {
             None
         }
     }
-    fn route(&mut self, id: String, gpu: String) -> Result<(), Failure> {
+    fn route(&mut self, id: String, gpu: String, power: String, stay_open: bool) -> Result<(), Failure> {
         self.memory.list = self.bridge.request(json!({
-            "op":"route", "app":id, "gpu":gpu,
+            "op":"route", "app":id, "gpu":gpu, "power":power,
             "running": self.memory.filter == 1, "file": self.memory.file,
         }))?;
-        self.show(Dialog::Apps);
-        self.note = if gpu.is_empty() { "GPU assignment removed" } else { "Takes effect on next launch" }.into();
+        let cleared = gpu.is_empty() && power.is_empty();
+        if stay_open {
+            if let Some(new_idx) = self.memory.list["apps"]
+                .as_array()
+                .and_then(|apps| apps.iter().position(|v| v["id"].as_str() == Some(&id)))
+            {
+                self.dialog = Dialog::Gpus(new_idx);
+            } else {
+                self.show(Dialog::Apps);
+            }
+        } else {
+            self.show(Dialog::Apps);
+        }
+        self.note = if cleared {
+            "Application assignment removed"
+        } else {
+            "Takes effect on next launch"
+        }
+        .into();
         Ok(())
     }
     pub fn poll_memory(&mut self) -> bool {
@@ -321,9 +357,26 @@ impl App {
             }
             return true;
         }
-        let Some(child) = self.memory.pending.as_mut() else { return false };
+        let mut changed = false;
+        if let Some(child) = self.power.pending.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) if status.success() => {
+                    self.power = crate::power::Power::read();
+                    self.show(Dialog::Main);
+                    self.note = "Power settings saved".into();
+                    changed = true;
+                }
+                _ => {
+                    self.power.pending = None;
+                    self.warning = "Could not apply power settings".into();
+                    changed = true;
+                }
+            }
+        }
+        let Some(child) = self.memory.pending.as_mut() else { return changed };
         match child.try_wait() {
-            Ok(None) => return false,
+            Ok(None) => return changed,
             Ok(Some(status)) if status.success() => {
                 self.memory = crate::memory::Memory::read();
                 self.show(Dialog::Main);
@@ -337,7 +390,7 @@ impl App {
         true
     }
     pub fn activate(&mut self, a: Action) {
-        if self.memory.pending.is_some() || self.memory.picker.is_some() { return; }
+        if self.memory.pending.is_some() || self.memory.picker.is_some() || self.power.pending.is_some() { return; }
         self.warning.clear();
         self.note.clear();
         if let Err(e) = self.handle(a) {
@@ -351,6 +404,25 @@ impl App {
                 self.memory = crate::memory::Memory::read();
                 self.show(Dialog::Memory);
             }
+            (Dialog::Main, Power) => {
+                self.power = crate::power::Power::read();
+                self.show(Dialog::Power);
+            }
+            (Dialog::Power, DynamicPower) if self.power.supported => {
+                self.power.toggle_dynamic();
+            }
+            (Dialog::Power, Choose(i)) if self.power.supported => {
+                self.power.select_plan(i);
+            }
+            (Dialog::Power, Reset) if self.power.supported => {
+                self.power.reset_defaults();
+            }
+            (Dialog::Power, Commit) => {
+                if !self.power.apply()? {
+                    self.show(Dialog::Main);
+                    self.note = "These settings are already active".into();
+                }
+            }
             (Dialog::Memory, Coordination) if self.memory.available => {
                 self.memory.shared = !self.memory.shared;
                 self.memory.steps = if self.memory.shared {8} else {4};
@@ -359,7 +431,12 @@ impl App {
                 self.memory.shared = self.memory.available;
                 self.memory.steps = if self.memory.shared {8} else {4};
             }
-            (Dialog::Memory, Commit) => self.memory.apply()?,
+            (Dialog::Memory, Commit) => {
+                if !self.memory.apply()? {
+                    self.show(Dialog::Main);
+                    self.note = "These settings are already active".into();
+                }
+            }
             (Dialog::Memory, Apps) | (Dialog::Apps, Filter(_)) => {
                 let filter = if let Filter(i) = a { i } else { 0 };
                 self.memory.list = self.bridge.request(json!({"op":"apps","running":filter == 1}))?;
@@ -384,7 +461,7 @@ impl App {
             (Dialog::Apps, Remove(i)) => {
                 let rows = self.memory.rows(self.dialog);
                 let id = &rows.get(i).ok_or("Application unavailable")?["id"];
-                self.route(id.as_str().ok_or("Application unavailable")?.to_owned(), String::new())?;
+                self.route(id.as_str().ok_or("Application unavailable")?.to_owned(), String::new(), String::new(), false)?;
             }
             (Dialog::Apps, Choose(i)) => {
                 let rows = self.memory.rows(self.dialog);
@@ -395,11 +472,25 @@ impl App {
             }
             (Dialog::Gpus(index), Choose(i)) => {
                 let rows = self.memory.rows(self.dialog);
-                let gpu = rows.get(i).ok_or("GPU unavailable")?["id"].as_str().unwrap_or_default();
-                let id = self.memory.list["apps"][index]["id"].as_str().ok_or("Application unavailable")?;
-                self.route(id.to_owned(),gpu.to_owned())?;
+                let gpu = rows.get(i).ok_or("GPU unavailable")?["id"].as_str().unwrap_or_default().to_owned();
+                let item = &self.memory.list["apps"][index];
+                let id = item["id"].as_str().ok_or("Application unavailable")?.to_owned();
+                let power = item["power"].as_str().unwrap_or_default().to_owned();
+                self.route(id, gpu, power, true)?;
             }
-            (Dialog::Gpus(_), Cancel) => self.show(Dialog::Apps),
+            (Dialog::Gpus(index), AppPower(i)) => {
+                let power = crate::memory::APP_POWER_PLANS
+                    .get(i)
+                    .ok_or("Power profile unavailable")?
+                    .0
+                    .to_owned();
+                let item = &self.memory.list["apps"][index];
+                let id = item["id"].as_str().ok_or("Application unavailable")?.to_owned();
+                let gpu = item["gpu"].as_str().unwrap_or_default().to_owned();
+                let gpu = if gpu == "?" { String::new() } else { gpu };
+                self.route(id, gpu, power, true)?;
+            }
+            (Dialog::Gpus(_), Commit | Cancel) => self.show(Dialog::Apps),
             (Dialog::Apps, Cancel) => self.show(Dialog::Memory),
             (Dialog::Main, Project) | (Dialog::Project, Detect) => self.project_menu()?,
             (Dialog::Project, Choose(i)) if self.layout.available(i) => {
@@ -593,6 +684,7 @@ impl App {
                 self.active_profile = None;
             }
             Action::Reserve => self.memory.steps = value.clamp(1, 16),
+            Action::PowerCap => self.power.set_cap(value),
             Action::Split => self.split = value.clamp(30, 424),
             _ => return,
         }
@@ -606,6 +698,11 @@ impl App {
                 self.change(a, lo + ((x - 568) * (hi - lo) + 184) / 368)
             }
             Some(a @ Action::Reserve) => self.change(a, 1 + (x - 187 + 20) / 41),
+            Some(a @ Action::PowerCap) => {
+                let lo = self.power.cap_min_w;
+                let span = (self.power.cap_max_w - lo).max(1);
+                self.change(a, lo + ((x - 187) * span + 307) / 615)
+            }
             Some(a @ Action::Split) => self.change(a, x - 50),
             _ => (),
         }
@@ -614,6 +711,7 @@ impl App {
         match a {
             Action::Slider(i) => self.change(a, self.values[i] + delta),
             Action::Reserve => self.change(a, self.memory.steps + delta),
+            Action::PowerCap => self.change(a, self.power.cap_w + delta * 5),
             Action::Split => self.change(a, self.split + delta * 5),
             _ => (),
         }

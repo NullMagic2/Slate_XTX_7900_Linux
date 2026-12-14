@@ -89,6 +89,8 @@ static void swap(struct drm_crtc *crtc, struct slate_dm_crtc_state *new_base) {
     struct slate_dm device={true,false}, *dm=&device;
     unsigned long failed=0;
     bool committed=true;
+    bool modeset_needed=false;
+    (void)modeset_needed;
     crtc->state=new_base;
     phase=0;
 """ + off + r"""

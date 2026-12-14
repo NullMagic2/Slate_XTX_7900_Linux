@@ -30,7 +30,7 @@ use crate::uapi::file::FileId;
 const HUGE_PAGE_BYTES: u64 = (TABLE_ENTRIES as u64) << GPU_PAGE_SHIFT;
 
 /// Entries computed and written per batch.
-const PTE_BATCH: usize = 16;
+const PTE_BATCH: usize = 32;
 
 /// The GEM_VA operations (AMDGPU_VA_OP_*).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,6 +366,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         Ok(table_page)
     }
 
+    #[inline(never)]
     fn fill_split_table<B: MemoryBridge>(&mut self, bridge: &mut B, file: FileId, table: u64, base: u64) -> Result<()> {
         let last = base + TABLE_ENTRIES as u64 - 1;
         let mut entries = [0u64; PTE_BATCH];

@@ -43,6 +43,18 @@ pub struct GfxIbSnapshot {
     pub me_headers: [u32; 8],
 }
 
+impl GfxIbSnapshot {
+    /// True when the active PFP or ME packet header is a non-zero PM4 Type 0 or
+    /// Type 1 word (bits [31:30] < 2). Valid GFX11 command streams contain only
+    /// Packet 3 (0b11) and Packet 2 (0b10) headers; Type 1 words can wedge PFP
+    /// until job_timeout without raising SRC_CP_BAD_OPCODE.
+    pub const fn has_invalid_pm4_header(&self) -> bool {
+        let pfp = self.pfp_headers[0];
+        let me = self.me_headers[0];
+        (pfp != 0 && (pfp >> 30) < 2) || (me != 0 && (me >> 30) < 2)
+    }
+}
+
 /// Caller holds the device lock and a GFXOFF request across indexed reads.
 fn with_gfx_queue<H: Hardware, T>(
     hw: &mut H,

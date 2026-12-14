@@ -877,10 +877,12 @@ impl Scheduler {
         // Keep the job reachable for retry or cancellation on ring errors.
         let slot = self.entities[entity].queue[self.entities[entity].head] as usize;
 
-        // Only a still-running producer on this ring needs a hardware pipeline wait;
-        // foreign or cross-ring dependencies already completed before run_one.
+        // Cross-ring (SDMA, compute, video) and foreign fences completed before
+        // run_one still require a pipeline/cache acquire on this ring, and any
+        // still-running producer on this ring needs a hardware pipeline wait.
         let pipelined_input = self.pipelined_input(slot, ring_id);
-        self.jobs[slot].desc.explicit_sync = pipelined_input.is_some();
+        self.jobs[slot].desc.explicit_sync |=
+            pipelined_input.is_some() || self.jobs[slot].deps.iter().any(Option::is_some);
         let mut desc = self.jobs[slot].desc;
 
         if let Some(vm) = self.jobs[slot].vm {
@@ -1227,6 +1229,85 @@ impl Scheduler {
         s.set_resetting(ring, true);
         if let Some(queue) = s.ring_mut(ring) {
             queue.ready = false;
+        }
+    }
+
+    fn entity_quarantined(&self, entity: usize) -> bool {
+        let state = &self.entities[entity];
+        if !state.in_use {
+            return false;
+        }
+        let eligible = state.ring.map_or(state.rings, |r| 1u32 << r);
+        (eligible & !self.quarantined) == 0
+    }
+
+    fn dep_on_quarantined(&self, dep: &Dependency) -> bool {
+        match dep {
+            Dependency::Job(f) | Dependency::Scheduled(f) => {
+                !self.is_signaled(f)
+                    && Self::fence_entity(f).is_some_and(|producer| {
+                        self.entity_quarantined(producer)
+                            || self.jobs.iter().any(|j| {
+                                j.in_use
+                                    && j.entity as usize == producer
+                                    && j.seq <= f.seqno()
+                                    && j.hw.is_some_and(|(r, _)| self.quarantined(r))
+                            })
+                    })
+            }
+            Dependency::Foreign { fence, .. } | Dependency::Reservation { fence, .. } => {
+                let handle = fence.handle();
+                self.jobs.iter().any(|j| {
+                    j.in_use
+                        && j.fence.as_ref().is_some_and(|jf| jf.handle() == handle)
+                        && (self.entity_quarantined(j.entity as usize)
+                            || j.hw.is_some_and(|(r, _)| self.quarantined(r)))
+                })
+            }
+        }
+    }
+
+    /// Fails queued unrun jobs on idle entities (no in-flight hardware jobs on
+    /// their timeline) that are bound exclusively to quarantined rings or blocked
+    /// behind an unsignaled dependency on a quarantined ring. Entities with an
+    /// older hardware job still in flight keep their timeline untouched so their
+    /// reservation sequence never advances past live DMA.
+    pub fn fail_quarantined_queued<B: ObjectBridge>(
+        &mut self,
+        bridge: &mut B,
+        done: &mut dyn FnMut(Finished),
+    ) {
+        if self.quarantined == 0 {
+            return;
+        }
+        loop {
+            let mut progressed = false;
+            for entity in 0..MAX_ENTITIES {
+                if !self.entities[entity].in_use || self.entities[entity].len == 0 || self.has_running(entity) {
+                    continue;
+                }
+                let ring_dead = self.entity_quarantined(entity);
+                let dep_dead = !ring_dead && {
+                    let state = &self.entities[entity];
+                    (0..state.len).any(|offset| {
+                        let slot = state.queue[(state.head + offset) % ENTITY_JOBS] as usize;
+                        self.jobs[slot].deps.iter().flatten().any(|dep| self.dep_on_quarantined(dep))
+                    })
+                };
+                if ring_dead || dep_dead {
+                    if ring_dead && entity >= KERNEL_ENTITIES {
+                        self.entities[entity].error = Some(Error::Io);
+                    }
+                    while self.entities[entity].len > 0 {
+                        let slot = self.dequeue(entity);
+                        self.finish_one(bridge, slot, Some(Error::Io), done);
+                    }
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
         }
     }
 

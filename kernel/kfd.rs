@@ -1430,7 +1430,13 @@ fn pin_mmio(drm: u64, pdev: u64) -> Result<Pinned> {
 /// back to the bridge. Returns the buffer and the handle.
 fn adopt_pinned(bound: &Bound, pinned: Pinned) -> Result<(BoId, u32)> {
     let adopted = with_memory(bound.index, |state| {
-        state.manager.import(&mut state.bridge, pinned.gem, pinned.pages, pinned.size)
+        state.manager.import_with_flags(
+            &mut state.bridge,
+            pinned.gem,
+            pinned.pages,
+            pinned.size,
+            slate_xtx::memory::bo::create::PREEMPTIBLE,
+        )
     });
     let id = match adopted {
         Some(Ok(id)) => id,

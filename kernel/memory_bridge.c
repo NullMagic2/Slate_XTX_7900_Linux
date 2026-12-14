@@ -1236,8 +1236,11 @@ static u32 slate_kfd_hmm_first_run(u32 device_index, const unsigned long *pfns, 
 }
 #endif
 
-/* HMM_RANGE_DEFAULT_TIMEOUT: how long a fault retries while invalidations race it. */
-#define SLATE_KFD_HMM_TIMEOUT_MS 1000
+/* Per-chunk HMM fault timeout and 64 MiB chunk size so multi-tens-of-GiB MADV_HUGEPAGE
+ * arenas yield smoothly without 1-second -EBUSY aborts or mmap_lock stalls. */
+#define SLATE_KFD_HMM_TIMEOUT_MS 10000
+#define SLATE_KFD_HMM_CHUNK_PAGES 16384ULL
+#define SLATE_KFD_HMM_MAX_RETRIES 16
 
 /*
  * Faults the range in through HMM (amdgpu_hmm_range_get_pages) without pinning, with
@@ -1251,7 +1254,6 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
 #ifdef CONFIG_HMM_MIRROR
     struct drm_device *device = (struct drm_device *)(uintptr_t)drm;
     struct mmu_interval_notifier *mni = slate_xtx_kfd_svm_mni(notifier);
-    unsigned long deadline = jiffies + msecs_to_jiffies(SLATE_KFD_HMM_TIMEOUT_MS);
     struct hmm_range range = { 0 };
     struct slate_xtx_pages *pages = NULL;
     struct slate_xtx_ugem *bo = NULL;
@@ -1264,6 +1266,7 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
     u64 device_pages = 0, first = 0, index;
     u32 slot = 0, page_slot;
     u64 i;
+    int tries;
     int error;
 
     memset(out, 0, sizeof(*out));
@@ -1280,11 +1283,12 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
         goto out;
 
     range.notifier = mni;
-    range.start = user;
-    range.end = user + size;
-    range.hmm_pfns = pfns;
     range.dev_private_owner = slate_xtx_kfd_pgmap_owner(device_index);
-    do {
+    error = -EBUSY;
+    for (tries = 0; tries < SLATE_KFD_HMM_MAX_RETRIES; tries++) {
+        unsigned long seq;
+        u64 offset;
+
         mmap_read_lock(mm);
         /* A VMA without write access is faulted and mapped read-only. */
         write = true;
@@ -1295,16 +1299,49 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
             if (!(vma->vm_flags & VM_WRITE))
                 write = false;
         }
-        range.default_flags = HMM_PFN_REQ_FAULT | (write ? HMM_PFN_REQ_WRITE : 0);
-        range.notifier_seq = mmu_interval_read_begin(mni);
-        error = vma ? hmm_range_fault(&range) : -EFAULT;
+        if (!vma) {
+            mmap_read_unlock(mm);
+            error = -EFAULT;
+            break;
+        }
+        seq = mmu_interval_read_begin(mni);
         mmap_read_unlock(mm);
-    } while (error == -EBUSY && time_before(jiffies, deadline));
+
+        error = 0;
+        for (offset = 0; offset < count; offset += SLATE_KFD_HMM_CHUNK_PAGES) {
+            u64 chunk = min_t(u64, SLATE_KFD_HMM_CHUNK_PAGES, count - offset);
+            unsigned long deadline = jiffies + msecs_to_jiffies(SLATE_KFD_HMM_TIMEOUT_MS);
+
+            range.start = user + (offset << PAGE_SHIFT);
+            range.end = range.start + (chunk << PAGE_SHIFT);
+            range.hmm_pfns = pfns + offset;
+            range.default_flags = HMM_PFN_REQ_FAULT | (write ? HMM_PFN_REQ_WRITE : 0);
+            range.notifier_seq = seq;
+
+            do {
+                mmap_read_lock(mm);
+                error = hmm_range_fault(&range);
+                mmap_read_unlock(mm);
+                if (error == -EBUSY && mmu_interval_check_retry(mni, seq))
+                    break;
+            } while (error == -EBUSY && time_before(jiffies, deadline));
+
+            if (error)
+                break;
+            cond_resched();
+        }
+        if (error == -EBUSY) {
+            cond_resched();
+            continue;
+        }
+        if (!error) {
+            out->seq = seq;
+            out->writable = write;
+        }
+        break;
+    }
     if (error)
         goto out;
-
-    out->seq = range.notifier_seq;
-    out->writable = write;
 
     /* The device's own pages: one run of one buffer, or the range is mixed. */
     for (i = 0; i < count; i++) {

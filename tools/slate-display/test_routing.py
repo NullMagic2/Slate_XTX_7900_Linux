@@ -36,6 +36,7 @@ class TestRouting(unittest.TestCase):
                                      env=[f"DRI_PRIME=pci-0000_{slot}_00_0"]))
         for obj, attr, value in [(routing, "applications", self.apps), (routing, "gpus", self.targets),
                                  (routing.GLib, "get_user_data_dir", str(self.root / "user")),
+                                 (routing.GLib, "get_user_config_dir", str(self.root / "config")),
                                  (routing.GLib, "get_system_data_dirs", [str(self.root / "system")])]:
             ctx = patch.object(obj, attr, return_value=value)
             ctx.start()
@@ -90,6 +91,29 @@ class TestRouting(unittest.TestCase):
         new = routing.override(DATA.replace(b"/usr/bin/true", b"/usr/bin/flatpak run app.name"),
                                self.targets[1], False)
         self.assertIn(b"flatpak run --env=DRI_PRIME=pci-0000_11_00_0 app.name", new)
+        powered = routing.override(DATA.replace(b"/usr/bin/true", b"/usr/bin/flatpak run app.name"),
+                                   self.targets[0], False, "gaming")
+        self.assertIn(b"/usr/bin/slate-xtx-ctl run --power gaming -- /usr/bin/flatpak run --env=DRI_PRIME=pci-0000_03_00_0 app.name", powered)
+
+    def test_power_profile_with_or_without_gpu(self):
+        # Power profile only (GPU left Automatic).
+        res = routing.request(dict(op="route", app=APP, gpu="", power="power-saver"))["apps"][0]
+        self.assertEqual((res["gpu"], res["power"]), ("", "power-saver"))
+        self.assertIn("/usr/bin/slate-xtx-ctl run --power power-saver -- /usr/bin/true", self.local.read_text())
+
+        # Combined GPU + Gaming power profile in the same window.
+        res = routing.request(dict(op="route", app=APP, gpu=self.targets[0]["id"], power="gaming"))["apps"][0]
+        self.assertEqual((res["gpu"], res["power"]), (self.targets[0]["id"], "gaming"))
+        text = self.local.read_text()
+        self.assertIn("DRI_PRIME=pci-0000_03_00_0", text)
+        self.assertIn("/usr/bin/slate-xtx-ctl run --power gaming -- /usr/bin/true", text)
+        table = (self.root / "config/slate-display/gpu-assignments.json").read_text()
+        self.assertIn('"gaming"', table)
+
+        # Clearing both removes the override file cleanly.
+        res = routing.request(dict(op="route", app=APP, gpu="", power=""))["apps"][0]
+        self.assertEqual((res["gpu"], res["power"]), ("", ""))
+        self.assertFalse(self.local.exists())
 
     def test_app_scope_and_executable(self):
         proc = self.root / "proc"
@@ -167,4 +191,11 @@ class TestGPUs(unittest.TestCase):
             with patch.object(routing.subprocess, "check_output", side_effect=FileNotFoundError):
                 devices = routing.gpus(root, root / "dev")
             self.assertEqual(len(devices), 2)
-            self.assertEqual(devices[1]["env"], ["DRI_PRIME=pci-0000_01_00_0"])
+            self.assertEqual(
+                devices[1]["env"],
+                [
+                    "DRI_PRIME=pci-0000_01_00_0",
+                    "MESA_VK_DEVICE_SELECT=8086:1234!",
+                    "SLATE_XTX_FORCE_GPU=0000:01:00.0",
+                ],
+            )

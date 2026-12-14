@@ -233,6 +233,7 @@ pub(crate) fn capture_gfx_headers(index: usize, bridge: &mut KernelProbe, device
         capture
     })
     .and_then(|capture| capture);
+    crate::power::poll(index, device);
     match result {
         Ok(s) => {
             device.recovery.coredump.gfx_headers = Some(s);

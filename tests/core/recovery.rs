@@ -2666,3 +2666,125 @@ fn last_resort_kill_targets_only_runaway_or_unrecoverable_non_desktop_processes(
     assert_eq!(rig.ops.killed_pids, [4242, 9001]);
     assert_eq!(rig.recovery.killed_processes, 2);
 }
+
+#[test]
+fn malformed_type1_pm4_header_on_gfx_timeout_uses_direct_reset_and_blocks_context() {
+    use slate_xtx::recovery::coredump::GfxIbSnapshot;
+    use slate_xtx::regs::gc_11_0_0 as gc;
+    use slate_xtx::submit::sched::VmBinding;
+
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (app, app_ctx, guilty) = rig.alloc_user_context(75059, HW_IP_GFX);
+    let (desktop, desktop_ctx, shell) = rig.alloc_user_context(1000, HW_IP_GFX);
+
+    let desc = JobDesc::direct(IbRef { gpu_address: VRAM_BASE + 0x4000, length_dw: 56, flags: 0 });
+    let vm = VmBinding { vm_id: 75059, pd_address: VRAM_BASE + 0x8000, generation: 1 };
+    rig.sched.push(&mut rig.objects, guilty, &desc, Some(vm), &mut [], 0).unwrap();
+    let shell_vm = VmBinding { vm_id: 1000, pd_address: VRAM_BASE + 0xc000, generation: 1 };
+    rig.sched.push(&mut rig.objects, shell, &desc, Some(shell_vm), &mut [], 0).unwrap();
+    rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 100).unwrap();
+    let job = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+
+    // Type 1 PM4 word (0x7c8fc000) wedges PFP without firing SRC_CP_BAD_OPCODE (job.guilty == false),
+    // and firmware MES OP_RESET would stall if called.
+    rig.hw.stall_mes_reset_at = Some(rig.submit.mes_ring.vram_offset);
+    rig.hw.write(gc::CP_GFX_HQD_ACTIVE, 1).unwrap();
+    rig.hw.write(gc::GRBM_GFX_INDEX, 0xe000_0000).unwrap();
+    rig.hw.scratch_replies = [0xBEEF_CAFE].into();
+    let mqd = rig.hw.reserve_vram(4096, 4096).unwrap();
+    rig.submit.gfx[0].mqd_vram = mqd;
+    rig.submit.gfx[0].mqd_gpu_addr = VRAM_BASE + mqd;
+
+    let snapshot = GfxIbSnapshot {
+        base: 0x8001_0006_a000,
+        raw_size: 0,
+        pfp_headers: [0x7c8fc000, 0xc0023f00, 0xc0023f00, 0xc0009000, 0, 0, 0, 0],
+        me_headers: [0x7c8fc000, 0xc0023f00, 0xc00f1000, 0xc0023f00, 0, 0, 0, 0],
+    };
+    assert!(snapshot.has_invalid_pm4_header());
+    rig.recovery.coredump.gfx_headers = Some(snapshot);
+
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout {
+            ring: RING_GFX0,
+            slot: job.slot,
+            hw_seq: job.hw_seq,
+            entity: guilty,
+            is_kernel: false,
+        },
+        &mut |_| {},
+    );
+    assert_eq!(outcome, Ok(ResetOutcome::QueueReset { ring: Some(RING_GFX0), reemitted: 1 }));
+    assert!(!rig.sched.quarantined(RING_GFX0));
+    assert_eq!(rig.contexts.check_submit(app, app_ctx), Err(Error::Canceled));
+    assert_eq!(rig.contexts.check_submit(desktop, desktop_ctx), Ok(()));
+}
+
+#[test]
+fn quarantined_ring_fails_unrun_and_dependent_idle_entities_without_advancing_inflight() {
+    use slate_xtx::submit::sched::Dependency;
+
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_, _, gfx_stuck) = rig.alloc_user_context(50, HW_IP_GFX);
+    let (_, _, gfx_second) = rig.alloc_user_context(51, HW_IP_GFX);
+    let (_, _, gfx_idle_queued) = rig.alloc_user_context(52, HW_IP_GFX);
+    let (_, _, compute_waiter) = rig.alloc_user_context(53, HW_IP_COMPUTE);
+
+    // Fill both hardware slots on RING_GFX0 so subsequent jobs stay queued.
+    let desc = JobDesc::direct(IbRef { gpu_address: VRAM_BASE + 0x4000, length_dw: 4, flags: 0 });
+    let inflight1 = rig.sched.push(&mut rig.objects, gfx_stuck, &desc, None, &mut [], 0).unwrap();
+    let inflight2 = rig.sched.push(&mut rig.objects, gfx_second, &desc, None, &mut [], 0).unwrap();
+    rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 1_000).unwrap();
+
+    // Queue a job on an idle GFX entity and a cross-ring Compute job waiting on inflight1.
+    let unrun_gfx = rig.sched.push(&mut rig.objects, gfx_idle_queued, &desc, None, &mut [], 0).unwrap();
+    let mut deps = [Some(Dependency::Job(inflight1))];
+    let unrun_compute = rig.sched.push(&mut rig.objects, compute_waiter, &desc, None, &mut deps, 0).unwrap();
+
+    // Force RING_GFX0 quarantine (unacknowledged MES reset).
+    rig.hw.stall_mes_reset_at = Some(rig.submit.mes_ring.vram_offset);
+    let head = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+    let mut finished = Vec::new();
+    let result = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout {
+            ring: RING_GFX0,
+            slot: head.slot,
+            hw_seq: head.hw_seq,
+            entity: head.entity,
+            is_kernel: false,
+        },
+        &mut |done| finished.push((done.fence, done.error)),
+    );
+    assert_eq!(result, Err(Error::TimedOut));
+    assert!(rig.sched.quarantined(RING_GFX0));
+
+    // In-flight hardware jobs on RING_GFX0 must stay unsignaled so DMA buffers stay pinned.
+    assert!(!rig.sched.is_signaled(&inflight1));
+    assert!(!rig.sched.is_signaled(&inflight2));
+
+    // Both idle entities' unrun jobs fail immediately with Error::Io, waking fence waiters.
+    assert!(rig.sched.is_signaled(&unrun_gfx));
+    assert!(rig.sched.is_signaled(&unrun_compute));
+    assert!(finished.contains(&(unrun_gfx, Some(Error::Io))));
+    assert!(finished.contains(&(unrun_compute, Some(Error::Io))));
+
+    // The healthy Compute entity still accepts independent compute work.
+    let fresh_compute = rig.sched.push(&mut rig.objects, compute_waiter, &desc, None, &mut [], 0).unwrap();
+    assert!(!rig.sched.is_signaled(&fresh_compute));
+}

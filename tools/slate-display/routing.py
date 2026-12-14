@@ -1,6 +1,7 @@
 """Opt-in desktop launcher overrides. Never change the session environment."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,8 @@ from gi.repository import Gio, GLib, GioUnix
 
 MARK = b"# Slate-GPU-v1 "
 BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+OOM_WRAPPER = "/usr/bin/choom -n 500 " if os.access("/usr/bin/choom", os.X_OK) else ""
+POWER_PLANS = ("", "power-saver", "balanced", "gaming", "compute")
 
 
 def gpus(drm=Path("/sys/class/drm"), dev=Path("/dev/dri")):
@@ -63,6 +66,12 @@ def gpus(drm=Path("/sys/class/drm"), dev=Path("/dev/dri")):
                    "__VK_LAYER_NV_optimus=NVIDIA_only"]
         else:
             env = ["DRI_PRIME=pci-" + addr.replace(":", "_").replace(".", "_")]
+            parts = model.split()
+            if len(parts) == 2 and all(p.startswith("0x") and len(p) > 2 for p in parts):
+                vid = parts[0][2:].lower()
+                did = parts[1][2:].lower()
+                env.append(f"MESA_VK_DEVICE_SELECT={vid}:{did}!")
+            env.append(f"SLATE_XTX_FORCE_GPU={addr}")
         result.append(dict(id=addr, name=names.get(addr) or f"{driver} {model}", env=env))
     return result
 
@@ -78,24 +87,45 @@ def applications():
         yield key, app.get_display_name(), Path(app.get_filename())
 
 
-def original(data):
+def parse_tag(raw):
+    text = raw.decode()
+    if "@" in text:
+        gpu_part, power = text.split("@", 1)
+        if (gpu_part == "-" or BDF.fullmatch(gpu_part)) and power in POWER_PLANS and power:
+            return ("" if gpu_part == "-" else gpu_part), power
+        return None
+    if BDF.fullmatch(text):
+        return text, ""
+    return None
+
+
+def original_entry(data):
     if not data.startswith(MARK):
-        return "", data
+        return "", "", data
     try:
         header, body = data[len(MARK):].split(b"\n", 1)
-        addr, checksum, backup = header.split(b" ")
-        if (BDF.fullmatch(addr.decode()) and
-                hashlib.sha256(addr + backup + body).hexdigest().encode() == checksum):
-            return addr.decode(), None if backup == b"-" else base64.b64decode(backup, validate=True)
+        tag, checksum, backup = header.split(b" ")
+        parsed = parse_tag(tag)
+        if parsed and hashlib.sha256(tag + backup + body).hexdigest().encode() == checksum:
+            saved = None if backup == b"-" else base64.b64decode(backup, validate=True)
+            return parsed[0], parsed[1], saved
     except ValueError:
         pass
     raise ValueError("The launcher changed outside Slate. Check the local file.")
 
 
-def override(data, gpu, local):
+def original(data):
+    gpu, _, saved = original_entry(data)
+    return gpu, saved
+
+
+def override(data, gpu, local, power=""):
+    if power not in POWER_PLANS or (not gpu and not power):
+        raise ValueError("Invalid GPU or power selection.")
     body = []
     group = False
     found = False
+    env_items = list(gpu["env"]) if gpu else []
     for line in data.decode().splitlines(keepends=True):
         if line.strip().startswith("["):
             group = line.strip() == "[Desktop Entry]" or line.strip().startswith("[Desktop Action ")
@@ -106,10 +136,15 @@ def override(data, gpu, local):
                 command = command.lstrip()
                 flatpak = re.match(r"((?:/usr/bin/)?flatpak\s+run\s+)", command)
                 if flatpak:
-                    args = " ".join("--env=" + item for item in gpu["env"])
-                    command = flatpak[1] + args + " " + command[flatpak.end():]
+                    args = " ".join("--env=" + item for item in env_items)
+                    command = flatpak[1] + (args + " " if args else "") + command[flatpak.end():]
+                    if power:
+                        command = f"/usr/bin/slate-xtx-ctl run --power {power} -- " + command
+                elif power:
+                    prefix = ("/usr/bin/env " + " ".join(env_items) + " ") if env_items else ""
+                    command = OOM_WRAPPER + prefix + f"/usr/bin/slate-xtx-ctl run --power {power} -- " + command
                 else:
-                    command = "/usr/bin/env " + " ".join(gpu["env"]) + " " + command
+                    command = OOM_WRAPPER + "/usr/bin/env " + " ".join(env_items) + " " + command
                 line = "Exec=" + command
             elif key.strip() in ("DBusActivatable", "PrefersNonDefaultGPU", "X-KDE-RunOnDiscreteGpu"):
                 line = key.strip() + "=false\n"
@@ -117,22 +152,26 @@ def override(data, gpu, local):
     if not found:
         raise ValueError("Missing launcher command.")
     body = "".join(body).encode()
-    addr = gpu["id"].encode()
+    gpu_id = gpu["id"] if gpu else "-"
+    tag = (f"{gpu_id}@{power}" if power else gpu_id).encode()
     backup = base64.b64encode(data) if local else b"-"
-    checksum = hashlib.sha256(addr + backup + body).hexdigest().encode()
-    return MARK + b" ".join((addr, checksum, backup)) + b"\n" + body
+    checksum = hashlib.sha256(tag + backup + body).hexdigest().encode()
+    return MARK + b" ".join((tag, checksum, backup)) + b"\n" + body
 
 
-def assign(dest, source, gpu):
+def assign(dest, source, gpu, power=""):
+    if power not in POWER_PLANS:
+        raise ValueError("Power profile unavailable.")
     if dest.is_symlink():
         raise ValueError("This launcher is a symbolic link.")
     exists = dest.exists()
     standalone = dest.name.startswith("slate-file-") and bool(re.fullmatch(r"slate-file-[a-f0-9]{24}\.desktop", dest.name))
     data = dest.read_bytes() if exists else (source if isinstance(source, bytes) else source.read_bytes())
-    current, saved = original(data)
+    cur_gpu, cur_power, saved = original_entry(data)
+    current = bool(cur_gpu or cur_power)
     if standalone and exists and not current:
         raise ValueError("The launcher changed outside Slate. Check the local file.")
-    if not gpu:
+    if not gpu and not power:
         if not current or not exists:
             return
         if saved is None or standalone:
@@ -148,9 +187,9 @@ def assign(dest, source, gpu):
             if not system:
                 raise ValueError("Restore system default before changing GPU.")
             saved = system.read_bytes()
-            updated = override(saved, gpu, False)
+            updated = override(saved, gpu, False, power)
         else:
-            updated = override(saved, gpu, exists or standalone)
+            updated = override(saved, gpu, exists or standalone, power)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as temp:
         path = Path(temp.name)
@@ -168,6 +207,20 @@ def assign(dest, source, gpu):
             path.unlink(missing_ok=True)
 
 
+def strip_wrappers(args):
+    if args and Path(args[0]).name == "choom":
+        args = args[1:]
+        while args and args[0].startswith("-"):
+            args = args[2:] if args[0] in ("-n", "--adjust") else args[1:]
+    if args and Path(args[0]).name == "env":
+        args = args[1:]
+        while args and "=" in args[0]:
+            args = args[1:]
+    if args and Path(args[0]).name == "slate-xtx-ctl":
+        args = args[args.index("--") + 1:] if "--" in args else []
+    return args
+
+
 def running(launchers, proc=Path("/proc")):
     """Match this user's systemd app units or unambiguous executable paths.
     Never read process arguments or environment variables.
@@ -180,10 +233,7 @@ def running(launchers, proc=Path("/proc")):
             if not app:
                 continue
             _, args = GLib.shell_parse_argv(app.get_string("Exec"))
-            if Path(args[0]).name == "env":
-                args = args[1:]
-                while args and "=" in args[0]:
-                    args = args[1:]
+            args = strip_wrappers(args)
             if not args or Path(args[0]).name in {
                     "flatpak", "snap", "env", "sh", "bash", "java", "node", "python", "python3", "wine"}:
                 continue
@@ -273,31 +323,94 @@ def file_choices(path, launchers):
     return list(choices.values())
 
 
+def launcher_executable(source):
+    try:
+        if isinstance(source, bytes):
+            kf = GLib.KeyFile.new()
+            kf.load_from_data(source.decode(errors="replace"), len(source), GLib.KeyFileFlags.NONE)
+            exec_line = kf.get_string("Desktop Entry", "Exec")
+        else:
+            app = GioUnix.DesktopAppInfo.new_from_filename(str(source))
+            exec_line = app.get_string("Exec") if app else ""
+        if not exec_line:
+            return None
+        _, args = GLib.shell_parse_argv(exec_line)
+        args = strip_wrappers(args)
+        if not args or Path(args[0]).name in {
+                "flatpak", "snap", "env", "sh", "bash", "java", "node", "python", "python3", "wine"}:
+            return None
+        exe = shutil.which(args[0])
+        return str(Path(exe).resolve()) if exe else None
+    except (GLib.Error, OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def save_assignments(rows, sources):
+    try:
+        config_dir = Path(GLib.get_user_config_dir()) / "slate-display"
+        config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        apps = {row["id"]: row["gpu"] for row in rows if row["gpu"] and row["gpu"] != "?"}
+        app_power = {row["id"]: row["power"] for row in rows if row.get("power")}
+        executables = {}
+        executable_power = {}
+        for row in rows:
+            has_gpu = bool(row["gpu"] and row["gpu"] != "?")
+            has_power = bool(row.get("power"))
+            if (has_gpu or has_power) and row["id"] in sources:
+                exe = launcher_executable(sources[row["id"]])
+                if exe:
+                    if has_gpu:
+                        executables[exe] = row["gpu"]
+                        executables[Path(exe).name] = row["gpu"]
+                    if has_power:
+                        executable_power[exe] = row["power"]
+                        executable_power[Path(exe).name] = row["power"]
+        dest = config_dir / "gpu-assignments.json"
+        tmp = dest.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({
+            "apps": apps,
+            "app_power": app_power,
+            "executables": executables,
+            "executable_power": executable_power,
+        }, indent=2) + "\n")
+        os.replace(tmp, dest)
+    except OSError:
+        pass
+
+
 def request(req):
     folder = Path(GLib.get_user_data_dir()) / "applications"
     targets = gpus()
     rows = []
+    sources = {}
     changed = False
     launchers = list(applications())
     if req.get("file"):
         launchers = file_choices(Path(req["file"]), launchers)
     active = running(launchers) if req.get("running") else set()
     for key, name, source in launchers:
+        sources[key] = source
         dest = folder / key
         if req["op"] == "route" and req["app"] == key:
-            target = next((g for g in targets if g["id"] == req["gpu"]), None)
-            if target is None and req["gpu"] != "":
+            req_gpu = req.get("gpu", "")
+            req_power = req.get("power", "")
+            target = next((g for g in targets if g["id"] == req_gpu), None)
+            if target is None and req_gpu != "":
                 raise ValueError("GPU unavailable. Reopen the list.")
-            assign(dest, source, target)
+            if req_power not in POWER_PLANS:
+                raise ValueError("Power profile unavailable.")
+            assign(dest, source, target, req_power)
             changed = True
-            if target is None and not req.get("file") and key.startswith("slate-file-") and not dest.exists():
+            if target is None and not req_power and not req.get("file") and key.startswith("slate-file-") and not dest.exists():
                 continue
         try:
-            gpu = original(dest.read_bytes())[0] if dest.is_file() else ""
+            gpu, power, _ = original_entry(dest.read_bytes()) if dest.is_file() else ("", "", b"")
         except (OSError, ValueError):
-            gpu = "?"
-        rows.append(dict(id=key, name=name, gpu=gpu, running=key in active))
+            gpu, power = "?", ""
+        rows.append(dict(id=key, name=name, gpu=gpu, power=power, running=key in active))
     if req["op"] == "route" and not changed:
         raise ValueError("Application unavailable. Reopen the list.")
-    return dict(apps=sorted(rows, key=lambda a: (not a["gpu"], a["name"].casefold())),
+    if changed:
+        save_assignments(rows, sources)
+    return dict(apps=sorted(rows, key=lambda a: (not (a["gpu"] or a["power"]), a["name"].casefold())),
                 gpus=[dict(id=g["id"], name=g["name"]) for g in targets])

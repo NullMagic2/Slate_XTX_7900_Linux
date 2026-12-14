@@ -27,9 +27,9 @@ use crate::uapi::file::FileId;
 /// Bytes moved per CPU copy step; small enough for the kernel stack budget.
 const COPY_CHUNK_BYTES: usize = 1024;
 
-/// Maximum page count (2 MiB) cleared synchronously through BAR 0 for visible
-/// CPU-accessible VRAM allocations so command buffers avoid async clear races.
-const CPU_CLEAR_MAX_PAGES: u64 = 512;
+/// Maximum page count (16 MiB) cleared synchronously through BAR 0 for visible
+/// CPU-accessible VRAM allocations so command and descriptor slabs avoid async clear races.
+const CPU_CLEAR_MAX_PAGES: u64 = 4096;
 
 /// The pattern freed VRAM_WIPE_ON_RELEASE buffers are filled with (AMDGPU_POISON).
 pub const POISON: u64 = 0xd0be_d0be_d0be_d0be;
@@ -103,10 +103,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
         };
 
         if flags & create::VM_ALWAYS_VALID != 0 {
-            let record = self.record_mut(id)?;
-            record.vm_owner = Some(file);
-            if let Some(clear) = record.kernel_fence {
-                self.file_mut(file)?.vm.pending_clear = Some(clear);
+            let clear = {
+                let record = self.record_mut(id)?;
+                record.vm_owner = Some(file);
+                record.kernel_fence
+            };
+            if let Some(clear) = clear {
+                self.file_mut(file)?.vm.pending_clears.add(fences, &clear, Usage::Write)?;
             }
         }
 
@@ -247,6 +250,35 @@ impl<S: MemoryStorage> MemoryManager<S> {
         flags: u64,
         client: u16,
     ) -> Result<BoId> {
+        self.create_object_with_policy(bridge, fences, size, alignment, domains, flags, client, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_object_kfd<B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        size: u64,
+        alignment: u64,
+        domains: u32,
+        flags: u64,
+        client: u16,
+    ) -> Result<BoId> {
+        self.create_object_with_policy(bridge, fences, size, alignment, domains, flags, client, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_object_with_policy<B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        size: u64,
+        alignment: u64,
+        domains: u32,
+        flags: u64,
+        client: u16,
+        kfd_exact: bool,
+    ) -> Result<BoId> {
         self.validate_size(size, domains)?;
 
         let id = self.take_slot()?;
@@ -260,6 +292,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             record.allowed = allowed_domains(preferred, flags);
             record.flags = flags;
             record.client = client;
+            record.kfd_exact = kfd_exact;
         }
 
         self.touch(id);
@@ -308,6 +341,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let under_pressure = self.throttle.under_pressure();
         let can_spill_gtt = !record.scanout
             && !record.imported
+            && !record.kfd_exact
             && record.flags & (create::ENCRYPTED | create::VRAM_CONTIGUOUS) == 0
             && record.allowed & crate::memory::bo::DOMAIN_GTT != 0;
         let proactive_spill = under_pressure
@@ -451,7 +485,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                             self.bos[id.slot as usize].kernel_fence = Some(fence);
                             if let Some(owner) = self.bos[id.slot as usize].vm_owner {
                                 if let Ok(file) = self.file_mut(owner) {
-                                    file.vm.pending_clear = Some(fence);
+                                    let _ = file.vm.pending_clears.add_reserved(&fence, Usage::Write);
                                 }
                             }
                         }
@@ -1033,9 +1067,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         file: FileId,
     ) -> Result<()> {
         let vm = &mut self.file_mut(file)?.vm;
-        if vm.pending_clear.is_some_and(|clear| fences.is_signaled(&clear)) {
-            vm.pending_clear = None;
-        }
+        vm.pending_clears.prune(fences);
         if vm.always_valid_evicted == 0 {
             return Ok(());
         }
