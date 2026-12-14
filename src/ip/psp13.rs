@@ -115,8 +115,6 @@ const GFX_CMD_RESPONSE_MASK: u32 = 0x8000_0000;
 const GFX_CMD_STATUS_MASK: u32 = 0x0000_FFFF;
 const MBOX_TOS_FLAG_MASK: u32 = GFX_CMD_RESPONSE_MASK | GFX_CMD_STATUS_MASK;
 const GFX_CTRL_CMD_ID_DESTROY_RINGS: u32 = 0x0003_0000;
-#[cfg(not(target_os = "none"))]
-const GFX_CTRL_CMD_ID_MODE1_RST: u32 = 0x0007_0000;
 /// PSP_RING_TYPE__KM, shifted into the command field of C2PMSG_64.
 const PSP_RING_TYPE_KM: u32 = 2;
 const RING_TYPE_SHIFT: u32 = 16;
@@ -411,31 +409,6 @@ pub fn wait_for_bootloader<C: Hardware + ?Sized>(hw: &mut C) -> Result<()> {
     }
 
     Err(Error::TimedOut)
-}
-
-/// psp_v13_0_mode1_reset: fallback Mode1 trigger through C2PMSG_64 when SMU does not
-/// answer (RC09). Writes GFX_CTRL_CMD_ID_MODE1_RST and waits for the response flag.
-#[cfg(not(target_os = "none"))]
-pub fn mode1_reset<C: Hardware + ?Sized>(hw: &mut C) -> Result<()> {
-    // The sOS takes the command only when its mailbox is idle: response flag set and
-    // status bits clear (psp_v11_0_mode1_reset; psp_v13_0 leaves the hook empty).
-    wait_for(hw, MP0_SMN_C2PMSG_64, GFX_FLAG_RESPONSE, MBOX_TOS_FLAG_MASK)?;
-    let offset = hw.reg_offset(MP0_SMN_C2PMSG_64, 0)?;
-    hw.write_dword(offset, GFX_CTRL_CMD_ID_MODE1_RST)
-}
-
-/// C2PMSG_33 bit 31: the bootloader is back after a PSP Mode1 reset.
-#[cfg(not(target_os = "none"))]
-const MODE1_DONE: u32 = 0x8000_0000;
-/// The sOS needs this long to start the reset before its status can be read.
-#[cfg(not(target_os = "none"))]
-pub const PSP_MODE1_WAIT_MS: u32 = 500;
-
-/// The second half of the PSP Mode1 reset, after PSP_MODE1_WAIT_MS: C2PMSG_33 reports
-/// that the reset finished.
-#[cfg(not(target_os = "none"))]
-pub fn wait_mode1_done<C: Hardware + ?Sized>(hw: &mut C) -> Result<()> {
-    wait_for(hw, crate::regs::mp0_13_0_0::MP0_SMN_C2PMSG_33, MODE1_DONE, MODE1_DONE)
 }
 
 fn mc_address<C: PspContext>(ctx: &C, offset: u64) -> Result<u64> {

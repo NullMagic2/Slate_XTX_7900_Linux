@@ -2631,6 +2631,73 @@ fn requested_cache_sync_precedes_the_vm_switch_on_gfx_and_compute() {
 }
 
 #[test]
+fn sdma_jobs_emit_mem_sync_around_ib_and_vm_flush_emits_cache_sync() {
+    use slate_xtx::device::probe::with_submission;
+    use slate_xtx::ip::pm4::{packet3, ACQUIRE_MEM, RELEASE_MEM, RELEASE_MEM_GCR_GL2_INV};
+    use slate_xtx::ip::sdma6::{OP_FENCE, OP_GCR_REQ, OP_INDIRECT};
+    use slate_xtx::submit::copy::{submit_engine, EngineOp};
+    use slate_xtx::submit::ib::{schedule, JobDesc, IB_FLAG_EMIT_MEM_SYNC};
+    use slate_xtx::submit::ring::IbRef;
+    use slate_xtx::submit::state::{RING_GFX0, RING_SDMA0};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, ib) = recovery_device(&mut bridge);
+    with_submission(&mut bridge, &mut bound, |hw, submit, sched, _, objects| {
+        // 1. Copy-engine SDMA job must emit OP_GCR_REQ before IB and after IB before OP_FENCE.
+        let sdma_start = submit.ring_mut(RING_SDMA0).unwrap().wptr;
+        submit_engine(sched, submit, hw, objects, EngineOp::Fill { destination: ib, value: 0 }, 256).unwrap();
+        let ring = submit.ring_mut(RING_SDMA0).unwrap();
+        let sdma_end = ring.wptr;
+        let mut words = Vec::new();
+        for at in sdma_start..sdma_end {
+            let offset = ring.vram_offset + (at & u64::from(ring.buf_mask)) * 4;
+            words.push(slate_xtx::submit::read_vram32(hw, offset).unwrap());
+        }
+        let fence_hdr = OP_FENCE | (3 << 16);
+        let pre_sync = words.iter().position(|&w| w == OP_GCR_REQ).expect("pre-IB SDMA GCR");
+        let ib_pos = words[pre_sync + 5..]
+            .iter()
+            .position(|&w| w == OP_INDIRECT)
+            .map(|p| pre_sync + 5 + p)
+            .expect("SDMA IB");
+        let post_sync = words[ib_pos + 6..]
+            .iter()
+            .position(|&w| w == OP_GCR_REQ)
+            .map(|p| ib_pos + 6 + p)
+            .expect("post-IB GCR");
+        let fence_pos = words[ib_pos + 6..]
+            .iter()
+            .position(|&w| w == fence_hdr)
+            .map(|p| ib_pos + 6 + p)
+            .expect("SDMA fence");
+        assert!(pre_sync < ib_pos);
+        assert!(ib_pos < post_sync && post_sync < fence_pos);
+
+        // 2. GFX job with vm_flush must always emit ACQUIRE_MEM after the VM flush
+        // (even when IB_FLAG_EMIT_MEM_SYNC is set, as RADV Vulkan does) and invalidate GL2 on fence.
+        let gfx = submit.ring_mut(RING_GFX0).unwrap();
+        let gfx_start = gfx.wptr;
+        let mut job = JobDesc::direct(IbRef { gpu_address: ib, length_dw: 5, flags: IB_FLAG_EMIT_MEM_SYNC });
+        job.vmid = 2;
+        job.vm_flush = Some(0x2001);
+        schedule(hw, gfx, &job).unwrap();
+        let gfx_end = gfx.wptr;
+        let mut gfx_words = Vec::new();
+        for at in gfx_start..gfx_end {
+            let offset = gfx.vram_offset + (at & u64::from(gfx.buf_mask)) * 4;
+            gfx_words.push(slate_xtx::submit::read_vram32(hw, offset).unwrap());
+        }
+        let syncs = gfx_words.iter().filter(|&&w| w == packet3(ACQUIRE_MEM, 6)).count();
+        assert_eq!(syncs, 2, "VM flush must emit post-flush ACQUIRE_MEM even when IB0 synced pre-switch");
+        let release = gfx_words.iter().rposition(|&w| w == packet3(RELEASE_MEM, 6)).expect("GFX fence");
+        assert_ne!(gfx_words[release + 1] & RELEASE_MEM_GCR_GL2_INV, 0, "GFX fence must invalidate GL2");
+    })
+    .unwrap();
+}
+
+#[test]
 fn secure_ibs_run_only_on_rings_that_take_them_and_switch_the_tmz_frame() {
     use slate_xtx::device::probe::with_submission;
     use slate_xtx::ip::pm4::{packet3, FRAME_CONTROL, FRAME_TMZ};

@@ -694,6 +694,13 @@ fn unmap_needs_the_exact_start_and_waits_for_the_vm() {
 
     let sequence = manager.vm(file).unwrap().tlb_sequence;
     unmap.va = va;
+    let root = manager.vm(file).unwrap().root_physical;
+    let pte = bridge.walk(root, va >> 12).unwrap();
+    fences.hung.push(2);
+    assert_eq!(manager.gem_va(&mut bridge, &mut fences, file, &unmap), Err(Error::TimedOut));
+    assert_eq!(manager.vm(file).unwrap().tlb_sequence, sequence);
+    assert_eq!(bridge.walk(root, va >> 12).unwrap(), pte);
+    fences.hung.clear();
     manager.gem_va(&mut bridge, &mut fences, file, &unmap).unwrap();
 
     assert_eq!(fences.completed.get(&2), Some(&7), "the VM's job was waited for");
@@ -1737,45 +1744,12 @@ fn visible_pressure_moves_buffers_without_cpu_access_to_invisible_vram() {
 }
 
 #[test]
-fn only_full_bar_compute_vms_bypass_engine_page_table_jobs() {
-    let _guard = serial();
-    for visible in [VRAM_BYTES, 16 * MIB] {
-        let mut cfg = config(&RESERVED);
-        cfg.visible_bytes = visible;
-        let mut manager = Manager::new(parts(64, 256), &cfg).unwrap();
-        let mut bridge = ModelBridge::new();
-        let mut fences = ModelFences::default();
-        bridge.engine = true;
-        let compute = manager.file_open(&mut bridge, DRM_FILE).unwrap();
-        let graphics = manager.file_open(&mut bridge, DRM_FILE + 1).unwrap();
-        manager.kfd_acquire_vm(&mut bridge, compute).unwrap();
-        for file in [compute, graphics] {
-            let (bo, _) = manager.create(&mut bridge, &mut fences, file, &request(MIB, DOMAIN_GTT, 0)).unwrap();
-            let jobs = bridge.engine_jobs;
-            let flushes = bridge.hdp_flushes;
-            let va = 0x200_1000;
-            map(&mut manager, &mut bridge, &mut fences, file, bo, (va, 0, MIB)).unwrap();
-            let cpu = file == compute && visible == VRAM_BYTES;
-            assert_eq!(bridge.engine_jobs == jobs, cpu);
-            if cpu {
-                assert!(bridge.hdp_flushes > flushes);
-            }
-            let root = manager.vm(file).unwrap().root_physical;
-            assert_ne!(bridge.walk(root, va >> 12).unwrap() & PTE_VALID, 0);
-            manager.file_close(&mut bridge, &mut fences, file);
-        }
-        manager.shutdown(&mut bridge);
-    }
-}
-
-#[test]
 fn cpu_page_table_updates_keep_sdma_available_for_buffers() {
     let _guard = serial();
     let mut manager = manager();
     let mut bridge = ModelBridge::new();
     let mut fences = ModelFences::default();
     bridge.engine = true;
-    bridge.cpu_page_tables = true;
     let file = manager.file_open(&mut bridge, DRM_FILE).unwrap();
     assert_eq!(bridge.engine_jobs, 0, "the root uses CPU writes even with SDMA ready");
 
@@ -1801,52 +1775,6 @@ fn cpu_page_table_updates_keep_sdma_available_for_buffers() {
 
     let _ = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
     assert_eq!(bridge.engine_jobs, 1, "ordinary VRAM clears still use SDMA");
-    manager.file_close(&mut bridge, &mut fences, file);
-}
-
-#[test]
-fn with_a_copy_engine_page_tables_are_written_through_staging() {
-    let _guard = serial();
-    let (mut manager, mut bridge, mut fences, file) = setup();
-    let (bo, _) = manager.create(&mut bridge, &mut fences, file, &request(4 * MIB, DOMAIN_VRAM, 0)).unwrap();
-    bridge.engine = true;
-    let jobs = bridge.engine_jobs;
-
-    // 1,023 PTEs in batches, off the 2 MiB grid so no huge entry replaces them: more
-    // batches than staging pages, so slots are reused.
-    let va = 0x200_1000;
-    map(&mut manager, &mut bridge, &mut fences, file, bo, (va, 0, 4 * MIB - PAGE)).unwrap();
-    assert!(bridge.engine_jobs - jobs > slate_xtx::memory::vm_update::PT_STAGING_PAGES as u64);
-    assert!(bridge.engine_waits > 0, "reused staging pages and the commit wait for the engine");
-
-    let root = manager.vm(file).unwrap().root_physical;
-    let base = manager.bo_ref(bo).unwrap().placement().offset;
-    for page in [0u64, 511, 512, 1022] {
-        let pte = bridge.walk(root, (va >> 12) + page).unwrap();
-        assert_eq!(pte & PTE_ADDR_MASK, VRAM_BASE_OFFSET + base + page * PAGE);
-    }
-
-    let unmap = VaRequest { operation: VaOperation::Unmap, bo: Some(bo), va, offset: 0, size: 0, flags: 0 };
-    manager.gem_va(&mut bridge, &mut fences, file, &unmap).unwrap();
-    assert_eq!(bridge.walk(root, (va >> 12) + 7).unwrap(), 0);
-
-    // GMC clears the GART on wake. The CPU must put every staging page
-    // back before the next engine update uses the existing window.
-    let before = bridge.engine_jobs;
-    let pages = slate_xtx::memory::vm_update::PT_STAGING_PAGES as u64;
-    // The staging window is the only binding, wherever the GART placed it.
-    let first = (0..GART_PAGES).find(|i| bridge.read64(GART_TABLE_OFFSET + i * 8) != 0).unwrap();
-    let table = GART_TABLE_OFFSET + first * 8;
-    let entries: Vec<_> = (0..pages).map(|i| bridge.read64(table + i * 8)).collect();
-    bridge.vram_fill64(table, DUMMY_PAGE, pages).unwrap();
-    manager.rebuild_after_vram_loss(&mut bridge).unwrap();
-    assert_eq!(bridge.engine_jobs, before);
-    for (i, entry) in entries.into_iter().enumerate() {
-        assert_eq!(bridge.read64(table + i as u64 * 8), entry);
-    }
-
-    manager.shutdown(&mut bridge);
-    assert_eq!(manager.gtt().gart_free_pages(), GART_PAGES - manager.gtt().transfer_pages(), "the staging window left the GART");
     manager.file_close(&mut bridge, &mut fences, file);
 }
 
@@ -2295,7 +2223,6 @@ fn explicit_sync_and_unlisted_vm_buffers_still_depend_on_kernel_initialization()
     let _guard = serial();
     for flags in [create::EXPLICIT_SYNC, create::VM_ALWAYS_VALID, create::VM_ALWAYS_VALID | create::EXPLICIT_SYNC] {
         let (mut manager, mut bridge, mut fences, file) = setup();
-        bridge.cpu_page_tables = true;
         bridge.engine = true;
         let (id, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, flags)).unwrap();
         let clear = FenceRef::new(ENGINE_RING, bridge.engine_jobs);
@@ -2454,4 +2381,51 @@ fn completed_buffer_fences_do_not_exhaust_submit_dependencies() {
     }
     mm.release(reservation);
     mm.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn va_map_bumps_tlb_sequence_and_small_cpu_access_vram_clears_synchronously() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    bridge.engine = true;
+    bridge.vram.fill(0xa5);
+
+    let req = CreateRequest {
+        size: 16 * PAGE,
+        alignment: 0,
+        domains: DOMAIN_VRAM,
+        flags: create::CPU_ACCESS_REQUIRED | create::CPU_GTT_USWC | create::VRAM_CLEARED | create::EXPLICIT_SYNC,
+    };
+    let (id, _) = manager.create(&mut bridge, &mut fences, file, &req).unwrap();
+    assert_eq!(bridge.engine_fills, 0, "small visible CPU-access VRAM buffers clear synchronously");
+    let offset = manager.bo_ref(id).unwrap().placement().offset as usize;
+    assert_eq!(&bridge.vram[offset..offset + 16], &[0u8; 16]);
+
+    let seq_before = manager.vm(file).unwrap().tlb_sequence;
+    let va = VaRequest {
+        operation: VaOperation::Map,
+        bo: Some(id),
+        va: 0x8001_0000_0000,
+        offset: 0,
+        size: 16 * PAGE,
+        flags: VM_PAGE_READABLE | VM_PAGE_WRITEABLE,
+    };
+    manager.gem_va(&mut bridge, &mut fences, file, &va).unwrap();
+    assert!(manager.vm(file).unwrap().tlb_sequence > seq_before, "va_map must bump vm.tlb_sequence");
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn pte_fragments_respect_physical_alignment_and_cap_at_2mib() {
+    use slate_xtx::ip::gmc11::VM_BLOCK_SIZE;
+    use slate_xtx::memory::vm_update::fragment_of_aligned;
+
+    // 4 MiB-aligned VA + 4 MiB-aligned physical is still capped at 2 MiB (fragment 9).
+    assert_eq!(fragment_of_aligned(0x400, 0x400, 0x400, 0x800, VM_BLOCK_SIZE), 9);
+    // 2 MiB-aligned VA with only 4 KiB-aligned physical (odd page) must get fragment 0.
+    assert_eq!(fragment_of_aligned(0x200, 0x201, 0x200, 0x400, VM_BLOCK_SIZE), 0);
+    // 2 MiB-aligned VA with 8 KiB-aligned physical (bit 1 set) must cap at fragment 1.
+    assert_eq!(fragment_of_aligned(0x200, 0x202, 0x200, 0x400, VM_BLOCK_SIZE), 1);
+    // 2 MiB-aligned VA with 64 KiB-aligned physical (bit 4 set) must cap at fragment 4.
+    assert_eq!(fragment_of_aligned(0x200, 0x210, 0x200, 0x400, VM_BLOCK_SIZE), 4);
 }

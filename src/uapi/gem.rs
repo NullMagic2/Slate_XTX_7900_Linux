@@ -69,32 +69,7 @@ const NS_PER_MS: u64 = 1_000_000;
 /// Timeouts beyond i64::MAX nanoseconds wait forever (amdgpu_gem_timeout).
 const TIMEOUT_INFINITE_NS: u64 = i64::MAX as u64;
 
-pub(crate) fn read_u32(buffer: &[u8], offset: usize) -> Result<u32> {
-    let bytes = buffer.get(offset..offset + 4).ok_or(Error::InvalidArgument)?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-pub(crate) fn read_u64(buffer: &[u8], offset: usize) -> Result<u64> {
-    let bytes = buffer.get(offset..offset + 8).ok_or(Error::InvalidArgument)?;
-    let mut value = [0u8; 8];
-    value.copy_from_slice(bytes);
-
-    Ok(u64::from_le_bytes(value))
-}
-
-pub(crate) fn write_u32(buffer: &mut [u8], offset: usize, value: u32) -> Result<()> {
-    let bytes = buffer.get_mut(offset..offset + 4).ok_or(Error::InvalidArgument)?;
-    bytes.copy_from_slice(&value.to_le_bytes());
-
-    Ok(())
-}
-
-pub(crate) fn write_u64(buffer: &mut [u8], offset: usize, value: u64) -> Result<()> {
-    let bytes = buffer.get_mut(offset..offset + 8).ok_or(Error::InvalidArgument)?;
-    bytes.copy_from_slice(&value.to_le_bytes());
-
-    Ok(())
-}
+pub(crate) use crate::uapi::{read_u32, read_u64, write_u32, write_u64};
 
 fn check_size(buffer: &[u8], size: usize) -> Result<()> {
     if buffer.len() < size {

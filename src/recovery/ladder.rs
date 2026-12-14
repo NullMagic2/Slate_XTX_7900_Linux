@@ -164,6 +164,12 @@ pub trait RecoveryOps {
     fn revoke_cpu_mappings(&mut self);
     /// Sends the DRM wedged uevent (NONE on success, REBIND on device lost, RC13).
     fn send_wedged(&mut self, needs_rebind: bool, guilty_pid: u64);
+    /// Last-resort containment: terminate a misbehaving non-desktop process whose
+    /// GPU work could not be reset or keeps repeatedly hanging the device. Must
+    /// never kill desktop compositors or system daemons. Returns true if killed.
+    fn terminate_guilty_process(&mut self, _pid: u64) -> bool {
+        false
+    }
     /// RC14: the device is lost; keep the display on its last frame if one is shown. The
     /// display block (M10, DP05) leaves the current scanout and its pinned buffer in place
     /// and stops touching DCN; without display there is nothing to hold.
@@ -261,7 +267,16 @@ pub struct RecoveryState {
     pub coalesced_requests: u64,
     pub wedged_events_sent: u64,
     pub last_wedged: Option<(bool, u64)>,
+    pub last_guilty_pid: u64,
+    pub last_guilty_ms: u64,
+    pub consecutive_guilty_hangs: u32,
+    pub killed_processes: u64,
 }
+
+/// Consecutive rapid hangs from one non-desktop process within RAPID_HANG_WINDOW_MS
+/// before last-resort termination frees its queues and VRAM.
+pub const PROCESS_KILL_HANGS: u32 = 4;
+pub const RAPID_HANG_WINDOW_MS: u64 = 30_000;
 
 impl RecoveryState {
     pub const EMPTY: RecoveryState = RecoveryState {
@@ -283,6 +298,10 @@ impl RecoveryState {
         coalesced_requests: 0,
         wedged_events_sent: 0,
         last_wedged: None,
+        last_guilty_pid: 0,
+        last_guilty_ms: 0,
+        consecutive_guilty_hangs: 0,
+        killed_processes: 0,
     };
 
     pub fn reset(&mut self) {
@@ -304,6 +323,10 @@ impl RecoveryState {
         self.coalesced_requests = 0;
         self.wedged_events_sent = 0;
         self.last_wedged = None;
+        self.last_guilty_pid = 0;
+        self.last_guilty_ms = 0;
+        self.consecutive_guilty_hangs = 0;
+        self.killed_processes = 0;
     }
 
     /// Probes MES with its short deadline once per recovery and caches the result (RC07).
@@ -451,8 +474,30 @@ where
     let result = queue_attempt.unwrap_or(Err(Error::NotSupported));
     match result {
         Ok(ResetOutcome::QueueReset { .. }) => {
-            if let Some(entity) = resume_gfx {
-                contexts.resume_gfx_context(sched, entity);
+            let mut terminated = false;
+            if guilty_pid != 0 {
+                let within_window = recovery.last_guilty_pid == guilty_pid
+                    && start_ms.saturating_sub(recovery.last_guilty_ms) <= RAPID_HANG_WINDOW_MS;
+                recovery.last_guilty_pid = guilty_pid;
+                recovery.last_guilty_ms = start_ms;
+                recovery.consecutive_guilty_hangs =
+                    if within_window { recovery.consecutive_guilty_hangs.saturating_add(1) } else { 1 };
+                if recovery.consecutive_guilty_hangs >= PROCESS_KILL_HANGS
+                    && ops.terminate_guilty_process(guilty_pid)
+                {
+                    terminated = true;
+                    recovery.killed_processes += 1;
+                    recovery.consecutive_guilty_hangs = 0;
+                    ops.trace(format_args!(
+                        "last resort: terminated repeatedly hanging process pid {}",
+                        guilty_pid
+                    ));
+                }
+            }
+            if !terminated {
+                if let Some(entity) = resume_gfx {
+                    contexts.resume_gfx_context(sched, entity);
+                }
             }
         }
         Ok(ResetOutcome::JobAlreadySignaled) => {}
@@ -466,6 +511,14 @@ where
                 } else {
                     sched.defer_watchdog(ring, ops.now_ms());
                 }
+            }
+            if guilty_pid != 0 && ops.terminate_guilty_process(guilty_pid) {
+                recovery.killed_processes += 1;
+                recovery.consecutive_guilty_hangs = 0;
+                ops.trace(format_args!(
+                    "last resort: terminated process pid {} after failed queue reset ({:?})",
+                    guilty_pid, error
+                ));
             }
             recovery.failed_attempts += 1;
             recovery.last_failure = Some((source, error));
@@ -666,7 +719,22 @@ fn restart_gfx<H: Hardware + GpuMemory, O: RecoveryOps>(
 ) -> Result<()> {
     for (index, ring) in s.compute.iter_mut().enumerate() {
         let seq = ring.fence.sync_seq();
-        if sched.quarantined(RING_COMPUTE0 + index as u32) || !ring.fence.signaled(hw, seq)? {
+        if sched.quarantined(RING_COMPUTE0 + index as u32) {
+            ops.trace(format_args!("CP restart deferred: compute {} quarantined", index));
+            return Err(Error::Busy);
+        }
+        // Allow brief in-flight kernel compute work to finish before refusing CP restart.
+        let mut drained = ring.fence.signaled(hw, seq)?;
+        if !drained {
+            for _ in 0..250 {
+                hw.delay_us(1_000);
+                if ring.fence.signaled(hw, seq)? {
+                    drained = true;
+                    break;
+                }
+            }
+        }
+        if !drained {
             ops.trace(format_args!("CP restart deferred: compute {} not drained", index));
             return Err(Error::Busy);
         }
@@ -792,7 +860,11 @@ where
 {
     let result = Gfx11::reset_kcq(hw, s, ring_id);
 
+    let own_doorbell = s.ring(ring_id).and_then(|ring| ring.place.doorbell_index);
     for doorbell in hung.doorbells[..hung.count].iter().copied() {
+        if own_doorbell == Some(doorbell) {
+            continue;
+        }
         let other = (RING_COMPUTE0..RING_KIQ)
             .find(|id| *id != ring_id && s.ring(*id).and_then(|ring| ring.place.doorbell_index) == Some(doorbell));
 
@@ -976,13 +1048,14 @@ pub fn write_report<W: Write + ?Sized>(
     )?;
     writeln!(
         out,
-        "counters: gpu_reset={} vram_lost={} queue_resets={} full_resets=0 queue_failures={} coalesced={} wedged={}",
+        "counters: gpu_reset={} vram_lost={} queue_resets={} full_resets=0 queue_failures={} coalesced={} wedged={} killed={}",
         counters.gpu_reset,
         counters.vram_lost,
         recovery.total_queue_resets,
         recovery.failed_attempts,
         recovery.coalesced_requests,
-        recovery.wedged_events_sent
+        recovery.wedged_events_sent,
+        recovery.killed_processes
     )?;
     writeln!(out, "gfx_cp: attempts={} restarted={}", recovery.cp_attempts, recovery.cp_restarts)?;
     writeln!(

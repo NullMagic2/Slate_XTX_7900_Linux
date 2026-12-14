@@ -997,7 +997,7 @@ impl Gfx11 {
     fn dequeue_cp<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
         for queue in 0..NUM_QUEUE_PER_MEC_PIPE {
             for pipe in 0..NUM_PIPE_PER_MEC {
-                grbm_select(hw, 0, pipe, queue, 0)?;
+                grbm_select(hw, 1, pipe, queue, 0)?;
                 hw.write(gc::CP_HQD_DEQUEUE_REQUEST, 2)?;
                 hw.write(gc::SPI_COMPUTE_QUEUE_RESET, 1)?;
             }
@@ -1047,12 +1047,18 @@ impl Gfx11 {
         Self::dequeue_cp(hw).and(grbm_select(hw, 0, 0, 0, 0))?;
         mes11::gfx_index_mutex(hw, true)?;
         let requested = (|| {
-            hw.write(gc::CP_VMID_RESET, 0xffff_fffe)?;
-            // AMD requires three posted reads before polling HQD release.
-            for _ in 0..3 {
-                hw.read(gc::CP_VMID_RESET)?;
-            }
-            Ok(())
+            let saved_index = hw.read(gc::GRBM_GFX_INDEX)?;
+            hw.write(gc::GRBM_GFX_INDEX, gc::grbm_gfx_index::SE_BROADCAST_WRITES.mask)?;
+            // Reset all VMIDs including VMID 0 (kernel scratch tests) and all GFX pipes.
+            let write = hw.write(gc::CP_VMID_RESET, 0xffff_ffff);
+            let reads = write.and_then(|()| {
+                // AMD requires three posted reads before polling HQD release.
+                for _ in 0..3 {
+                    hw.read(gc::CP_VMID_RESET)?;
+                }
+                Ok(())
+            });
+            reads.and(hw.write(gc::GRBM_GFX_INDEX, saved_index))
         })();
         requested.and(mes11::gfx_index_mutex(hw, false))?;
 
@@ -1203,6 +1209,35 @@ impl Gfx11 {
         match ring_test_pattern(hw, &mut s.gfx[0], 0xBEEF_CAFE) {
             Err(Error::TimedOut) => {
                 trace(format_args!("graphics reset: remapped queue failed scratch test"));
+                // Reset VMID 0 on the stalled HQD before unmapping from MES so
+                // CP restart can observe HQD 0.0.0 inactive during wait_cp_release.
+                let _ = (|| -> Result<()> {
+                    grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+                    hw.write(gc::CP_GFX_HQD_DEQUEUE_REQUEST, 1)?;
+                    grbm_select(hw, 0, 0, 0, 0)?;
+                    mes11::gfx_index_mutex(hw, true)?;
+                    let reset = (|| {
+                        let saved_index = hw.read(gc::GRBM_GFX_INDEX)?;
+                        hw.write(gc::GRBM_GFX_INDEX, gc::grbm_gfx_index::SE_BROADCAST_WRITES.mask)?;
+                        let queue_field = if place.pipe == 0 {
+                            gc::cp_vmid_reset::PIPE0_QUEUES
+                        } else {
+                            gc::cp_vmid_reset::PIPE1_QUEUES
+                        };
+                        let value = queue_field.set(gc::cp_vmid_reset::RESET_REQUEST.set(0, 1), 1 << place.queue);
+                        hw.write(gc::CP_VMID_RESET, value).and(hw.write(gc::GRBM_GFX_INDEX, saved_index))
+                    })();
+                    let _ = reset.and(mes11::gfx_index_mutex(hw, false));
+                    grbm_select(hw, place.me, place.pipe, place.queue, 0)?;
+                    for _ in 0..USEC_TIMEOUT {
+                        if hw.read(gc::CP_GFX_HQD_ACTIVE)? & 1 == 0 {
+                            break;
+                        }
+                        hw.delay_us(1);
+                    }
+                    grbm_select(hw, 0, 0, 0, 0)
+                })();
+                let _ = mes11::unmap_legacy_queue(hw, s, RING_GFX0, mes11::RESET_QUEUES, (0, 0));
                 return Ok(QueueRecovery::Stalled(Error::TimedOut));
             }
             other => other?,

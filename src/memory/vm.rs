@@ -160,8 +160,6 @@ impl<S: DerefMut<Target = [Directory]>> Directories<S> {
 /// The VM of one DRM file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vm {
-    /// Large-BAR compute VMs update their page tables through the CPU.
-    pub(crate) cpu_update: bool,
     /// Root directory index, NO_TABLE before init.
     pub root: u32,
     /// Root of the mapping tree.

@@ -11,9 +11,8 @@
 
 use crate::error::{Error, Result};
 use crate::memory::bo::{BoId, Domain};
-use crate::memory::bridge::{read_entry, write_entries, MemoryBridge, SystemPages};
+use crate::memory::bridge::{read_entry, write_entries, MemoryBridge};
 use crate::memory::fences::{FenceOps, Usage};
-use crate::memory::gtt::GartRange;
 use crate::memory::manager::{MemoryManager, MemoryStorage, VM_IDLE_WAIT_MS};
 use crate::memory::mappings::{Mapping, NIL};
 use crate::memory::pte::{
@@ -24,35 +23,14 @@ use crate::memory::vm::{
     level_index, Vm, DIRECTORY_LEVELS, ENTRY_BYTES, GPU_PAGE_BYTES, GPU_PAGE_SHIFT, HUGE_ENTRY, NO_TABLE, TABLE_ENTRIES,
     VA_HOLE_MASK,
 };
+use crate::memory::vram::VRAM_PAGE_SHIFT;
+use crate::uapi::file::FileId;
 
 /// Bytes one PDB0 entry maps as a huge page.
 const HUGE_PAGE_BYTES: u64 = (TABLE_ENTRIES as u64) << GPU_PAGE_SHIFT;
-use crate::memory::vram::{VRAM_PAGE_BYTES, VRAM_PAGE_SHIFT};
-use crate::submit::fence::FenceRef;
-use crate::uapi::file::FileId;
 
-/// Entries computed and written per batch. Small, because these frames sit under the
-/// copy engine's submit path, which the kernel stack check charges twice.
+/// Entries computed and written per batch.
 const PTE_BATCH: usize = 16;
-
-/// Staging pages for page-table writes on the copy engine (amdgpu_vm_sdma uses an IB
-/// per update). Each batch takes the next PTE_BATCH-entry slot; entering a page waits
-/// for the newest copy from it, which covers every older slot (the ring is in order).
-pub const PT_STAGING_PAGES: usize = 16;
-const SLOT_BYTES: u64 = PTE_BATCH as u64 * ENTRY_BYTES;
-const SLOTS_PER_PAGE: usize = (VRAM_PAGE_BYTES / SLOT_BYTES) as usize;
-
-/// How long a page-table write waits for its staging page or its commit.
-const PT_WAIT_MS: u64 = 10_000;
-
-/// GART-bound system pages that page-table entries are copied from.
-#[derive(Debug)]
-pub struct PtStaging {
-    pub(crate) pages: SystemPages,
-    pub(crate) gart: GartRange,
-    next: usize,
-    in_flight: [Option<FenceRef>; PT_STAGING_PAGES],
-}
 
 /// The GEM_VA operations (AMDGPU_VA_OP_*).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,11 +63,19 @@ enum PteSource {
 /// cut from its start into the largest aligned power-of-two pieces it allows, and the
 /// piece holding va sets its fragment (amdgpu_vm_pte_fragment, max fragment 31 on GFX11).
 pub fn fragment_of(va: u64, start: u64, end: u64) -> u32 {
-    const MAX_FRAGMENT: u32 = 31;
+    fragment_of_aligned(va, va, start, end, 31)
+}
+
+/// Computes a hardware-safe PTE fragment bounded by both VA alignment and physical VRAM
+/// page alignment, capped at max_fragment. On GFX11 UTCL2, a fragment of f masks the
+/// low f page bits of the physical address, so (va ^ phys_page) must have at least f
+/// trailing zeros or the GPU will alias onto neighboring VRAM pages.
+pub fn fragment_of_aligned(va: u64, phys_page: u64, start: u64, end: u64, max_fragment: u32) -> u32 {
+    let align_cap = (va ^ phys_page).trailing_zeros().min(max_fragment);
     let mut piece = start;
 
     loop {
-        let fragment = piece.trailing_zeros().min(63 - (end - piece).leading_zeros()).min(MAX_FRAGMENT);
+        let fragment = piece.trailing_zeros().min(63 - (end - piece).leading_zeros()).min(align_cap);
         let piece_end = piece + (1u64 << fragment);
 
         if va < piece_end || piece_end >= end {
@@ -105,92 +91,19 @@ fn page_aligned(value: u64) -> bool {
 }
 
 impl<S: MemoryStorage> MemoryManager<S> {
-    /// True when page-table writes go to the copy engine (vm_update_mode SDMA).
-    fn pt_on_engine<B: MemoryBridge>(&self, bridge: &B) -> bool {
-        !self.pt_force_cpu && bridge.copy_engine_ready() && bridge.page_tables_on_engine()
-    }
-
-    /// Zeroes count entries of a table at a VRAM byte offset.
+    /// Zeroes count entries of a table at a VRAM byte offset through BAR 0.
     fn pt_fill<B: MemoryBridge>(&mut self, bridge: &mut B, offset: u64, count: u64) -> Result<()> {
-        if !self.pt_on_engine(bridge) {
-            return bridge.vram_fill64(offset, 0, count);
-        }
-
-        self.pt_last = Some(bridge.engine_fill(self.vram_start + offset, 0, count * ENTRY_BYTES)?);
-
-        Ok(())
+        bridge.vram_fill64(offset, 0, count)
     }
 
-    /// Writes entries of a table at a VRAM byte offset: by CPU through BAR 0, or staged
-    /// in GART-bound pages and copied by the engine.
+    /// Writes entries of a table at a VRAM byte offset through BAR 0.
     fn pt_write<B: MemoryBridge>(&mut self, bridge: &mut B, offset: u64, entries: &[u64]) -> Result<()> {
-        if !self.pt_on_engine(bridge) {
-            return write_entries(bridge, offset, entries);
-        }
-
-        if self.pt_staging.is_none() {
-            // Page-table updates must not stall on a starved allocator: the staging pages
-            // fall back to the emergency pool's page-table budget (RS01).
-            let pages = match SystemPages::alloc(bridge, PT_STAGING_PAGES as u64, true) {
-                Err(Error::OutOfMemory) => SystemPages::alloc_reserve(
-                    bridge,
-                    PT_STAGING_PAGES as u64,
-                    crate::reserve::pool::ReserveUse::PageTables,
-                )?,
-                other => other?,
-            };
-            let gart = self.gtt.bind(bridge, &pages, true)?;
-            self.pt_staging = Some(PtStaging { pages, gart, next: 0, in_flight: [None; PT_STAGING_PAGES] });
-        }
-
-        let mut done = 0;
-
-        for piece in entries.chunks(PTE_BATCH) {
-            let (slot, previous, handle, gart) = {
-                let staging = self.pt_staging.as_mut().ok_or(Error::NoDevice)?;
-                let slot = staging.next;
-                let page = slot / SLOTS_PER_PAGE;
-                staging.next = (slot + 1) % (PT_STAGING_PAGES * SLOTS_PER_PAGE);
-
-                // A page is reused only after the newest copy from it finished.
-                let previous = if slot % SLOTS_PER_PAGE == 0 { staging.in_flight[page].take() } else { None };
-                (slot, previous, staging.pages.handle(), staging.gart)
-            };
-
-            if let Some(fence) = previous {
-                bridge.engine_wait(&fence, PT_WAIT_MS)?;
-            }
-
-            // One entry per copy into the page keeps this frame small (see PTE_BATCH).
-            let length = piece.len() as u64 * ENTRY_BYTES;
-            let staged = slot as u64 * SLOT_BYTES;
-            for (index, entry) in piece.iter().enumerate() {
-                bridge.pages_write(handle, staged + index as u64 * ENTRY_BYTES, &entry.to_le_bytes())?;
-            }
-
-            let source = self.gtt.gpu_address(&gart) + staged;
-            let destination = self.vram_start + offset + done * ENTRY_BYTES;
-            let fence = bridge.engine_copy(source, destination, length)?;
-
-            if let Some(staging) = self.pt_staging.as_mut() {
-                staging.in_flight[slot / SLOTS_PER_PAGE] = Some(fence);
-            }
-
-            self.pt_last = Some(fence);
-            done += piece.len() as u64;
-        }
-
-        Ok(())
+        write_entries(bridge, offset, entries)
     }
 
-    /// Makes written entries visible to the GPU before the operation returns: an HDP
-    /// flush after CPU writes, or a wait for the last engine write (the update stays
-    /// synchronous, so update_pending has nothing to report).
+    /// Makes CPU-written page-table entries visible to the GPU via an HDP flush.
     pub(crate) fn pt_commit<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<()> {
-        match self.pt_last.take() {
-            Some(fence) => bridge.engine_wait(&fence, PT_WAIT_MS),
-            None => bridge.flush_hdp(),
-        }
+        bridge.flush_hdp()
     }
 
     fn physical(&self, vram_page: u64) -> u64 {
@@ -199,7 +112,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Allocates and zeroes one table page in visible VRAM (amdgpu_vm_pt_create).
     fn new_table<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<u64> {
-        let page = self.vram.alloc_page(self.vram.visible_pages())?;
+        let low = self.floor.window_end >> VRAM_PAGE_SHIFT;
+        let page = self.vram.alloc_page_above(low, self.vram.visible_pages())?;
 
         if let Err(error) = self.pt_fill(bridge, page << VRAM_PAGE_SHIFT, TABLE_ENTRIES as u64) {
             self.vram.free_page(page);
@@ -372,8 +286,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let run_start = va_of(run_offset.max(first_bo_page));
         let run_end = va_of(run_offset + run_pages).min(mapping.last + 1);
         let flags = bo_mapping_flags(backing_flags(Backing::Vram, false), mapping.flags, record.flags);
+        let phys_page = physical >> GPU_PAGE_SHIFT;
+        let fragment = fragment_of_aligned(page, phys_page, run_start, run_end, crate::ip::gmc11::VM_BLOCK_SIZE);
 
-        Ok(Some(with_fragment((physical & PTE_ADDR_MASK) | flags, fragment_of(page, run_start, run_end)) | PDE_PTE))
+        Ok(Some(with_fragment((physical & PTE_ADDR_MASK) | flags, fragment) | PDE_PTE))
     }
 
     /// Writes a 2 MiB entry where no page table exists yet; false when one does (it is
@@ -563,7 +479,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
                     for step in 0..count {
                         let va = page + (filled + step) as u64;
                         let physical = self.physical(run_page + offset - run_offset + step as u64);
-                        let fragment = fragment_of(va, run_start, run_end);
+                        let phys_page = physical >> GPU_PAGE_SHIFT;
+                        let fragment =
+                            fragment_of_aligned(va, phys_page, run_start, run_end, crate::ip::gmc11::VM_BLOCK_SIZE);
                         out[filled + step] = with_fragment((physical & PTE_ADDR_MASK) | flags, fragment);
                     }
 
@@ -603,21 +521,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Sets PTEs of VA pages [start, last] in a file's VM, one table at a time.
     fn write_range<B: MemoryBridge>(
-        &mut self,
-        bridge: &mut B,
-        file: FileId,
-        start: u64,
-        last: u64,
-        source: PteSource,
-    ) -> Result<()> {
-        let previous = self.pt_force_cpu;
-        self.pt_force_cpu = previous || self.vm(file)?.cpu_update;
-        let result = self.write_range_entries(bridge, file, start, last, source);
-        self.pt_force_cpu = previous;
-        result
-    }
-
-    fn write_range_entries<B: MemoryBridge>(
         &mut self,
         bridge: &mut B,
         file: FileId,
@@ -918,6 +821,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             return Err(error);
         }
+
+        // Flush UTCL2/PDE caches on the next submit so newly populated page table
+        // entries are visible to GPU rings reusing this VMID.
+        self.file_mut(file)?.vm.tlb_sequence += 1;
 
         Ok(())
     }

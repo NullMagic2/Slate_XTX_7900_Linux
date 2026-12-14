@@ -283,7 +283,7 @@ pub struct BoRecord {
     /// Kept in the scanout window of the kernel floor while it is pinned for display.
     pub scanout: bool,
     /// The dmem cgroup charge of the VRAM backing; it travels with the VRAM chain.
-    pub dmem: Option<crate::reserve::dmem::DmemCharge>,
+    pub dmem: Option<crate::reserve::ledger::DmemCharge>,
 }
 
 impl BoRecord {

@@ -152,8 +152,7 @@ capability 671326848
 capability2 0
 debug_prop 1495
 sdma_fw_version 27
-# Hardware serial omitted from the public fixture.
-unique_id 0
+unique_id 10623591950163658260
 num_xcc 1
 max_engine_clk_ccompute 5177
 == gpu_id

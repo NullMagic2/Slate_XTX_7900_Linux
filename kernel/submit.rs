@@ -7,24 +7,25 @@
 //! lock; waits hold at most the memory lock and take the device lock per poll.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use slate_xtx::device::probe::{service_jobs, with_submission};
 use slate_xtx::error::{Error, Result};
 use slate_xtx::memory::bo::BoId;
 use slate_xtx::memory::fences::{FenceOps, MemoryWait};
 use slate_xtx::memory::manager::ReserveEntry;
-use slate_xtx::owners::{OwnerKind, ReleaseFn};
+use slate_xtx::owners::{BridgeObject, OwnerKind, ReleaseFn};
 use slate_xtx::submit::bo_list::{self, BoListEntry, BoLists, ListHeader, BO_LIST_ARG_BYTES, MAX_LISTS};
 use slate_xtx::submit::cs::{self, BoSource, CsBuffers, CsDep, CsIb, FOREIGN_KEEP, MAX_CS_DEPS, MAX_CS_IBS};
-use slate_xtx::submit::ctx::{self, Caller, NoPstate, HW_IP_COMPUTE, HW_IP_GFX};
+use slate_xtx::submit::ctx::{self, Caller, NoPstate};
 use slate_xtx::submit::fence::FenceRef;
 use slate_xtx::submit::sched::{Dependency, Scheduler, FIRST_CONTEXT_ENTITY};
 use slate_xtx::submit::sync::{self as syncobj, FenceHold, PostDep, SyncBridge};
 use slate_xtx::uapi::file::FileId;
 use slate_xtx::uapi::AmdgpuIoctl;
 
-use crate::memory::{with_memory, KernelSlice, KernelUser, MemoryState};
+use crate::memory::{with_memory, with_memory_lookup, KernelSlice, KernelUser, MemoryState};
 use crate::objects::KernelObjects;
 use crate::{device_index, log, with_device, LOG_INFO, MAX_DEVICES};
 use crate::{
@@ -43,13 +44,7 @@ const MAX_WAIT_FENCES: u32 = 4096;
 /// Nanoseconds per millisecond, for memory's millisecond timeouts.
 const NS_PER_MS: u64 = 1_000_000;
 
-fn status(code: i32) -> Result<()> {
-    if code < 0 {
-        Err(Error::from_errno(code as i64))
-    } else {
-        Ok(())
-    }
-}
+use crate::status;
 
 /// Frees the sync owner kinds; everything else goes to the crate's release function.
 fn release(kind: OwnerKind, handle: u64) {
@@ -333,11 +328,18 @@ fn lists(index: usize) -> Result<&'static mut BoLists<KernelSlice<ListHeader>, K
     cell.as_mut().ok_or(Error::NoDevice)
 }
 
-/// Frees the device's BO lists at remove, after the memory manager is gone.
+/// Frees the device's BO lists and pooled CS scratch buffers at remove, after the memory manager is gone.
 pub fn detach(index: usize) {
     if let Some(slot) = LISTS.get(index) {
         // SAFETY: memory::detach already ran, so no with_memory reaches this cell.
         unsafe { *slot.lists.get() = None };
+    }
+    if let Some(pool) = CS_SCRATCH.get(index) {
+        for slot in pool.iter() {
+            // SAFETY: drm_dev_unplug drained every ioctl before detach runs.
+            unsafe { *slot.buf.get() = None };
+            slot.state.store(SCRATCH_EMPTY, Ordering::Release);
+        }
     }
 }
 
@@ -441,37 +443,146 @@ struct CsJob {
     plan: cs::Plan,
 }
 
-// Keep large Default temporaries out of the ioctl frame during nested
-// validation, eviction and submission. The stack checker covers both paths.
-#[inline(never)]
-fn cs_scratch<T: Default>() -> Result<KernelSlice<T>> {
-    KernelSlice::new(1)
+const CS_SCRATCH_SLOTS: usize = 4;
+const CS_INLINE_IBS: usize = 16;
+const CS_INLINE_BOS: usize = 64;
+const SCRATCH_EMPTY: u8 = 0;
+const SCRATCH_IDLE: u8 = 1;
+const SCRATCH_BUSY: u8 = 2;
+
+/// Reusable per-CS working buffers so normal submissions perform zero heap allocations.
+struct CsScratch {
+    ibs: [CsIb; CS_INLINE_IBS],
+    deps: [CsDep; MAX_CS_DEPS],
+    sync: CsSync,
+    bos: [BoListEntry; CS_INLINE_BOS],
+    entries: [ReserveEntry; CS_INLINE_BOS + 1],
+    job: CsJob,
 }
 
-// Keep enough early graphics and compute submissions to correlate the first desktop CP fault
-// with the submitted header and its page-table entries. No IB payload is logged.
-pub(crate) const CP_BOOT_SAMPLE_LIMIT: u8 = 12;
+struct CsScratchBox {
+    _object: BridgeObject,
+    ptr: *mut CsScratch,
+}
 
-#[inline(never)]
-fn log_boot_cp_ibs(state: &mut MemoryState, file: FileId, ibs: &[CsIb]) {
-    for ib in ibs.iter().filter(|ib| matches!(ib.engine.0, HW_IP_GFX | HW_IP_COMPUTE)) {
-        if state.boot_samples == 0 {
-            return;
+impl CsScratchBox {
+    #[inline(never)]
+    fn new() -> Result<Self> {
+        let bytes = core::mem::size_of::<CsScratch>() as u64;
+        crate::recovery::note_general_allocation();
+        let mut handle = 0;
+        // SAFETY: allocates a zeroed 8-byte-aligned kernel buffer.
+        status(unsafe { crate::slate_xtx_bridge_alloc_buffer(bytes, &mut handle) })?;
+        let object = BridgeObject::adopt_checked(OwnerKind::KernelBuffer, handle, release)?;
+        let (mut address, mut size) = (0u64, 0u64);
+        // SAFETY: handle is the live buffer just allocated.
+        unsafe { crate::slate_xtx_bridge_buffer_view(handle, &mut address, &mut size) };
+        let ptr = address as *mut CsScratch;
+        // SAFETY: address is 8-byte aligned and holds at least size_of::<CsScratch>() bytes.
+        // Initialize fields in place to stay within the kernel stack budget.
+        unsafe {
+            for i in 0..CS_INLINE_IBS {
+                addr_of_mut!((*ptr).ibs[i]).write(CsIb::default());
+            }
+            for i in 0..MAX_CS_DEPS {
+                addr_of_mut!((*ptr).deps[i]).write(CsDep::default());
+            }
+            for i in 0..cs::MAX_CS_POST_DEPS {
+                addr_of_mut!((*ptr).sync.post[i]).write(PostDep::default());
+            }
+            for i in 0..FOREIGN_KEEP {
+                addr_of_mut!((*ptr).sync.foreign[i]).write(None);
+            }
+            for i in 0..CS_INLINE_BOS {
+                addr_of_mut!((*ptr).bos[i]).write(BoListEntry::default());
+            }
+            for i in 0..=CS_INLINE_BOS {
+                addr_of_mut!((*ptr).entries[i]).write(ReserveEntry::default());
+            }
+            addr_of_mut!((*ptr).job.prepared).write(cs::Prepared::default());
+            addr_of_mut!((*ptr).job.plan).write(cs::Plan::default());
         }
-        state.boot_samples -= 1;
-        let mut bytes = [0; 4];
-        let header = state.manager.read_va(&mut state.bridge, file, ib.va, &mut bytes).map(|()| u32::from_le_bytes(bytes));
-        let entries = state.manager.check_vm_entries(&mut state.bridge, file, ib.va);
-        let mapping = state.manager.find_mapping(file, ib.va).ok().flatten();
-        let flags = mapping.as_ref().map(|(_, _, flags)| *flags);
-        let domain = mapping.and_then(|(bo, _, _)| bo.map(|bo| bo.placement().domain));
-        log(
-            LOG_INFO,
-            format_args!(
-                "{} boot IB file={} va={:#x} bytes={} ib_flags={:#x} first_header={:x?} page_tables_match={:?} map_flags={:x?} domain={:?}",
-                if ib.engine.0 == HW_IP_GFX { "GFX" } else { "compute" }, file.0, ib.va, ib.bytes, ib.flags, header, entries, flags, domain
-            ),
-        );
+        Ok(Self { _object: object, ptr })
+    }
+
+    fn get_mut(&mut self) -> &mut CsScratch {
+        // SAFETY: self exclusively owns the initialized CsScratch allocation.
+        unsafe { &mut *self.ptr }
+    }
+}
+
+impl Drop for CsScratchBox {
+    fn drop(&mut self) {
+        // SAFETY: initialized in new(); drop before _object frees the backing buffer.
+        unsafe { core::ptr::drop_in_place(self.ptr) };
+    }
+}
+
+struct CsScratchSlot {
+    state: AtomicU8,
+    buf: UnsafeCell<Option<CsScratchBox>>,
+}
+
+// SAFETY: buf is accessed exclusively by the thread that transitioned state to SCRATCH_BUSY,
+// or by detach after drm_dev_unplug drained all ioctls.
+unsafe impl Sync for CsScratchSlot {}
+
+static CS_SCRATCH: [[CsScratchSlot; CS_SCRATCH_SLOTS]; MAX_DEVICES] = [const {
+    [const { CsScratchSlot { state: AtomicU8::new(SCRATCH_EMPTY), buf: UnsafeCell::new(None) } }; CS_SCRATCH_SLOTS]
+}; MAX_DEVICES];
+
+enum CsScratchGuard {
+    Pooled(&'static CsScratchSlot),
+    Transient(CsScratchBox),
+}
+
+impl CsScratchGuard {
+    fn acquire(index: usize) -> Result<Self> {
+        if let Some(pool) = CS_SCRATCH.get(index) {
+            for slot in pool.iter() {
+                if slot.state.compare_exchange(SCRATCH_IDLE, SCRATCH_BUSY, Ordering::Acquire, Ordering::Relaxed).is_ok()
+                {
+                    return Ok(Self::Pooled(slot));
+                }
+            }
+            for slot in pool.iter() {
+                if slot.state.compare_exchange(SCRATCH_EMPTY, SCRATCH_BUSY, Ordering::Acquire, Ordering::Relaxed).is_ok()
+                {
+                    match CsScratchBox::new() {
+                        Ok(boxed) => {
+                            // SAFETY: this thread exclusively owns the BUSY slot.
+                            unsafe { *slot.buf.get() = Some(boxed) };
+                            return Ok(Self::Pooled(slot));
+                        }
+                        Err(error) => {
+                            slot.state.store(SCRATCH_EMPTY, Ordering::Release);
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+        CsScratchBox::new().map(Self::Transient)
+    }
+
+    fn get_mut(&mut self) -> &mut CsScratch {
+        match self {
+            // SAFETY: this guard exclusively owns the BUSY slot.
+            Self::Pooled(slot) => unsafe { (*slot.buf.get()).as_mut().unwrap_unchecked().get_mut() },
+            Self::Transient(boxed) => boxed.get_mut(),
+        }
+    }
+}
+
+impl Drop for CsScratchGuard {
+    fn drop(&mut self) {
+        // Release any leftover foreign fence references/watches before returning to pool.
+        for dep in self.get_mut().sync.foreign.iter_mut() {
+            *dep = None;
+        }
+        if let Self::Pooled(slot) = self {
+            slot.state.store(SCRATCH_IDLE, Ordering::Release);
+        }
     }
 }
 
@@ -481,8 +592,10 @@ struct CsReservations(u64);
 
 impl Drop for CsReservations {
     fn drop(&mut self) {
-        // SAFETY: this handle owns the ww context and all references in the batch.
-        unsafe { crate::slate_xtx_bridge_cs_batch_free(self.0) }
+        if self.0 != 0 {
+            // SAFETY: this handle owns the ww context and all references in the batch.
+            unsafe { crate::slate_xtx_bridge_cs_batch_free(self.0) }
+        }
     }
 }
 
@@ -518,11 +631,18 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         return Err(Error::InvalidArgument);
     }
     let chunks = get32(arg, 8) as usize;
-    let mut ibs = KernelSlice::<CsIb>::new(chunks.min(MAX_CS_IBS))?;
-    let mut storage = cs_scratch::<CsSync>()?;
-    let CsSync { post, foreign } = &mut storage[0];
-    let mut deps = KernelSlice::<CsDep>::new(MAX_CS_DEPS)?;
-    let mut bufs = CsBuffers { ibs: &mut ibs, deps: &mut deps, post, foreign, staged: &mut [] };
+    let ib_cap = chunks.min(MAX_CS_IBS);
+    let mut scratch_guard = CsScratchGuard::acquire(index)?;
+    let mut overflow_ibs = if ib_cap > CS_INLINE_IBS { Some(KernelSlice::<CsIb>::new(ib_cap)?) } else { None };
+    let mut overflow_entries: Option<KernelSlice<ReserveEntry>> = None;
+
+    let scratch = scratch_guard.get_mut();
+    let ibs_slice: &mut [CsIb] = match overflow_ibs.as_mut() {
+        Some(slice) => &mut slice[..],
+        None => &mut scratch.ibs[..ib_cap.max(1)],
+    };
+    let CsSync { post, foreign } = &mut scratch.sync;
+    let mut bufs = CsBuffers { ibs: ibs_slice, deps: &mut scratch.deps, post, foreign, staged: &mut [] };
     let mut user = KernelUser;
     let mut sync = KernelSync::Client;
 
@@ -535,33 +655,51 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
     }
 
     let handles = parsed.bo_handles.map(|(count, _)| count).unwrap_or(0) as usize;
-    let mut bos = KernelSlice::<BoListEntry>::new(handles.max(1))?;
+    let mut overflow_bos = if handles > CS_INLINE_BOS {
+        Some(KernelSlice::<BoListEntry>::new(handles)?)
+    } else {
+        None
+    };
+    let bos_slice: &mut [BoListEntry] = match overflow_bos.as_mut() {
+        Some(slice) => &mut slice[..],
+        None => &mut scratch.bos[..handles],
+    };
     if let Some((count, pointer)) = parsed.bo_handles {
-        cs::read_bo_handles(&mut user, count, pointer, &mut bos)?;
+        cs::read_bo_handles(&mut user, count, pointer, bos_slice)?;
     }
 
-    let mut job = cs_scratch::<CsJob>()?;
-    let CsJob { prepared, plan } = &mut job[0];
-    let (mut entries, reservations, resolved) = with_memory(index, |state| -> Result<_> {
+    let CsJob { prepared, plan } = &mut scratch.job;
+    let entries_inline = &mut scratch.entries;
+    let (reservations, resolved) = with_memory_lookup(index, |state| -> Result<_> {
         let list_len = match (parsed.bo_handles, parsed.bo_list_handle) {
             (None, handle) if handle != 0 => lists(index)?.entries(file, handle)?.len(),
             _ => handles,
         };
-        let mut entries = KernelSlice::<ReserveEntry>::new(list_len + 1)?;
+        let entries_slice: &mut [ReserveEntry] = if list_len + 1 > entries_inline.len() {
+            overflow_entries = Some(KernelSlice::<ReserveEntry>::new(list_len + 1)?);
+            &mut overflow_entries.as_mut().unwrap()[..]
+        } else {
+            &mut entries_inline[..list_len + 1]
+        };
         let source = match (parsed.bo_handles, parsed.bo_list_handle) {
-            (Some(_), _) => BoSource::Handles(&bos[..handles]),
+            (Some(_), _) => BoSource::Handles(&bos_slice[..handles]),
             (None, 0) => BoSource::None,
             (None, handle) => BoSource::Ids(lists(index)?.entries(file, handle)?),
         };
 
         let capacity = list_len + usize::from(parsed.user_fence.is_some());
-        // SAFETY: the batch has one reference slot per resolved entry.
-        let batch = unsafe { crate::slate_xtx_bridge_cs_batch_create(capacity as u32) };
-        if batch == 0 {
-            return Err(Error::OutOfMemory);
-        }
+        let batch = if capacity == 0 {
+            0
+        } else {
+            // SAFETY: the batch has one reference slot per resolved entry.
+            let batch = unsafe { crate::slate_xtx_bridge_cs_batch_create(capacity as u32) };
+            if batch == 0 {
+                return Err(Error::OutOfMemory);
+            }
+            batch
+        };
         let reservations = CsReservations(batch);
-        let resolved = cs::resolve_with_lookup(&parsed, source, &mut entries, |handle| {
+        let resolved = cs::resolve_with_lookup(&parsed, source, entries_slice, |handle| {
             let mut raw = 0;
             // SAFETY: the calling DRM file is live and the batch owns the lookup reference.
             status(unsafe { crate::slate_xtx_bridge_cs_batch_lookup(batch, drm_file, handle, &mut raw) })?;
@@ -574,25 +712,30 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
             Ok(bo)
         });
         // Even a partial list drops its last GEM references outside the memory mutex.
-        Ok((entries, reservations, resolved))
+        Ok((reservations, resolved))
     }).ok_or(Error::NoDevice)??;
     let count = resolved.map_err(|error| note_no_memory("resolve", None, error))?;
-    // Every gang member needs an IB. A single-IB submission publishes just one fence.
-    let slots = parsed.num_ibs.min(cs::GANG_SIZE);
-    // SAFETY: the batch owns the resolved objects and has not been locked before.
-    status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) })
-        .map_err(|error| note_no_memory("reservation lock", None, error))?;
-    for (i, entry) in entries[..count].iter().enumerate() {
-        let mut raw = 0;
-        let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
-        // SAFETY: every entry is referenced and its reservation is locked.
-        status(unsafe { crate::slate_xtx_bridge_cs_batch_input(reservations.0, i as u32, explicit as u32, &mut raw) })?;
-        if raw != 0 {
-            let fence = FenceHold::adopt(&sync, raw)?;
-            cs::keep_reservation_fence(&mut sync, cookie, &mut parsed, &mut bufs, fence)?;
+    let entries: &mut [ReserveEntry] = match overflow_entries.as_mut() {
+        Some(slice) => &mut slice[..count],
+        None => &mut entries_inline[..count],
+    };
+    if reservations.0 != 0 {
+        // Every gang member needs an IB. A single-IB submission publishes just one fence.
+        let slots = parsed.num_ibs.min(cs::GANG_SIZE);
+        // SAFETY: the batch owns the resolved objects and has not been locked before.
+        status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) })
+            .map_err(|error| note_no_memory("reservation lock", None, error))?;
+        for (i, entry) in entries.iter().enumerate() {
+            let mut raw = 0;
+            let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
+            // SAFETY: every entry is referenced and its reservation is locked.
+            status(unsafe { crate::slate_xtx_bridge_cs_batch_input(reservations.0, i as u32, explicit as u32, &mut raw) })?;
+            if raw != 0 {
+                let fence = FenceHold::adopt(&sync, raw)?;
+                cs::keep_reservation_fence(&mut sync, cookie, &mut parsed, &mut bufs, fence)?;
+            }
         }
     }
-    let entries = &mut entries[..count];
     let leader = with_memory(index, |state| -> Result<Option<FenceHold>> {
         let reservation = cs::prepare_resolved_buffers(
             &mut state.manager, &mut state.bridge, &mut state.fences,
@@ -603,10 +746,6 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         if let Err(error) = video {
             state.manager.release(reservation);
             return Err(error);
-        }
-
-        if state.boot_samples != 0 {
-            log_boot_cp_ibs(state, FileId(file), &bufs.ibs[..parsed.num_ibs]);
         }
 
         let submitted = plan_and_push(
@@ -681,13 +820,16 @@ fn plan_and_push(
                 plan: &cs::Plan,
                 state: &mut MemoryState| {
         let submitted = with_submission(bridge, device, |hw, s, sched, contexts, objects| {
+            sched.reclaim_full_rings(hw, s, objects);
             let submitted = cs::push_submit_with_fences(
                 sched, contexts, s, hw, objects, caller, parsed, bufs, prepared, plan,
                 &mut |fence, dma, usage| {
                     cs::publish_fence(&mut state.manager, entries, file, fence, usage)?;
-                    let write = usage == slate_xtx::memory::fences::Usage::Write;
-                    // SAFETY: the job owns dma; every locked reservation has a slot for this timeline.
-                    unsafe { crate::slate_xtx_bridge_cs_batch_publish(reservations.0, dma, write as u32) };
+                    if reservations.0 != 0 {
+                        let write = usage == slate_xtx::memory::fences::Usage::Write;
+                        // SAFETY: the job owns dma; every locked reservation has a slot for this timeline.
+                        unsafe { crate::slate_xtx_bridge_cs_batch_publish(reservations.0, dma, write as u32) };
+                    }
                     Ok(())
                 },
             )?;
@@ -735,9 +877,7 @@ fn plan_and_push(
     with_device(index, |bridge, device| push(bridge, device, bufs, plan, state)).ok_or(Error::NoDevice)?
 }
 
-fn get32(arg: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([arg[offset], arg[offset + 1], arg[offset + 2], arg[offset + 3]])
-}
+use slate_xtx::uapi::get32;
 
 /// amdgpu_bo_list_ioctl: handles are resolved to buffer ids under the memory lock.
 fn bo_list_ioctl(index: usize, file: u32, arg: &mut [u8]) -> Result<()> {

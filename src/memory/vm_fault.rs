@@ -109,8 +109,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
     }
 }
 
-/// VRAM upstream keeps out of the client figures (AMDGPU_VM_RESERVED_VRAM).
-pub const VM_RESERVED_VRAM: u64 = 8 << 20;
+pub use crate::memory::vram::VM_RESERVED_VRAM;
 
 /// Heap sizes in bytes, as amdgpu_info_ioctl computes them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

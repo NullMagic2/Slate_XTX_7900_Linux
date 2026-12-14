@@ -9,9 +9,6 @@ pub mod budget;
 pub mod coredump;
 pub mod inject;
 pub mod ladder;
-// Historical mailbox model for hosted tests only. No adapter reset in the driver.
-#[cfg(not(target_os = "none"))]
-pub mod mode1;
 pub mod timeout;
 pub mod userq;
 pub mod vram_magic;

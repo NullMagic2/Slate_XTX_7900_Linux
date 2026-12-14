@@ -24,6 +24,7 @@ use slate_xtx::memory::bo::{BoId, BoRecord, Metadata};
 use slate_xtx::memory::bridge::{GemPublisher, MemoryBridge, UserBridge};
 use slate_xtx::memory::buddy::Buddy;
 use slate_xtx::memory::extents::Extent;
+use slate_xtx::memory::fences::FenceOps;
 use slate_xtx::memory::gtt::{GartLayout, GTT_DEFAULT_RAM_DIVISOR};
 use slate_xtx::memory::manager::{
     FileRecord, MemoryConfig, MemoryManager, MemoryParts, MemoryStorage, BO_CAPACITY, DIRECTORY_CAPACITY,
@@ -34,8 +35,7 @@ use slate_xtx::memory::placement::FaultTarget;
 use slate_xtx::memory::vm::Directory;
 use slate_xtx::memory::vram::VRAM_PAGE_SHIFT;
 use slate_xtx::owners::{BridgeObject, OwnerKind, ReleaseFn};
-use slate_xtx::reserve::floor::KernelFloor;
-use slate_xtx::reserve::ledger::{Client, CLIENT_CAPACITY};
+use slate_xtx::reserve::ledger::{Client, KernelFloor, CLIENT_CAPACITY};
 use slate_xtx::reserve::pool::ReserveUse;
 use slate_xtx::uapi::file::FileId;
 use slate_xtx::uapi::{gem, AmdgpuIoctl};
@@ -80,13 +80,7 @@ const SLOT_EMPTY: u8 = 0;
 const SLOT_ATTACHED: u8 = 1;
 const SLOT_DETACHING: u8 = 2;
 
-fn status(code: i32) -> Result<()> {
-    if code < 0 {
-        Err(Error::from_errno(code as i64))
-    } else {
-        Ok(())
-    }
-}
+use crate::status;
 
 /// A typed array in one kernel buffer; every element is initialised on creation and
 /// dropped before the buffer is freed.
@@ -260,17 +254,6 @@ impl MemoryBridge for KernelMemory {
         crate::submit::engine_submit(self.cookie, EngineOp::Fill { destination, value }, bytes)
     }
 
-    // The desktop faulted on entries written through the SDMA staging path.
-    // Page tables are CPU-visible and use the same BAR writes as reset recovery.
-    // SDMA still handles buffer copies and fills.
-    fn page_tables_on_engine(&self) -> bool {
-        false
-    }
-
-    fn engine_wait(&mut self, fence: &FenceRef, timeout_ms: u64) -> Result<()> {
-        slate_xtx::memory::fences::FenceOps::wait(&mut JobFences::locked(self.cookie as usize - 1), fence, timeout_ms)
-    }
-
     fn vram_write(&mut self, offset: u64, source: &[u8]) -> Result<()> {
         crate::require_present(self.vram)?;
         // SAFETY: the VRAM mapping outlives the slot; source is a live slice.
@@ -298,15 +281,20 @@ impl MemoryBridge for KernelMemory {
         // The GART write was already flushed through HDP. Serialize MES
         // submissions under the device lock, nested inside the memory lock.
         let index = crate::device_index(self.cookie).ok_or(Error::NoDevice)?;
-        if let Some(result) = crate::with_device(index, |bridge, device| {
-            if !device.submit.mes.sched_ready {
-                return None;
+        if !crate::recovery::mes_backoff_active(index) {
+            if let Some(result) = crate::with_device(index, |bridge, device| {
+                if !device.submit.mes.sched_ready {
+                    return None;
+                }
+                Some(slate_xtx::device::probe::with_submission(bridge, device, |hw, s, _, _, _| {
+                    slate_xtx::ip::mes11::flush_tlb(hw, s, 0, FLUSH_TYPE_LEGACY)
+                }).flatten())
+            }).flatten() {
+                if result != Err(Error::TimedOut) {
+                    return result;
+                }
+                crate::recovery::note_mes_timeout(index);
             }
-            Some(slate_xtx::device::probe::with_submission(bridge, device, |hw, s, _, _, _| {
-                slate_xtx::ip::mes11::flush_tlb(hw, s, 0, FLUSH_TYPE_LEGACY)
-            }).flatten())
-        }).flatten() {
-            return result;
         }
         let mut registers = self.registers();
         flush_tlb(&mut registers, &MMHUB_REGS, 0, FLUSH_TYPE_LEGACY)?;
@@ -455,7 +443,6 @@ pub struct MemoryState {
     pub manager: MemoryManager<KernelStorage>,
     pub bridge: KernelMemory,
     pub fences: JobFences,
-    pub boot_samples: u8,
 }
 
 /// One device's memory. The state word and the C mutex of the same index guard the cell.
@@ -466,6 +453,7 @@ struct MemorySlot {
     max_pfn: AtomicU64,
     pending: [AtomicU64; PENDING_WORDS],
     any_pending: AtomicBool,
+    any_faults: AtomicBool,
     /// GPU page faults from the interrupt work, recorded on the next memory-lock pass.
     faults: [FaultCell; FAULT_CELLS],
     inner: UnsafeCell<Option<MemoryState>>,
@@ -514,6 +502,7 @@ static SLOTS: [MemorySlot; MAX_DEVICES] = [const {
         max_pfn: AtomicU64::new(0),
         pending: [const { AtomicU64::new(0) }; PENDING_WORDS],
         any_pending: AtomicBool::new(false),
+        any_faults: AtomicBool::new(false),
         faults: [const { FaultCell::empty() }; FAULT_CELLS],
         inner: UnsafeCell::new(None),
     }
@@ -543,7 +532,9 @@ fn process_pending(slot: &MemorySlot, state: &mut MemoryState) {
     }
 
     state.manager.reap(&mut state.bridge, &mut state.fences);
-    record_faults(slot, state);
+    if slot.any_faults.swap(false, Ordering::AcqRel) {
+        record_faults(slot, state);
+    }
 }
 
 /// Records queued GPU page faults in their VMs and logs them under the per-VM rate limit.
@@ -595,6 +586,30 @@ pub fn try_snapshot(index: usize, f: impl FnOnce(&mut MemoryState)) -> bool {
     // SAFETY: paired with successful trylock above.
     unsafe { slate_xtx_bridge_memory_unlock(index as u32) };
     result.is_some()
+}
+
+/// Runs f with the device's memory state under its lock without pending/kick work;
+/// used for short read-only lookups followed immediately by a full with_memory call.
+pub fn with_memory_lookup<R>(index: usize, f: impl FnOnce(&mut MemoryState) -> R) -> Option<R> {
+    let slot = SLOTS.get(index)?;
+
+    if slot.state.load(Ordering::Acquire) != SLOT_ATTACHED {
+        return None;
+    }
+
+    // SAFETY: index is a valid lock index; process context may sleep.
+    if unsafe { slate_xtx_bridge_memory_lock(index as u32) } < 0 {
+        return None;
+    }
+
+    // SAFETY: the memory lock of this index is held, so this thread alone uses the cell.
+    let inner = unsafe { &mut *slot.inner.get() };
+    let result = inner.as_mut().map(f);
+
+    // SAFETY: releases the lock taken above.
+    unsafe { slate_xtx_bridge_memory_unlock(index as u32) };
+
+    result
 }
 
 /// Runs f with the device's memory state under its lock; None when not attached.
@@ -736,9 +751,7 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, device: &ProbedDevice) -> Re
     // still taken so a racing fault on a stale object waits for a consistent slot.
     unsafe {
         slate_xtx_bridge_memory_lock(index as u32);
-        *slot.inner.get() = Some(MemoryState {
-            manager, bridge, fences: JobFences::locked(index), boot_samples: crate::submit::CP_BOOT_SAMPLE_LIMIT,
-        });
+        *slot.inner.get() = Some(MemoryState { manager, bridge, fences: JobFences::locked(index) });
         slate_xtx_bridge_memory_unlock(index as u32);
     }
 
@@ -945,19 +958,73 @@ fn run_gem(
 
     gem::before_lock(&mut user, drm_file, ioctl, argument, slot.max_pfn.load(Ordering::Relaxed))?;
 
-    let after = with_memory(index, |state| {
-        // amdgpu_userq_gem_va_unmap_validate: a range a user queue uses goes only after
-        // the process's queues came off the hardware (M12).
-        if let Some((va, size)) = gem::va_unmap_range(ioctl, argument) {
-            crate::userq::before_va_unmap(index, file, va, size)?;
-        }
-        gem::handle(&mut state.manager, &mut state.bridge, &mut state.fences, file, ioctl, argument, staging)
-            .unwrap_or(Err(Error::InvalidArgument))
-    })
-    .ok_or(Error::NoDevice)??;
+    let after = if let Some(range) = gem::va_unmap_range(ioctl, argument) {
+        gem_va_remove(index, file, range, argument)?
+    } else {
+        with_memory(index, |state| {
+            gem::handle(&mut state.manager, &mut state.bridge, &mut state.fences, file, ioctl, argument, staging)
+                .unwrap_or(Err(Error::InvalidArgument))
+        })
+        .ok_or(Error::NoDevice)??
+    };
 
     let mut fences = JobFences::unlocked(index);
     gem::after_unlock(&mut user, &mut fences, drm_file, after, argument, staging)
+}
+
+struct UnmapFences {
+    jobs: JobFences,
+    pending: Option<(FenceRef, u64)>,
+}
+
+impl FenceOps for UnmapFences {
+    fn is_signaled(&mut self, fence: &FenceRef) -> bool {
+        self.jobs.is_signaled(fence)
+    }
+
+    fn wait(&mut self, fence: &FenceRef, timeout_ms: u64) -> Result<()> {
+        if self.is_signaled(fence) {
+            return Ok(());
+        }
+        self.pending = Some((*fence, timeout_ms));
+        Err(Error::Again)
+    }
+}
+
+#[inline(never)]
+fn gem_va_remove(index: usize, file: FileId, (va, size): (u64, u64), argument: &mut [u8]) -> Result<gem::After> {
+    let mut fences = UnmapFences { jobs: JobFences::unlocked(index), pending: None };
+    let mut deadline = None;
+    loop {
+        let result = with_memory(index, |state| {
+            crate::userq::before_va_unmap(index, file, va, size)?;
+            gem::handle(
+                &mut state.manager,
+                &mut state.bridge,
+                &mut fences,
+                file,
+                AmdgpuIoctl::GemVa,
+                argument,
+                &mut [],
+            )
+            .unwrap_or(Err(Error::InvalidArgument))
+        })
+        .ok_or(Error::NoDevice)?;
+        let (Err(Error::Again), Some((fence, timeout_ms))) = (&result, fences.pending.take()) else {
+            return result;
+        };
+
+        // No PTE changed. Sleep without blocking other clients, then validate
+        // the mapping and its current fences again under the memory mutex.
+        const NS_PER_MS: u64 = 1_000_000;
+        // SAFETY: reads the kernel's monotonic clock.
+        let now = unsafe { slate_xtx_bridge_monotonic_ns() };
+        let end = *deadline.get_or_insert_with(|| now.saturating_add(timeout_ms.saturating_mul(NS_PER_MS)));
+        if now >= end {
+            return Err(Error::TimedOut);
+        }
+        fences.jobs.wait(&fence, (end - now).div_ceil(NS_PER_MS))?;
+    }
 }
 
 /// prepare_suspend for the power code (PM06): sizes the move of VRAM to system RAM,
@@ -1135,6 +1202,7 @@ pub fn queue_vm_fault(index: usize, vm_id: u64, address: u64, status: u32, vmhub
             cell.status_hub.store(((status as u64) << 32) | vmhub as u64, Ordering::Relaxed);
             cell.time_ms.store(time_ms, Ordering::Relaxed);
             cell.state.store(FAULT_READY, Ordering::Release);
+            slot.any_faults.store(true, Ordering::Release);
 
             // SAFETY: as in gem_free: detach waits for notifying to reach zero
             // before it cancels the work.

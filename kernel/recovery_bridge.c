@@ -19,6 +19,7 @@
 #include <linux/pci.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
@@ -135,6 +136,70 @@ int slate_xtx_bridge_drm_wedged(u64 drm_handle, u32 needs_rebind, u64 pid)
 
     slate_timeout_comm(pid, &comm);
     return slate_xtx_send_wedged(drm, needs_rebind != 0, pid, comm);
+}
+
+static bool slate_is_protected_desktop_comm(const char *comm)
+{
+    static const char *const protected_comms[] = {
+        "gnome-shell",
+        "Xorg",
+        "Xwayland",
+        "kwin_wayland",
+        "kwin_x11",
+        "sway",
+        "Hyprland",
+        "mutter",
+        "weston",
+        "systemd",
+        "dbus-daemon",
+        "gdm",
+        "gdm-wayland-ses",
+        "gdm3",
+    };
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(protected_comms); i++) {
+        if (!strcmp(comm, protected_comms[i]))
+            return true;
+    }
+    return false;
+}
+
+/* Last-resort containment: terminate a misbehaving non-desktop user process
+ * so its GPU queues and VRAM are released before it can wedge the desktop. */
+int slate_xtx_bridge_kill_process(u64 pid)
+{
+    struct pid *task_pid;
+    struct task_struct *task;
+    char comm[TASK_COMM_LEN] = "";
+    int rc = -ESRCH;
+
+    if (pid <= 1)
+        return -EPERM;
+
+    task_pid = find_get_pid((pid_t)pid);
+    if (!task_pid)
+        return -ESRCH;
+
+    task = get_pid_task(task_pid, PIDTYPE_TGID);
+    put_pid(task_pid);
+    if (!task)
+        return -ESRCH;
+
+    get_task_comm(comm, task);
+    if ((task->flags & (PF_KTHREAD | PF_EXITING)) || slate_is_protected_desktop_comm(comm)) {
+        pr_warn("slate_xtx_7900: refusing last-resort kill of protected process pid=%llu comm=%*pE\n",
+                pid, (int)strnlen(comm, sizeof(comm)), comm);
+        put_task_struct(task);
+        return -EPERM;
+    }
+
+    rc = send_sig_info(SIGKILL, SEND_SIG_PRIV, task);
+    if (!rc)
+        pr_warn("slate_xtx_7900: last-resort SIGKILL sent to misbehaving GPU process pid=%llu comm=%*pE\n",
+                pid, (int)strnlen(comm, sizeof(comm)), comm);
+    put_task_struct(task);
+    return rc;
 }
 
 /* Fixed per-device devcoredump slot backed by RS01 reserve pages (zero kmalloc, RC17). */
@@ -271,7 +336,7 @@ static struct slate_xtx_recovery_work slate_xtx_recovery_works[SLATE_XTX_MAX_DEV
 void slate_xtx_bridge_recovery_work_queue(u32 index)
 {
     if (index < SLATE_XTX_MAX_DEVICES)
-        queue_work(system_wq, &slate_xtx_recovery_works[index].work);
+        queue_work(system_unbound_wq, &slate_xtx_recovery_works[index].work);
 }
 
 void slate_xtx_bridge_recovery_work_cancel(u32 index)

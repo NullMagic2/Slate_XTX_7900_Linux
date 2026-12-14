@@ -19,7 +19,7 @@ use slate_xtx::reserve::ledger::{DEFAULT_RESERVED_VRAM_MB, MIB, MIN_RESERVED_VRA
 use slate_xtx::reserve::pool::{
     reserve_pages, EmergencyPool, ReserveGrant, ReserveUse, DEFAULT_RESERVE_MB, FENCE_RESERVE_OBJECTS,
 };
-use slate_xtx::reserve::restore::RESTORE_PERIOD_NS;
+use slate_xtx::reserve::pressure::RESTORE_PERIOD_NS;
 use slate_xtx::reserve::telemetry::{write_attribute, write_clients, Attribute, Snapshot};
 use slate_xtx::uapi::file::FileId;
 use slate_xtx::uapi::reserve::RESERVE_IOCTL;
@@ -75,17 +75,7 @@ static RESERVES: [ReserveSlot; MAX_DEVICES] = [const {
     }
 }; MAX_DEVICES];
 
-fn status(code: i32) -> Result<()> {
-    if code < 0 {
-        Err(Error::from_errno(code as i64))
-    } else {
-        Ok(())
-    }
-}
-
-fn index_of(cookie: u64) -> Option<usize> {
-    (cookie as usize).checked_sub(1).filter(|index| *index < MAX_DEVICES)
-}
+use crate::{slot_index as index_of, status};
 
 /// Runs f on a device's emergency pool under the page pool lock.
 fn with_pool<R>(index: usize, f: impl FnOnce(&mut EmergencyPool<KernelSlice<u64>>) -> R) -> Option<R> {

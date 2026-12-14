@@ -100,21 +100,7 @@ pub const FENCE_TO_HANDLE_ARG_BYTES: usize = 32;
 /// How long one wait slice lasts before the device is polled again.
 pub const WAIT_SLICE_NS: u64 = 10_000_000;
 
-fn get32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
-}
-
-fn get64(bytes: &[u8], offset: usize) -> u64 {
-    get32(bytes, offset) as u64 | (get32(bytes, offset + 4) as u64) << 32
-}
-
-fn put32(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
+use crate::uapi::{get32, get64, put32, put64};
 
 /// An IB chunk (struct drm_amdgpu_cs_chunk_ib).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -508,6 +494,7 @@ pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
         entries.last().map(|entry| (entry.bo.id, offset)).ok_or(Error::InvalidArgument)
     }).transpose()?;
     let reservation = mm.reserve(entries)?;
+    mm.reserve_vm(file);
     if let Err(error) = mm.validate(bridge, fences, &reservation, entries) {
         mm.release(reservation);
         return Err(error);
@@ -563,7 +550,14 @@ pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
                 }
             })
         } else {
-            mm.for_each_fence(entry.bo.id, |fence, _write| collect(*fence))
+            let clear = mm.record(entry.bo.id).map(|bo| bo.kernel_fence);
+            let collected = mm.for_each_fence(entry.bo.id, |fence, _write| collect(*fence));
+            clear.and_then(|fence| {
+                if let Some(clear) = fence {
+                    collect(clear);
+                }
+                collected
+            })
         };
         if overflow || result.is_err() {
             mm.release(reservation);

@@ -11,10 +11,9 @@ use core::fmt::{self, Write};
 use core::ops::DerefMut;
 
 use crate::memory::vm_fault::MemoryInfo;
-use crate::reserve::floor::KernelFloor;
-use crate::reserve::ledger::{Client, ClientId, Ledger, LedgerTotals, MIB};
+use crate::reserve::ledger::{Client, ClientId, KernelFloor, Ledger, LedgerTotals, MIB};
 use crate::reserve::pool::{ReserveStats, ReserveUse, PAGES_PER_MIB};
-use crate::reserve::throttle::MoveStats;
+use crate::reserve::pressure::MoveStats;
 
 /// sysfs attributes of the reserve group, in the order of the C attribute table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

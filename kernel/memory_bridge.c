@@ -148,13 +148,40 @@ static bool slate_xtx_huge_caching(struct page *page, bool cached)
     return done;
 }
 
-/* One fresh page on the device's NUMA node (ttm_pool allocates with dev_to_node). */
-static struct page *slate_xtx_fresh_page(struct slate_xtx_pages *pages)
+/* Pages batched per PAT cache-attribute change on allocation and release. */
+#define SLATE_XTX_WC_BATCH 32
+
+/* Gives a page back to the page allocator, write-back again if it was write-combined. */
+static void slate_xtx_free_page(struct page *page, bool cached)
+{
+    if (!cached)
+        set_pages_array_wb(&page, 1);
+    __free_page(page);
+}
+
+/* Restores write-back PAT in one batch and frees count pages. */
+static void slate_xtx_free_batch(struct page **batch, u64 count, bool cached)
+{
+    bool wb = cached;
+    u64 i;
+
+    if (!count)
+        return;
+    if (!cached)
+        wb = !set_pages_array_wb(batch, count);
+    for (i = 0; i < count; i++)
+        slate_xtx_free_page(batch[i], wb);
+}
+
+/* One fresh page on the device's NUMA node (ttm_pool allocates with dev_to_node).
+ * Sets *needs_wc when a single 4 KiB page still needs write-combined PAT. */
+static struct page *slate_xtx_fresh_page(struct slate_xtx_pages *pages, bool *needs_wc)
 {
     const gfp_t gfp = GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN;
     int node = dev_to_node(pages->dev);
     struct page *page;
 
+    *needs_wc = false;
     if (!pages->huge_failed && !pages->spare_count && pages->count - pages->filled >= SLATE_XTX_HUGE_PAGES) {
         /* Avoid synchronous compaction while the device memory lock is held.
          * After a miss, fall back once for this array, not once per 4 KiB page. */
@@ -174,10 +201,8 @@ static struct page *slate_xtx_fresh_page(struct slate_xtx_pages *pages)
     }
 
     page = alloc_pages_node(node, gfp | __GFP_RETRY_MAYFAIL, 0);
-    if (page && !pages->cached && set_pages_array_wc(&page, 1)) {
-        __free_page(page);
-        page = NULL;
-    }
+    if (page && !pages->cached)
+        *needs_wc = true;
 
     return page;
 }
@@ -185,13 +210,16 @@ static struct page *slate_xtx_fresh_page(struct slate_xtx_pages *pages)
 /* Pages of a 2 MiB allocation the array did not use go back to the allocator. */
 static void slate_xtx_drop_spare(struct slate_xtx_pages *pages)
 {
-    while (pages->spare_count) {
-        struct page *page = pages->spare++;
+    struct page *batch[SLATE_XTX_WC_BATCH];
 
-        pages->spare_count--;
-        if (!pages->cached)
-            set_pages_array_wb(&page, 1);
-        __free_page(page);
+    while (pages->spare_count) {
+        u32 count = min_t(u32, pages->spare_count, ARRAY_SIZE(batch));
+        u32 i;
+
+        for (i = 0; i < count; i++)
+            batch[i] = pages->spare++;
+        pages->spare_count -= count;
+        slate_xtx_free_batch(batch, count, pages->cached);
     }
 }
 
@@ -302,14 +330,6 @@ u64 slate_xtx_bridge_monotonic_ns(void)
 
 /* ---- system page arrays */
 
-/* Gives a page back to the page allocator, write-back again if it was write-combined. */
-static void slate_xtx_free_page(struct page *page, bool cached)
-{
-    if (!cached)
-        set_pages_array_wb(&page, 1);
-    __free_page(page);
-}
-
 int slate_xtx_bridge_pages_create(u64 pdev, u64 cookie, u64 count, u32 cached, u64 *handle)
 {
     struct pci_dev *device = (struct pci_dev *)(uintptr_t)pdev;
@@ -341,51 +361,101 @@ int slate_xtx_bridge_pages_create(u64 pdev, u64 cookie, u64 count, u32 cached, u
 
 /*
  * Appends n pages: a non-zero entry of reuse is a pooled page of the right caching,
- * cleared here; zero means a fresh page. Each is mapped for the device. On failure the
- * pages appended so far stay in place for the caller's release.
+ * cleared here; zero means a fresh page. Fresh 4 KiB write-combined pages change PAT
+ * in batches so a fallback from 2 MiB pages never stalls on per-page cache flushes.
  */
 int slate_xtx_bridge_pages_fill(u64 handle, const u64 *reuse, u64 n)
 {
     struct slate_xtx_pages *pages = (struct slate_xtx_pages *)(uintptr_t)handle;
-    u64 i;
+    struct page *batch[SLATE_XTX_WC_BATCH];
+    struct page *wc_list[SLATE_XTX_WC_BATCH];
+    u64 base = 0;
+    u64 fail_index = 0;
 
     if (n > pages->count - pages->filled)
         return -EINVAL;
 
-    for (i = 0; i < n; i++) {
-        struct page *page = (struct page *)(uintptr_t)reuse[i];
-        dma_addr_t bus;
+    while (base < n) {
+        u64 chunk = min_t(u64, n - base, ARRAY_SIZE(batch));
+        u64 got = 0;
+        u64 wc_count = 0;
+        u64 ready_count = 0;
+        u64 j;
 
-        if (page) {
-            clear_highpage(page);
-        } else {
-            /* Write-combined pages avoid a cached alias (ttm_pool), set as they come. */
-            page = slate_xtx_fresh_page(pages);
-            if (!page)
-                goto fail_from;
+        for (j = 0; j < chunk; j++) {
+            struct page *page = (struct page *)(uintptr_t)reuse[base + j];
+            bool needs_wc = false;
+
+            if (page) {
+                clear_highpage(page);
+            } else {
+                page = slate_xtx_fresh_page(pages, &needs_wc);
+                if (!page) {
+                    fail_index = base + j + 1;
+                    goto fail_chunk;
+                }
+            }
+
+            batch[got++] = page;
+            if (needs_wc)
+                wc_list[wc_count++] = page;
         }
 
-        bus = dma_map_page(pages->dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        if (dma_mapping_error(pages->dev, bus)) {
-            slate_xtx_free_page(page, pages->cached);
-            goto fail_from;
+        if (wc_count && set_pages_array_wc(wc_list, wc_count)) {
+            fail_index = base + chunk;
+            goto fail_chunk;
         }
 
-        pages->pages[pages->filled] = page;
-        pages->dma[pages->filled] = bus;
-        pages->filled++;
+        for (j = 0; j < chunk; j++) {
+            dma_addr_t bus = dma_map_page(pages->dev, batch[j], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+
+            if (dma_mapping_error(pages->dev, bus)) {
+                slate_xtx_free_batch(&batch[j], chunk - j, pages->cached);
+                fail_index = base + chunk;
+                goto fail_reuse;
+            }
+
+            pages->pages[pages->filled] = batch[j];
+            pages->dma[pages->filled] = bus;
+            pages->filled++;
+        }
+
+        base += chunk;
+        continue;
+
+    fail_chunk:
+        /* Fresh 4 KiB pages are still WB; pooled and split-huge pages match pages->cached. */
+        for (j = 0; j < got; j++) {
+            u64 k;
+            bool is_wb = false;
+
+            for (k = 0; k < wc_count; k++) {
+                if (wc_list[k] == batch[j]) {
+                    is_wb = true;
+                    break;
+                }
+            }
+            if (is_wb)
+                __free_page(batch[j]);
+            else
+                batch[ready_count++] = batch[j];
+        }
+        slate_xtx_free_batch(batch, ready_count, pages->cached);
+        goto fail_reuse;
     }
 
+    if (!pages->cached)
+        wmb();
     if (pages->filled == pages->count)
         slate_xtx_drop_spare(pages);
 
     return 0;
 
-fail_from:
+fail_reuse:
     /* Pooled pages not yet placed go back to the allocator, not to a leak. */
-    for (i++; i < n; i++)
-        if (reuse[i])
-            slate_xtx_free_page((struct page *)(uintptr_t)reuse[i], pages->cached);
+    for (; fail_index < n; fail_index++)
+        if (reuse[fail_index])
+            slate_xtx_free_page((struct page *)(uintptr_t)reuse[fail_index], pages->cached);
     slate_xtx_drop_spare(pages);
     return -ENOMEM;
 }
@@ -428,14 +498,15 @@ void slate_xtx_bridge_pages_facts(u64 handle, u64 *cookie, u32 *cached)
     *cached = pages->cached;
 }
 
-/* Frees the array; pages still in it go back to the page allocator. */
+/* Frees the array; pages still in it go back to the page allocator in batches. */
 void slate_xtx_bridge_pages_free(u64 handle)
 {
     struct slate_xtx_pages *pages = (struct slate_xtx_pages *)(uintptr_t)handle;
-    u64 page;
+    u64 raw[SLATE_XTX_WC_BATCH];
+    u64 taken;
 
-    while (slate_xtx_bridge_pages_drain(handle, &page, 1))
-        slate_xtx_free_page((struct page *)(uintptr_t)page, pages->cached);
+    while ((taken = slate_xtx_bridge_pages_drain(handle, raw, ARRAY_SIZE(raw))) != 0)
+        slate_xtx_bridge_pages_release_raw(raw, taken, pages->cached);
     slate_xtx_drop_spare(pages);
 
     kvfree(pages->dma);
@@ -452,14 +523,10 @@ void slate_xtx_bridge_pages_release_raw(const u64 *list, u64 n, u32 cached)
      * allocation, instead of a separate cache/TLB change for every 4 KiB. */
     while (n) {
         u64 count = min_t(u64, n, ARRAY_SIZE(batch));
-        bool wb = cached;
 
         for (i = 0; i < count; i++)
             batch[i] = (struct page *)(uintptr_t)list[i];
-        if (!cached)
-            wb = !set_pages_array_wb(batch, count);
-        for (i = 0; i < count; i++)
-            slate_xtx_free_page(batch[i], wb);
+        slate_xtx_free_batch(batch, count, cached);
         list += count;
         n -= count;
     }
@@ -1603,10 +1670,15 @@ struct slate_cs_batch {
 
 u64 slate_xtx_bridge_cs_batch_create(u32 capacity)
 {
-    struct slate_cs_batch *batch = kvzalloc(struct_size(batch, objects, (size_t)capacity * 2), GFP_KERNEL);
+    size_t bytes = struct_size((struct slate_cs_batch *)NULL, objects, (size_t)capacity * 2);
+    struct slate_cs_batch *batch = bytes <= PAGE_SIZE ? kmalloc(bytes, GFP_KERNEL) : kvmalloc(bytes, GFP_KERNEL);
 
-    if (batch)
+    if (batch) {
         batch->capacity = capacity;
+        batch->count = 0;
+        batch->unique = 0;
+        batch->locked = false;
+    }
     return (u64)(uintptr_t)batch;
 }
 
@@ -1660,14 +1732,36 @@ int slate_xtx_bridge_cs_batch_lock(u64 handle, u32 slots)
 {
     struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
     struct drm_gem_object **locks = batch->objects + batch->capacity;
-    unsigned int i;
+    unsigned int i, j;
     int ret;
 
-    memcpy(locks, batch->objects, array_size(batch->count, sizeof(*locks)));
-    sort(locks, batch->count, sizeof(*locks), slate_resv_cmp, NULL);
-    for (i = 0; i < batch->count; i++) {
-        if (!batch->unique || locks[i]->resv != locks[batch->unique - 1]->resv)
-            locks[batch->unique++] = locks[i];
+    if (!batch->count)
+        return 0;
+
+    if (batch->count == 1) {
+        locks[0] = batch->objects[0];
+        batch->unique = 1;
+    } else {
+        memcpy(locks, batch->objects, array_size(batch->count, sizeof(*locks)));
+        if (batch->count <= 16) {
+            for (i = 1; i < batch->count; i++) {
+                struct drm_gem_object *key = locks[i];
+                unsigned long key_resv = (unsigned long)key->resv;
+
+                j = i;
+                while (j > 0 && (unsigned long)locks[j - 1]->resv > key_resv) {
+                    locks[j] = locks[j - 1];
+                    j--;
+                }
+                locks[j] = key;
+            }
+        } else {
+            sort(locks, batch->count, sizeof(*locks), slate_resv_cmp, NULL);
+        }
+        for (i = 0; i < batch->count; i++) {
+            if (!batch->unique || locks[i]->resv != locks[batch->unique - 1]->resv)
+                locks[batch->unique++] = locks[i];
+        }
     }
 
     ret = drm_gem_lock_reservations(locks, batch->unique, &batch->acquire);

@@ -21,11 +21,13 @@ import sys
 import tempfile
 
 DRIVER_DIR = pathlib.Path("/sys/bus/pci/drivers/slate_xtx_7900")
+PCI_DIR = pathlib.Path("/sys/bus/pci/devices")
 
 RULES_DIR = pathlib.Path("/etc/udev/rules.d")
 MODULE_RESERVE = pathlib.Path("/sys/module/slate_xtx_7900/parameters/reserved_vram_mb")
 MIN_MIB = 512
 MAX_GUI_MIB = 8192
+DEFAULT_MIN_FREE = "2G"
 DRM_DIR = pathlib.Path("/sys/class/drm")
 DRI_DIR = pathlib.Path("/dev/dri")
 
@@ -261,25 +263,109 @@ def command_query(arguments):
         print_figures(figures)
 
 
+def pci_device_ids(pci_slot):
+    """Returns 'vendor:device' hex pair (e.g. '1002:744c') from sysfs, or None."""
+    device_dir = PCI_DIR / pci_slot
+    try:
+        vendor = (device_dir / "vendor").read_text().strip().removeprefix("0x").lower()
+        device = (device_dir / "device").read_text().strip().removeprefix("0x").lower()
+        return f"{vendor}:{device}" if vendor and device else None
+    except OSError:
+        return None
+
+
+def vram_headroom(card):
+    """Returns (free_bytes_or_None, under_pressure) for a Slate card."""
+    card_dir = DRIVER_DIR / card
+    free_bytes = None
+    try:
+        total = int((card_dir / "mem_info_vram_total").read_text().strip())
+        used = int((card_dir / "mem_info_vram_used").read_text().strip())
+        free_bytes = max(0, total - used)
+    except (OSError, ValueError):
+        pass
+
+    under_pressure = False
+    try:
+        for line in (card_dir / "reserve" / "vram_moves").read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "under_pressure":
+                under_pressure = int(parts[1]) != 0
+                break
+    except (OSError, ValueError):
+        pass
+
+    return free_bytes, under_pressure
+
+
+def gpu_env(pci_slot):
+    """Environment overrides pinning OpenGL/EGL and Vulkan/DXVK to pci_slot."""
+    env = {"DRI_PRIME": f"pci-{pci_slot.replace(':', '_').replace('.', '_')}"}
+    ids = pci_device_ids(pci_slot)
+    if ids:
+        env["MESA_VK_DEVICE_SELECT"] = f"{ids}!"
+    return env
+
+
+def choose_render_gpu(card, mode, required_bytes):
+    """Selects ('dgpu'|'igpu', pci_slot, reason) dynamically under coordinated mode."""
+    state = gui_state(card)
+    igpu = state["integrated_card"]
+    if mode == "igpu":
+        if not igpu:
+            sys.exit("error: --offload igpu requested, but no active integrated GPU was found")
+        return "igpu", igpu, "requested"
+    if mode == "dgpu":
+        return "dgpu", card, "requested"
+
+    if state["shared"] and igpu:
+        free_bytes, under_pressure = vram_headroom(card)
+        if under_pressure:
+            return "igpu", igpu, "dGPU VRAM under pressure"
+        if free_bytes is not None and free_bytes < required_bytes:
+            return "igpu", igpu, f"dGPU free VRAM {free_bytes >> 20} MiB < {required_bytes >> 20} MiB"
+
+    return "dgpu", card, "dGPU has headroom"
+
+
 def command_run(arguments):
-    """Reserves VRAM for this process, then becomes the program; exec keeps the pid and
-    the open node, so the reservation lasts exactly as long as the program."""
+    """Optionally reserves VRAM, selects dGPU or iGPU dynamically in coordinated mode,
+    and execs the program so any reservation lasts exactly as long as the program."""
     if not arguments.program:
         sys.exit("error: give a program after --")
 
-    fd = os.open(render_node(pick_card(arguments.card)), os.O_RDWR)
-    os.set_inheritable(fd, True)
+    card = pick_card(arguments.card)
+    reserve_req = size_bytes(arguments.reserve) if arguments.reserve else 0
+    min_free = size_bytes(arguments.min_free) if arguments.min_free else (reserve_req or size_bytes(DEFAULT_MIN_FREE))
+    target, target_slot, reason = choose_render_gpu(card, arguments.offload, min_free)
 
-    try:
-        if arguments.desktop:
-            reserve_ioctl(fd, OP_REGISTER_DESKTOP)
+    fd = None
+    if target == "dgpu" and (reserve_req or arguments.desktop):
+        fd = os.open(render_node(card), os.O_RDWR)
+        os.set_inheritable(fd, True)
+        try:
+            if arguments.desktop:
+                reserve_ioctl(fd, OP_REGISTER_DESKTOP)
+            if reserve_req:
+                figures = reserve_ioctl(fd, OP_SET_APP, reserve_req)
+                print(
+                    f"reserved {figures['client_reserved'] >> 20} MiB; "
+                    f"protected total {figures['protected_total'] >> 20} MiB",
+                    file=sys.stderr,
+                )
+        except OSError as error:
+            os.close(fd)
+            fd = None
+            state = gui_state(card)
+            if arguments.offload == "auto" and state["shared"] and state["integrated_card"] and not arguments.desktop:
+                target = "igpu"
+                target_slot = state["integrated_card"]
+                reason = f"dGPU reservation refused ({error.strerror})"
+            else:
+                sys.exit(f"error: reservation refused: {error.strerror}")
 
-        figures = reserve_ioctl(fd, OP_SET_APP, size_bytes(arguments.reserve))
-    except OSError as error:
-        sys.exit(f"error: reservation refused: {error.strerror}")
-
-    print(f"reserved {figures['client_reserved'] >> 20} MiB; protected total {figures['protected_total'] >> 20} MiB",
-          file=sys.stderr)
+    os.environ.update(gpu_env(target_slot))
+    print(f"slate-xtx-ctl: rendering on {target} {target_slot} ({reason})", file=sys.stderr)
     os.execvp(arguments.program[0], arguments.program)
 
 
@@ -305,8 +391,11 @@ def main():
     set_reserved.add_argument("--temporary", action="store_true", help="change only the current binding")
     set_reserved.set_defaults(run=command_set_reserved)
 
-    run = commands.add_parser("run", help="run a program with a VRAM reservation")
-    run.add_argument("--reserve", required=True, help="size such as 4G")
+    run = commands.add_parser("run", help="run a program with dynamic coordinated GPU routing and optional VRAM reservation")
+    run.add_argument("--reserve", help="optional VRAM reservation on the dGPU, such as 4G")
+    run.add_argument("--offload", choices=("auto", "dgpu", "igpu"), default="auto",
+                     help="GPU routing policy (auto offloads to iGPU when coordinated mode is on and dGPU VRAM is tight)")
+    run.add_argument("--min-free", help=f"free dGPU VRAM required before auto-offloading (default: --reserve or {DEFAULT_MIN_FREE})")
     run.add_argument("--desktop", action="store_true", help="also register as a desktop client (root or master)")
     run.add_argument("program", nargs=argparse.REMAINDER)
     run.set_defaults(run=command_run)

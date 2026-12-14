@@ -510,12 +510,13 @@ pub(crate) fn display_timings(cookie: u64, outputs: *const OutputTimingC, count:
         }
     }
 
-    with_data(slot, |data| {
+    let active = with_data(slot, |data| {
         let changed = data.snapshot.update(snapshot);
         data.connected = connected;
-        crate::power::report_display(cookie as usize - 1, connected != 0, data.snapshot.active_count() != 0);
         data.power_pending |= changed;
+        data.snapshot.active_count() != 0
     });
+    crate::power::report_display(cookie as usize - 1, connected != 0, active);
 }
 
 /// Hands the latest outputs to the power module (PM05 runtime facts, PM10 memory clock

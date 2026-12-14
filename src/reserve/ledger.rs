@@ -11,7 +11,104 @@
 use core::ops::DerefMut;
 
 use crate::error::{Error, Result};
-use crate::memory::vram::VRAM_PAGE_SHIFT;
+use crate::memory::bridge::MemoryBridge;
+use crate::memory::layout::KernelVram;
+use crate::memory::vram::{VM_RESERVED_VRAM, VRAM_PAGE_SHIFT};
+use crate::owners::{BridgeObject, OwnerKind};
+
+/// Display pipes of DCN 3.2 on Navi 31; each may scan out one surface.
+pub const DISPLAY_PIPES: u64 = 4;
+
+/// Block size the scanout window is aligned to (the VRAM manager's 2 MiB blocks).
+pub const WINDOW_ALIGN: u64 = 2 << 20;
+
+/// One 3840x2160 surface at 4 bytes per pixel, rounded up to the window alignment.
+pub const SCANOUT_SURFACE_BYTES: u64 = (3840 * 2160 * 4u64).next_multiple_of(WINDOW_ALIGN);
+
+/// Sized so every pipe can re-pin one 4K surface after a reset or under VRAM pressure (RS02).
+pub const SCANOUT_WINDOW_BYTES: u64 = DISPLAY_PIPES * SCANOUT_SURFACE_BYTES;
+
+/// The whole floor stays under 1/16 of VRAM; smaller SKUs shrink the window first.
+pub const FLOOR_MAX_DIVISOR: u64 = 16;
+
+/// The kernel VRAM floor of one device, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelFloor {
+    /// The VGA area at the bottom and the firmware region at the top.
+    pub firmware: u64,
+    /// GART table, PSP, TMR, rings, MQDs, IH, writeback and the IB pool.
+    pub kernel_ranges: u64,
+    /// [start, end) of the scanout re-pin window, byte offsets in VRAM.
+    pub window_start: u64,
+    pub window_end: u64,
+    /// Headroom kept for page tables (VM_RESERVED_VRAM).
+    pub headroom: u64,
+    /// True when the window had to shrink to keep the floor under its cap.
+    pub shrunk: bool,
+}
+
+impl KernelFloor {
+    pub fn window(&self) -> u64 {
+        self.window_end - self.window_start
+    }
+
+    /// The floor the ledger counts: everything user buffers can never have.
+    pub fn total(&self) -> u64 {
+        self.firmware + self.kernel_ranges + self.window() + self.headroom
+    }
+
+    /// Sizes the floor from the probe layout of vram_bytes of VRAM. The window sits
+    /// just above the VGA area, below the kernel ranges, so it stays CPU visible.
+    pub fn plan(layout: &KernelVram, vram_bytes: u64) -> Result<KernelFloor> {
+        let [(_, bottom), (next, top), (firmware_start, end)] = layout.taken_ranges();
+        let firmware = bottom + (end - firmware_start);
+        let kernel_ranges = top - next;
+        let fixed = firmware + kernel_ranges + VM_RESERVED_VRAM;
+        let window_start = bottom.next_multiple_of(WINDOW_ALIGN);
+        let cap = vram_bytes / FLOOR_MAX_DIVISOR;
+
+        let room = next.saturating_sub(window_start) & !(WINDOW_ALIGN - 1);
+        let wanted = SCANOUT_WINDOW_BYTES.min(cap.saturating_sub(fixed) & !(WINDOW_ALIGN - 1));
+        let window = wanted.max(SCANOUT_SURFACE_BYTES);
+
+        if window > room {
+            return Err(Error::OutOfMemory);
+        }
+
+        Ok(KernelFloor {
+            firmware,
+            kernel_ranges,
+            window_start,
+            window_end: window_start + window,
+            headroom: VM_RESERVED_VRAM,
+            shrunk: window < SCANOUT_WINDOW_BYTES,
+        })
+    }
+}
+
+/// VRAM bytes charged to the dmem cgroup of the task that placed the buffer.
+#[derive(Debug)]
+pub struct DmemCharge {
+    object: BridgeObject,
+}
+
+impl DmemCharge {
+    /// Charges bytes; None when the kernel has no dmem controller.
+    pub fn charge<B: MemoryBridge>(bridge: &mut B, bytes: u64) -> Result<Option<DmemCharge>> {
+        let handle = match bridge.dmem_charge(bytes)? {
+            Some(handle) => handle,
+            None => return Ok(None),
+        };
+        let release = bridge.release_fn();
+
+        Ok(Some(DmemCharge { object: BridgeObject::adopt(OwnerKind::DmemCharge, handle, release) }))
+    }
+
+    /// True while the charged cgroup is under its effective dmem.min or dmem.low.
+    pub fn protected<B: MemoryBridge>(&self, bridge: &mut B) -> bool {
+        bridge.dmem_protected(self.object.handle())
+    }
+}
 
 /// The reserved VRAM minimum (reserved_vram_mb): VRAM ordinary applications never get.
 /// It includes the kernel floor; the rest is the desktop floor. The user asked for
@@ -292,6 +389,11 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
         id.and_then(|id| self.get(id)).is_some_and(|client| client.is_desktop())
     }
 
+    /// True when pid belongs to a live desktop client (DRM master or registered desktop).
+    pub fn is_desktop_pid(&self, pid: u64) -> bool {
+        pid != 0 && self.clients.iter().any(|client| client.in_use && client.key == pid && client.is_desktop())
+    }
+
     /// Adds VRAM pages of a buffer another client created and a desktop client holds.
     pub fn charge_shared(&mut self, pages: u64) {
         self.shared_pages += pages;
@@ -305,7 +407,8 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
     /// own buffers they fit the desktop floor. The desktop's own buffers come first, so
     /// windows beyond the floor never cost the display server its protection.
     pub fn shared_protected(&self) -> bool {
-        self.desktop_usage().1 + self.shared_pages <= self.desktop_floor_pages()
+        let floor = self.desktop_floor_pages();
+        floor > 0 && self.desktop_usage().1 + self.shared_pages <= floor
     }
 
     fn desktop_usage(&self) -> (u32, u64) {
@@ -328,7 +431,8 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
             None => return false,
         };
 
-        if client.is_desktop() && self.desktop_usage().1 <= self.desktop_floor_pages() {
+        let floor = self.desktop_floor_pages();
+        if client.is_desktop() && floor > 0 && self.desktop_usage().1 <= floor {
             return true;
         }
 
@@ -340,7 +444,8 @@ impl<C: DerefMut<Target = [Client]>> Ledger<C> {
     /// excess goes first, the minimum last. is_protected keeps the within-reservation
     /// rule for promotion and telemetry.
     pub fn protected_set(&self) -> ProtectedSet {
-        let desktop_within = self.desktop_usage().1 <= self.desktop_floor_pages();
+        let floor = self.desktop_floor_pages();
+        let desktop_within = floor > 0 && self.desktop_usage().1 <= floor;
         let mut set = ProtectedSet::default();
 
         for (index, client) in self.clients.iter().enumerate().filter(|(_, client)| client.in_use) {

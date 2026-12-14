@@ -89,6 +89,7 @@ pub const IB_VMID_SHIFT: u32 = 24;
 
 pub const RELEASE_MEM_GCR_GLM_WB: u32 = 1 << 12;
 pub const RELEASE_MEM_GCR_GLM_INV: u32 = 1 << 13;
+pub const RELEASE_MEM_GCR_GL2_INV: u32 = 1 << 20;
 pub const RELEASE_MEM_GCR_GL2_WB: u32 = 1 << 21;
 pub const RELEASE_MEM_GCR_SEQ: u32 = 1 << 22;
 

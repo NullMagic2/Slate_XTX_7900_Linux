@@ -436,6 +436,17 @@ impl ContextManager {
             .unwrap_or(0)
     }
 
+    /// Total GPU hangs attributed to all live contexts owned by pid.
+    pub fn pid_hangs(&self, pid: u64) -> u32 {
+        if pid == 0 {
+            return 0;
+        }
+        self.contexts
+            .iter()
+            .filter(|ctx| ctx.in_use && ctx.owner_pid == pid)
+            .fold(0u32, |total, ctx| total.saturating_add(ctx.hangs))
+    }
+
     fn gfx_owner(&self, entity: usize) -> Option<usize> {
         self.contexts.iter().position(|ctx| {
             ctx.in_use && ctx.entities[HW_IP_GFX as usize].iter().flatten().any(|&id| id as usize == entity)
@@ -544,13 +555,7 @@ impl ContextManager {
     }
 }
 
-fn get32(arg: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([arg[offset], arg[offset + 1], arg[offset + 2], arg[offset + 3]])
-}
-
-fn put32(arg: &mut [u8], offset: usize, value: u32) {
-    arg[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
+use crate::uapi::{get32, put32};
 
 /// amdgpu_ctx_ioctl on the copied-in union drm_amdgpu_ctx.
 pub fn ioctl<B: ObjectBridge>(

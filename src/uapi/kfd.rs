@@ -8,24 +8,7 @@
 //! readers. Nothing here touches process, memory or device state.
 
 use crate::error::{Error, Result};
-use crate::uapi::gem;
-
-/// Little-endian field access to a copied-in argument, for this module and kernel/kfd.rs.
-pub fn read_u32(buffer: &[u8], offset: usize) -> Result<u32> {
-    gem::read_u32(buffer, offset)
-}
-
-pub fn read_u64(buffer: &[u8], offset: usize) -> Result<u64> {
-    gem::read_u64(buffer, offset)
-}
-
-pub fn write_u32(buffer: &mut [u8], offset: usize, value: u32) -> Result<()> {
-    gem::write_u32(buffer, offset, value)
-}
-
-pub fn write_u64(buffer: &mut [u8], offset: usize, value: u64) -> Result<()> {
-    gem::write_u64(buffer, offset, value)
-}
+pub use crate::uapi::{read_u32, read_u64, write_u32, write_u64};
 
 /// KFD_IOCTL_MAJOR_VERSION and KFD_IOCTL_MINOR_VERSION of the reference kernel.
 pub const IOCTL_MAJOR_VERSION: u32 = 1;

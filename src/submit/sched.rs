@@ -151,6 +151,8 @@ struct Job {
     desc: JobDesc,
     vm: Option<VmBinding>,
     deps: [Option<Dependency>; MAX_DEPS],
+    /// Same-ring producer that was still running when this job was emitted.
+    pipelined_input: Option<FenceRef>,
     /// The ring and hardware fence once the job runs.
     hw: Option<(u32, u32)>,
     /// Only valid while hw is present. Replaced on successful replay.
@@ -280,6 +282,7 @@ const EMPTY_JOB: Job = Job {
     },
     vm: None,
     deps: [const { None }; MAX_DEPS],
+    pipelined_input: None,
     hw: None,
     dispatch: DispatchTrace::EMPTY,
     fence: None,
@@ -549,6 +552,7 @@ impl Scheduler {
         job.desc.fence_context = state.fence_context;
         job.vm = vm;
         job.hw = None;
+        job.pipelined_input = None;
         job.fence = Some(fence);
         job.cookie = cookie;
         job.pool_ib = None;
@@ -646,6 +650,24 @@ impl Scheduler {
     fn pipelines(&self, producer: usize, ring: u32) -> bool {
         let producer = &self.jobs[producer];
         producer.vm.is_some() && producer.fault.is_none() && producer.hw.is_some_and(|(on, _)| on == ring)
+    }
+
+    // With two hardware credits there is at most one unfinished producer
+    // already on this ring when the consumer is dispatched.
+    fn pipelined_input(&self, slot: usize, ring: u32) -> Option<FenceRef> {
+        let producer = self.inflight[ring as usize].iter().flatten().next().copied()? as usize;
+        if !self.pipelines(producer, ring) {
+            return None;
+        }
+
+        let job = &self.jobs[producer];
+        let point = Self::fence_ref(job.entity as usize, job.seq);
+        let handle = job.fence.as_ref().map(Fence::handle);
+        self.jobs[slot].deps.iter().flatten().any(|dep| match dep {
+            Dependency::Job(fence) => *fence == point,
+            Dependency::Reservation { fence, .. } => handle == Some(fence.handle()),
+            _ => false,
+        }).then_some(point)
     }
 
     /// drm_sched_pick_best: an unbound entity takes the allowed ring with the least work,
@@ -855,8 +877,10 @@ impl Scheduler {
         // Keep the job reachable for retry or cancellation on ring errors.
         let slot = self.entities[entity].queue[self.entities[entity].head] as usize;
 
-        // Keep the hardware wait in the saved descriptor for queue-reset replay.
-        self.jobs[slot].desc.explicit_sync = self.jobs[slot].deps.iter().any(|dep| dep.is_some());
+        // Only a still-running producer on this ring needs a hardware pipeline wait;
+        // foreign or cross-ring dependencies already completed before run_one.
+        let pipelined_input = self.pipelined_input(slot, ring_id);
+        self.jobs[slot].desc.explicit_sync = pipelined_input.is_some();
         let mut desc = self.jobs[slot].desc;
 
         if let Some(vm) = self.jobs[slot].vm {
@@ -877,12 +901,39 @@ impl Scheduler {
         let place = self.inflight[ring_id as usize].iter_mut().find(|place| place.is_none()).ok_or(Error::Busy)?;
         *place = Some(slot as u16);
         self.jobs[slot].dispatch = dispatch;
+        self.jobs[slot].pipelined_input = pipelined_input;
         self.jobs[slot].hw = Some((ring_id, seq));
         self.jobs[slot].deadline_ms = self.timeouts.for_ring_type(ring_type).map(|ms| now_ms.saturating_add(ms));
         self.jobs[slot].guilty = false;
         // Dependencies are no longer needed once the job is on the ring.
         self.jobs[slot].deps = [const { None }; MAX_DEPS];
         Ok(())
+    }
+
+    /// Reclaims already-completed hardware credits on any full ring directly from
+    /// coherent writeback so a new kernel CS can dispatch without waiting on the IRQ thread.
+    pub fn reclaim_full_rings<B: ObjectBridge>(
+        &mut self,
+        hw: &mut (impl Hardware + GpuMemory),
+        s: &mut SubmitState,
+        bridge: &mut B,
+    ) -> u32 {
+        let mut now_ms = None;
+        let mut retired = 0;
+
+        for ring in 0..NUM_RINGS as usize {
+            if self.quarantined(ring as u32) || !self.inflight[ring].iter().all(|slot| slot.is_some()) {
+                continue;
+            }
+            if let Some(hw_ring) = s.ring_mut(ring as u32).filter(|r| r.fence.is_initialized()) {
+                let seq = hw_ring.fence.sync_seq();
+                let _ = hw_ring.fence.signaled(hw, seq);
+            }
+            let now = *now_ms.get_or_insert_with(|| bridge.monotonic_ms());
+            retired += self.retire_ring_at(s, bridge, ring, now, &mut |_| {});
+        }
+
+        retired
     }
 
     /// Retires jobs whose hardware fences passed (drm_sched_job_done): the entity's
@@ -905,43 +956,55 @@ impl Scheduler {
             if self.quarantined(ring as u32) {
                 continue;
             }
-            let before = retired;
-            for place in 0..HW_SUBMISSION {
-                let slot = match self.inflight[ring][place] {
-                    Some(slot) => slot as usize,
-                    None => continue,
-                };
-                let (ring_id, seq) = match self.jobs[slot].hw {
-                    Some(hw) => hw,
-                    None => continue,
-                };
+            retired += self.retire_ring_at(s, bridge, ring, now_ms, done);
+        }
 
-                if !seq_passed(s.observed_seq(ring_id), seq) {
+        retired
+    }
+
+    fn retire_ring_at<B: ObjectBridge>(
+        &mut self,
+        s: &SubmitState,
+        bridge: &mut B,
+        ring: usize,
+        now_ms: u64,
+        done: &mut dyn FnMut(Finished),
+    ) -> u32 {
+        let mut retired = 0;
+        for place in 0..HW_SUBMISSION {
+            let slot = match self.inflight[ring][place] {
+                Some(slot) => slot as usize,
+                None => continue,
+            };
+            let (ring_id, seq) = match self.jobs[slot].hw {
+                Some(hw) => hw,
+                None => continue,
+            };
+
+            if !seq_passed(s.observed_seq(ring_id), seq) {
+                continue;
+            }
+
+            self.inflight[ring][place] = None;
+            let fault = self.jobs[slot].fault.take();
+            self.finish(bridge, slot, fault, done);
+            retired += 1;
+        }
+        // A queued successor may have spent its entire timeout behind
+        // the old head. A retiring fence proves progress on this ring only.
+        if retired != 0 {
+            for &slot in self.inflight[ring].iter().flatten() {
+                let job = &mut self.jobs[slot as usize];
+                if job.guilty || job.fault.is_some() {
                     continue;
                 }
-
-                self.inflight[ring][place] = None;
-                let fault = self.jobs[slot].fault.take();
-                self.finish(bridge, slot, fault, done);
-                retired += 1;
-            }
-            // A queued successor may have spent its entire timeout behind
-            // the old head. A retiring fence proves progress on this ring only.
-            if retired != before {
-                for &slot in self.inflight[ring].iter().flatten() {
-                    let job = &mut self.jobs[slot as usize];
-                    if job.guilty || job.fault.is_some() {
-                        continue;
-                    }
-                    let timeout = s.ring(ring as u32).and_then(|r| self.timeouts.for_ring_type(r.funcs.ring_type));
-                    if let (Some(old), Some(ms)) = (job.deadline_ms, timeout) {
-                        job.deadline_ms = Some(old.max(now_ms.saturating_add(ms)));
-                        job.watchdog = None;
-                    }
+                let timeout = s.ring(ring as u32).and_then(|r| self.timeouts.for_ring_type(r.funcs.ring_type));
+                if let (Some(old), Some(ms)) = (job.deadline_ms, timeout) {
+                    job.deadline_ms = Some(old.max(now_ms.saturating_add(ms)));
+                    job.watchdog = None;
                 }
             }
         }
-
         retired
     }
 
@@ -1503,6 +1566,16 @@ impl Scheduler {
             .filter(|&slot| slot < MAX_JOBS && self.jobs[slot].in_use)
             .map(|slot| self.jobs[slot].entity as usize);
 
+        let is_guilty = |slot: usize, entity: usize| {
+            guilty_slot == Some(slot) || (entity >= FIRST_CONTEXT_ENTITY && guilty_entity == Some(entity))
+        };
+        let failed_inputs = self.inflight[ring_id as usize].map(|entry| {
+            let slot = entry? as usize;
+            let job = &self.jobs[slot];
+            let entity = job.entity as usize;
+            (is_guilty(slot, entity) || job.fault.is_some()).then(|| Self::fence_ref(entity, job.seq))
+        });
+
         if let Some(entity) = guilty_entity {
             self.mark_entity_guilty(bridge, entity, done);
         }
@@ -1518,10 +1591,7 @@ impl Scheduler {
                 None => continue,
             };
 
-            let is_guilty = guilty_slot == Some(slot)
-                || guilty_entity.is_some_and(|e| e >= FIRST_CONTEXT_ENTITY && self.jobs[slot].entity as usize == e);
-
-            if is_guilty {
+            if is_guilty(slot, self.jobs[slot].entity as usize) {
                 self.inflight[ring_id as usize][place] = None;
                 self.jobs[slot].guilty = true;
                 self.finish(bridge, slot, Some(Error::TimedOut), done);
@@ -1530,6 +1600,11 @@ impl Scheduler {
                 // those same accesses a second time on the recovered queue.
                 self.inflight[ring_id as usize][place] = None;
                 self.finish(bridge, slot, Some(error), done);
+            } else if self.jobs[slot].pipelined_input.is_some_and(|input| failed_inputs.contains(&Some(input))) {
+                // The producer was discarded. Replaying the consumer would
+                // use an incomplete render target as if rendering succeeded.
+                self.inflight[ring_id as usize][place] = None;
+                self.finish(bridge, slot, Some(Error::Canceled), done);
             } else if self.jobs[slot].in_use {
                 let (_, seq) = self.jobs[slot].hw.ok_or(Error::InvalidArgument)?;
                 // Keep the command bytes pinned even if a later replay fails.

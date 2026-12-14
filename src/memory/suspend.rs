@@ -16,15 +16,11 @@ use crate::memory::bo::{BoId, BoState, Domain};
 use crate::memory::bridge::{MemoryBridge, SystemPages};
 use crate::memory::extents::Chain;
 use crate::memory::fences::{FenceOps, Usage};
-use crate::memory::gtt::Transfer;
-use crate::memory::manager::{MemoryManager, MemoryStorage, MOVE_IDLE_WAIT_MS};
+use crate::memory::manager::{MemoryManager, MemoryStorage, MoveMode, MOVE_IDLE_WAIT_MS};
 use crate::memory::mappings::NIL;
 use crate::memory::pte::pde_entry;
 use crate::memory::vm::{DIRECTORY_LEVELS, HUGE_ENTRY, NO_TABLE, TABLE_ENTRIES};
-use crate::memory::vram::{VRAM_PAGE_BYTES, VRAM_PAGE_SHIFT};
-
-/// CPU copy chunk for the hibernation backup when the copy engine is down.
-const BACKUP_CHUNK_BYTES: usize = 256;
+use crate::memory::vram::VRAM_PAGE_SHIFT;
 
 /// RAM kept free after the move, so suspend itself and the resume path never swap.
 pub const SUSPEND_RAM_MARGIN: u64 = 256 << 20;
@@ -159,37 +155,21 @@ impl<S: MemoryStorage> MemoryManager<S> {
         to_vram: bool,
     ) -> Result<()> {
         if bridge.copy_engine_ready() {
-            let mut transfer = Transfer::new(pages, self.vram_start, to_vram, true, false, MOVE_IDLE_WAIT_MS);
-            let (vram_manager, gtt) = (&self.vram, &mut self.gtt);
-            let issued = vram_manager
-                .for_each_buffer_run(chain, pages.count(), |first, run| transfer.run(gtt, bridge, fences, first, run));
-
-            return transfer.finish(&mut self.gtt, bridge, fences, issued);
+            Self::transfer_vram_pages(
+                &self.vram,
+                &mut self.gtt,
+                self.vram_start,
+                bridge,
+                fences,
+                chain,
+                pages,
+                to_vram,
+                true,
+                false,
+            )
+        } else {
+            self.copy_vram_pages_cpu(bridge, chain, pages, to_vram)
         }
-
-        let mut buffer = [0u8; BACKUP_CHUNK_BYTES];
-
-        for page in 0..pages.count() {
-            let (vram_page, _) = self.vram.page_at(chain, page).ok_or(Error::InvalidArgument)?;
-            let mut done = 0;
-
-            while done < VRAM_PAGE_BYTES {
-                let vram_offset = (vram_page << VRAM_PAGE_SHIFT) + done;
-                let page_offset = page * VRAM_PAGE_BYTES + done;
-
-                if to_vram {
-                    bridge.pages_read(pages.handle(), page_offset, &mut buffer)?;
-                    bridge.vram_write(vram_offset, &buffer)?;
-                } else {
-                    bridge.vram_read(vram_offset, &mut buffer)?;
-                    bridge.pages_write(pages.handle(), page_offset, &buffer)?;
-                }
-
-                done += BACKUP_CHUNK_BYTES as u64;
-            }
-        }
-
-        bridge.flush_hdp()
     }
 
     /// Moves every unpinned VRAM buffer to system pages (the CPU domain, outside the GTT
@@ -206,33 +186,22 @@ impl<S: MemoryStorage> MemoryManager<S> {
             }
 
             let id = BoId { slot: slot as u32, generation: record.generation };
-            self.move_with::<false, B, F>(bridge, fences, id, Domain::Cpu)?;
+            self.move_with::<false, B, F>(bridge, fences, id, Domain::Cpu, MoveMode::NORMAL)?;
             moved += 1;
         }
 
         Ok(moved)
     }
 
-    /// Rewrites every directory and page table after VRAM lost its contents (S3, Mode1):
+    /// Rewrites every directory and page table after VRAM lost its contents (S3):
     /// tables keep their VRAM pages, so the RAM mirror and the mapping trees are enough.
     pub fn rebuild_page_tables<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<()> {
-        // The copy engine may not be back yet; tables are visible, so the CPU rebuilds.
-        self.pt_force_cpu = true;
-        let result = self.rebuild_all_tables(bridge);
-        self.pt_force_cpu = false;
-
-        result
+        self.rebuild_all_tables(bridge)
     }
 
     /// GMC clears the GART on every hardware resume. As in amdgpu_gtt_mgr_recover,
-    /// restore existing MC addresses before the next GPU access. This includes
-    /// GEM user fences and queue buffers as well as the page-table staging area.
+    /// restore existing MC addresses before the next GPU access.
     pub fn rebuild_after_vram_loss<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<()> {
-        if let Some(staging) = self.pt_staging.as_ref() {
-            let (range, pages) = (staging.gart, &staging.pages);
-            self.gtt.rewrite(bridge, &range, pages, true)?;
-        }
-
         for bo in self.bos.iter().filter(|bo| bo.gart.pages != 0) {
             let pages = bo.pages.as_ref().ok_or(Error::InvalidArgument)?;
             self.gtt.rewrite(bridge, &bo.gart, pages, bo.cached())?;

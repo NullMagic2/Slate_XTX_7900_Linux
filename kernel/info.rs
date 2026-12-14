@@ -14,13 +14,7 @@ use slate_xtx::uapi::AmdgpuIoctl;
 use crate::memory::{with_memory, KernelSlice};
 use crate::{device_index, slate_xtx_bridge_copy_to_user, slate_xtx_bridge_crtc_index, with_device};
 
-fn status(code: i32) -> Result<()> {
-    if code < 0 {
-        Err(Error::from_errno(code as i64))
-    } else {
-        Ok(())
-    }
-}
+use crate::status;
 
 fn copy_out(pointer: u64, bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() {

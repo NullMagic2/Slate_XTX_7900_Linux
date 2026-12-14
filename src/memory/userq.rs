@@ -19,7 +19,6 @@ use crate::memory::manager::{MemoryManager, MemoryStorage};
 use crate::memory::mappings::NIL;
 use crate::memory::vm::{GPU_PAGE_SHIFT, VA_HOLE_MASK};
 use crate::memory::vm_update::{VaOperation, VaRequest};
-use crate::memory::vram::VRAM_PAGE_SHIFT;
 use crate::submit::fence::FenceRef;
 use crate::uapi::file::FileId;
 
@@ -194,33 +193,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// The 64-bit value at a VA of the file's VM, read by the CPU from the buffer behind
     /// it (amdgpu_userq_fence_read_wptr): the write pointer SIGNAL fences against.
     pub fn userq_read_u64<B: MemoryBridge>(&self, bridge: &mut B, file: FileId, va: u64) -> Result<u64> {
-        let start = va & VA_HOLE_MASK;
-        let root = self.file(file)?.vm.mappings;
-        let index = self.mappings.find(root, start >> GPU_PAGE_SHIFT).ok_or(Error::InvalidArgument)?;
-        let mapping = self.mappings.get(index);
-        let id = mapping.bo.ok_or(Error::InvalidArgument)?;
-        let offset = mapping.offset + (start - (mapping.start << GPU_PAGE_SHIFT));
-        let record = self.record(id)?;
         let mut bytes = [0u8; 8];
-
-        if offset + bytes.len() as u64 > record.size {
-            return Err(Error::InvalidArgument);
-        }
-
-        match record.domain {
-            Domain::Vram => {
-                let (page, _) =
-                    self.vram.page_at(&record.vram, offset >> VRAM_PAGE_SHIFT).ok_or(Error::InvalidArgument)?;
-                let within = offset & ((1 << VRAM_PAGE_SHIFT) - 1);
-                bridge.vram_read((page << VRAM_PAGE_SHIFT) + within, &mut bytes)?;
-            }
-            Domain::Gtt | Domain::Cpu => {
-                let pages = record.pages.as_ref().ok_or(Error::InvalidArgument)?;
-                bridge.pages_read(pages.handle(), offset, &mut bytes)?;
-            }
-            _ => return Err(Error::InvalidArgument),
-        }
-
+        self.read_va(bridge, file, va, &mut bytes)?;
         Ok(u64::from_le_bytes(bytes))
     }
 

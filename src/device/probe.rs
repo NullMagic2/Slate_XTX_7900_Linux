@@ -678,17 +678,6 @@ fn run_probe<B: ProbeBridge>(
             "mes pc sched {:#x} {:#x} {:#x} kiq {:#x} sch_ctx {:#x} {:#x} query fence {:#x}",
             pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6]
         ));
-        let t: [u64; 10] = core::array::from_fn(|i| {
-            crate::ip::sdma6::BRINGUP_RING_TEST[i].load(core::sync::atomic::Ordering::Relaxed)
-        });
-        bridge.log_info(format_args!(
-            "sdma test: inst {} rptr {:#x} wptr {:#x} cntl {:#x} status {:#x} f32 {:#x}",
-            t[0], t[1], t[2], t[3], t[4], t[5]
-        ));
-        bridge.log_info(format_args!(
-            "sdma test: wptr poll {:#x} rptr wb {:#x} slot {:#x} ring gpu {:#x}",
-            t[6], t[7], t[8], t[9]
-        ));
         bridge.log_info(format_args!(
             "mes timeout: kiq rptr wb {:#x} hqd {:#x} fence gpu {:#x} ring gpu {:#x}",
             timeout[12], timeout[13], timeout[14], timeout[15]

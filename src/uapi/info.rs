@@ -205,9 +205,7 @@ pub struct InfoRequest {
     pub words: [u32; 4],
 }
 
-fn get32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
-}
+use crate::uapi::{get32, put32, put64};
 
 /// Decodes the request; upstream refuses a zero size or pointer before anything else.
 pub fn parse_request(argument: &[u8]) -> Result<InfoRequest> {
@@ -371,14 +369,6 @@ pub trait InfoHardware {
 pub enum Reply {
     Bytes(usize),
     VbiosImage { offset: u32, length: u32 },
-}
-
-fn put32(out: &mut [u8], offset: usize, value: u32) {
-    out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put64(out: &mut [u8], offset: usize, value: u64) {
-    out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 /// Copies at most return_size bytes, as every upstream copy_to_user takes the minimum.

@@ -22,12 +22,14 @@ use slate_xtx::memory::placement::CreateRequest;
 use slate_xtx::memory::vm_update::{VaOperation, VaRequest};
 use slate_xtx::memory::pte::{VM_PAGE_READABLE, VM_PAGE_WRITEABLE};
 use slate_xtx::owners::{live_count, OwnerKind};
-use slate_xtx::reserve::floor::{KernelFloor, SCANOUT_SURFACE_BYTES, SCANOUT_WINDOW_BYTES};
-use slate_xtx::reserve::ledger::{Client, Ledger, MIB, MIN_RESERVED_VRAM_MB};
+use slate_xtx::reserve::ledger::{
+    Client, KernelFloor, Ledger, MIB, MIN_RESERVED_VRAM_MB, SCANOUT_SURFACE_BYTES, SCANOUT_WINDOW_BYTES,
+};
 use slate_xtx::reserve::pool::{reserve_pages, EmergencyPool, ReserveUse, DEFAULT_RESERVE_MB, PAGES_PER_MIB};
-use slate_xtx::reserve::restore::RESTORE_BATCH_BYTES;
+use slate_xtx::reserve::pressure::{
+    Throttle, ACCUM_US_UPPER_BOUND, CALM_NS, LOG2_MAX_MBPS, MOVE_INTERVAL_NS, RESTORE_BATCH_BYTES,
+};
 use slate_xtx::reserve::telemetry::{write_attribute, write_clients, Attribute, Snapshot};
-use slate_xtx::reserve::throttle::{Throttle, ACCUM_US_UPPER_BOUND, CALM_NS, LOG2_MAX_MBPS, MOVE_INTERVAL_NS};
 use slate_xtx::submit::fence::FenceRef;
 use slate_xtx::uapi::file::FileId;
 use slate_xtx::uapi::reserve::{handle, op, privilege, RESERVE_ARGS_BYTES};
@@ -1333,4 +1335,337 @@ fn shared_gui_charges_once_and_rejects_oversubscription_without_displacing_live_
     manager.set_master(desktop, false).unwrap();
     manager.gem_released(&mut bridge, &mut fences, gui);
     assert_eq!(manager.gtt().desktop_used_pages(), 0);
+}
+
+#[test]
+fn coordinated_mode_yields_vram_without_ping_pong_and_restores_when_calm() {
+    let _guard = serial();
+    let cfg = MemoryConfig { gtt_limit_bytes: 12 * GIB, ..memory_model::config(&RESERVED) };
+    let mut manager = MemoryManager::new(parts(32, 256), &cfg).unwrap();
+    let mut bridge = ModelBridge { now_ns: START_NS, ..ModelBridge::new() };
+    let mut fences = ModelFences::default();
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let app = open(&mut manager, &mut bridge, 2);
+    manager.set_master(desktop, true).unwrap();
+
+    // A pre-existing desktop render target created before coordinated mode starts in VRAM.
+    let (rt, _) = manager.create(&mut bridge, &mut fences, desktop, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, rt), Domain::Vram);
+
+    // Enabling coordinated mode keeps non-CPU-access desktop render targets in VRAM
+    // when VRAM is free, while placing CPU-accessible desktop uploads in shared GTT.
+    manager.set_shared_gui(4 * GIB).unwrap();
+    let (rt2, _) = manager.create(&mut bridge, &mut fences, desktop, &request(8 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, rt2), Domain::Vram);
+    let upload_req = CreateRequest { flags: create::CPU_ACCESS_REQUIRED | create::VRAM_CLEARED, ..request(4 * MIB, DOMAIN_VRAM) };
+    let (upload, _) = manager.create(&mut bridge, &mut fences, desktop, &upload_req).unwrap();
+    assert_eq!(domain(&manager, upload), Domain::Gtt);
+
+    // An application fills dedicated VRAM; desktop render targets yield cleanly to shared GTT.
+    let (app_buf, _) = manager.create(&mut bridge, &mut fences, app, &request(48 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, app_buf), Domain::Vram);
+    assert_eq!(domain(&manager, rt), Domain::Gtt);
+    assert_eq!(domain(&manager, rt2), Domain::Gtt);
+    assert!(manager.throttle().under_pressure());
+
+    // After the hold interval, desktop validation must not evict the application back out.
+    bridge.now_ns += MOVE_INTERVAL_NS;
+    let evictions_before = manager.evictions();
+    validate(&mut manager, &mut bridge, &mut fences, rt);
+    validate(&mut manager, &mut bridge, &mut fences, rt2);
+    validate(&mut manager, &mut bridge, &mut fences, upload);
+    assert_eq!(domain(&manager, rt), Domain::Gtt);
+    assert_eq!(domain(&manager, rt2), Domain::Gtt);
+    assert_eq!(domain(&manager, upload), Domain::Gtt);
+    assert_eq!(domain(&manager, app_buf), Domain::Vram);
+    assert_eq!(manager.evictions(), evictions_before);
+
+    // Once the application exits and calm passes, render targets restore to VRAM while
+    // CPU-accessible desktop uploads remain in shared GTT.
+    manager.gem_released(&mut bridge, &mut fences, app_buf);
+    manager.reap(&mut bridge, &mut fences);
+    bridge.now_ns += CALM_NS;
+    let outcome = manager.restore_tick(&mut bridge, &mut fences);
+    assert_eq!(outcome.moved_buffers, 2);
+    assert_eq!(domain(&manager, rt), Domain::Vram);
+    assert_eq!(domain(&manager, rt2), Domain::Vram);
+    assert_eq!(domain(&manager, upload), Domain::Gtt);
+
+    for file in [desktop, app] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn vram_eviction_demotes_idle_gtt_to_cpu_when_gtt_is_full() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+
+    // Fill the entire 48 MiB GTT budget with idle GTT buffers.
+    let (gtt1, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_GTT)).unwrap();
+    let (gtt2, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_GTT)).unwrap();
+    assert_eq!(domain(&manager, gtt1), Domain::Gtt);
+    assert_eq!(domain(&manager, gtt2), Domain::Gtt);
+
+    // Fill VRAM, then allocate another VRAM buffer whose eviction needs GTT space.
+    let (vram1, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    let (vram2, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    let (vram3, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+
+    assert_eq!(domain(&manager, vram3), Domain::Vram);
+    assert_eq!(domain(&manager, vram2), Domain::Vram);
+    assert_eq!(domain(&manager, vram1), Domain::Gtt);
+    assert_eq!(domain(&manager, gtt1), Domain::Cpu);
+
+    manager.file_close(&mut bridge, &mut fences, app);
+}
+
+#[test]
+fn required_placement_overrides_recently_moved_instead_of_failing_enomem() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+
+    // Fill VRAM, evict first, bring first back so VRAM buffers are recently moved.
+    let (first, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    let (second, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    let (third, _) = manager.create(&mut bridge, &mut fences, app, &request(24 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, first), Domain::Gtt);
+
+    // Bring first back after hold, making it recently moved; also move third after hold.
+    bridge.now_ns += MOVE_INTERVAL_NS;
+    manager.set_placement(second, DOMAIN_GTT as u64).unwrap();
+    validate(&mut manager, &mut bridge, &mut fences, second);
+    validate(&mut manager, &mut bridge, &mut fences, first);
+    assert_eq!(domain(&manager, first), Domain::Vram);
+
+    // Move third out and back within the hold window so both VRAM buffers are recently moved.
+    manager.set_placement(third, DOMAIN_GTT as u64).unwrap();
+    validate(&mut manager, &mut bridge, &mut fences, third);
+    manager.set_placement(third, DOMAIN_VRAM as u64).unwrap();
+    bridge.now_ns += 1;
+    let discardable = CreateRequest { flags: create::DISCARDABLE, ..request(24 * MIB, DOMAIN_VRAM) };
+    let (req, _) = manager.create(&mut bridge, &mut fences, app, &discardable).unwrap();
+    assert_eq!(domain(&manager, req), Domain::Vram);
+
+    // Pinning a scanout buffer must also override recently moved rather than returning OOM.
+    manager.set_placement(second, DOMAIN_VRAM as u64).unwrap();
+    manager.pin_scanout(&mut bridge, &mut fences, second).unwrap();
+    assert_eq!(domain(&manager, second), Domain::Vram);
+    manager.unpin_scanout(second).unwrap();
+
+    manager.file_close(&mut bridge, &mut fences, app);
+}
+
+#[test]
+fn desktop_eviction_in_coordinated_mode_uses_bounce_pool_on_ram_oom() {
+    let _guard = serial();
+    let cfg = MemoryConfig { gtt_limit_bytes: 12 * GIB, ..memory_model::config(&RESERVED) };
+    let mut manager = MemoryManager::new(parts(32, 256), &cfg).unwrap();
+    let mut bridge = ModelBridge {
+        now_ns: START_NS,
+        reserve_pages: 16 * MIB / PAGE,
+        ..ModelBridge::new()
+    };
+    let mut fences = ModelFences::default();
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let app = open(&mut manager, &mut bridge, 2);
+    manager.set_master(desktop, true).unwrap();
+
+    // Pre-existing VRAM desktop buffer before enabling coordinated mode.
+    let (rt, _) = manager.create(&mut bridge, &mut fences, desktop, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, rt), Domain::Vram);
+    manager.set_shared_gui(4 * GIB).unwrap();
+
+    // System RAM allocation fails during eviction; desktop must fall back to bounce pages.
+    bridge.fail_pages = true;
+    let (app_buf, _) = manager.create(&mut bridge, &mut fences, app, &request(48 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, app_buf), Domain::Vram);
+    assert_eq!(domain(&manager, rt), Domain::Gtt);
+    assert!(bridge.reserve_taken.iter().any(|&(use_, pages)| use_ == ReserveUse::Bounce && pages == 16 * MIB / PAGE));
+
+    for file in [desktop, app] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn page_tables_stay_outside_scanout_window_and_discarded_fault_recovers() {
+    let _guard = serial();
+    let floor = KernelFloor { window_start: 2 * MIB, window_end: 10 * MIB, ..KernelFloor::default() };
+    let (mut manager, mut bridge, mut fences) = manager_with(0, floor);
+    let app = open(&mut manager, &mut bridge, 1);
+
+    // Map a buffer so page directories and a leaf table are allocated; none may enter the window.
+    let discardable = CreateRequest { flags: create::DISCARDABLE, ..request(8 * MIB, DOMAIN_VRAM) };
+    let (buf, _) = manager.create(&mut bridge, &mut fences, app, &discardable).unwrap();
+    let va = VaRequest {
+        operation: VaOperation::Map,
+        bo: Some(buf),
+        va: 0x2000_0000,
+        offset: 0,
+        size: 8 * MIB,
+        flags: VM_PAGE_READABLE | VM_PAGE_WRITEABLE,
+    };
+    manager.gem_va(&mut bridge, &mut fences, app, &va).unwrap();
+    let root_offset = manager.vm(app).unwrap().root_physical - memory_model::VRAM_BASE_OFFSET;
+    assert!(root_offset >= floor.window_end, "page directory must stay above scanout window");
+
+    // Evict the discardable buffer to Domain::None, then CPU-fault it: must recover, not EINVAL.
+    let (_, _) = manager.create(&mut bridge, &mut fences, app, &request(40 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, buf), Domain::None);
+    let target = manager.fault(&mut bridge, &mut fences, buf, 0).unwrap();
+    assert!(matches!(target, slate_xtx::memory::placement::FaultTarget::Vram { .. }));
+
+    manager.file_close(&mut bridge, &mut fences, app);
+}
+
+#[test]
+fn non_eviction_move_and_restore_respect_active_user_queues() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let app = open(&mut manager, &mut bridge, 1);
+    let hog = open(&mut manager, &mut bridge, 2);
+
+    let (buf, _) = manager.create(&mut bridge, &mut fences, app, &request(16 * MIB, DOMAIN_VRAM)).unwrap();
+    let va = VaRequest {
+        operation: VaOperation::Map,
+        bo: Some(buf),
+        va: 0x2000_0000,
+        offset: 0,
+        size: 16 * MIB,
+        flags: VM_PAGE_READABLE | VM_PAGE_WRITEABLE,
+    };
+    manager.gem_va(&mut bridge, &mut fences, app, &va).unwrap();
+    let (fill, _) = manager.create(&mut bridge, &mut fences, hog, &request(48 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, buf), Domain::Gtt);
+
+    manager.gem_released(&mut bridge, &mut fences, fill);
+    manager.reap(&mut bridge, &mut fences);
+    bridge.now_ns += CALM_NS;
+
+    // While the app's user queue is active, restore skips the buffer and move_to requests suspend.
+    bridge.running_queue = Some(app);
+    let outcome = manager.restore_tick(&mut bridge, &mut fences);
+    assert_eq!(outcome.moved_buffers, 0);
+    assert_eq!(domain(&manager, buf), Domain::Gtt);
+    assert_eq!(manager.move_to(&mut bridge, &mut fences, buf, Domain::Vram), Err(Error::Busy));
+    assert!(bridge.queue_suspensions >= 1);
+
+    bridge.running_queue = None;
+    let outcome = manager.restore_tick(&mut bridge, &mut fences);
+    assert_eq!(outcome.moved_buffers, 1);
+    assert_eq!(domain(&manager, buf), Domain::Vram);
+
+    for file in [app, hog] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn radv_vulkan_ib_preserves_contents_and_tracks_kernel_fence_across_eviction() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    bridge.engine = true;
+    // Poison VRAM with non-zero bytes resembling stale graphics data before allocation.
+    bridge.vram.fill(0x5a);
+    let nautilus = open(&mut manager, &mut bridge, 1);
+    let hog = open(&mut manager, &mut bridge, 2);
+
+    // Nautilus/RADV Vulkan command buffer flags: 0x8d.
+    let radv_flags = create::CPU_ACCESS_REQUIRED | create::CPU_GTT_USWC | create::VRAM_CLEARED | create::EXPLICIT_SYNC;
+    let ib_req = CreateRequest { flags: radv_flags, ..request(4 * MIB, DOMAIN_VRAM) };
+
+    // A released buffer with an unsignaled SDMA clear fence must not be reaped early.
+    let (ephemeral, _) = manager.create(&mut bridge, &mut fences, nautilus, &ib_req).unwrap();
+    let mut clear_fence = None;
+    manager.for_each_fence(ephemeral, |fence, _| clear_fence = Some(*fence)).unwrap();
+    let clear_fence = clear_fence.expect("SDMA clear fence");
+    let (mut own_idle, _) = manager.idle_fences(ephemeral).unwrap();
+    assert!(!own_idle.is_idle(&mut fences, slate_xtx::memory::fences::Usage::Read));
+    manager.gem_released(&mut bridge, &mut fences, ephemeral);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0);
+    fences.completed.insert(clear_fence.ring(), clear_fence.seqno());
+    assert!(manager.reap(&mut bridge, &mut fences) >= 1);
+
+    // Create a primary and nested RADV IB pair, fault, write valid PM4 headers, then evict & restore.
+    let (ib, _) = manager.create(&mut bridge, &mut fences, nautilus, &ib_req).unwrap();
+    let va = VaRequest {
+        operation: VaOperation::Map,
+        bo: Some(ib),
+        va: 0x8001_0001_5000,
+        offset: 0,
+        size: 4 * MIB,
+        flags: VM_PAGE_READABLE | VM_PAGE_WRITEABLE,
+    };
+    manager.gem_va(&mut bridge, &mut fences, nautilus, &va).unwrap();
+    let target = manager.fault(&mut bridge, &mut fences, ib, 0).unwrap();
+    let bar_offset = match target {
+        slate_xtx::memory::placement::FaultTarget::Vram { bar_offset, .. } => bar_offset,
+        other => panic!("expected VRAM fault target, got {other:?}"),
+    };
+    let mut header = [0u8; 4];
+    manager.read_va(&mut bridge, nautilus, 0x8001_0001_5000, &mut header).unwrap();
+    assert_eq!(u32::from_le_bytes(header), 0, "VRAM_CLEARED IB must be zeroed before CPU writes");
+
+    // Simulate CPU WC write of a valid PACKET3_INDIRECT_BUFFER header (0xc0023f00).
+    let pm4 = 0xc002_3f00u32.to_le_bytes();
+    bridge.vram[bar_offset as usize..bar_offset as usize + 4].copy_from_slice(&pm4);
+
+    // Evict under heavy VRAM pressure from another client, then verify contents stay intact.
+    let (pressure, _) = manager.create(&mut bridge, &mut fences, hog, &request(52 * MIB, DOMAIN_VRAM)).unwrap();
+    let (pressure2, _) = manager.create(&mut bridge, &mut fences, hog, &request(4 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, ib), Domain::Gtt);
+    manager.read_va(&mut bridge, nautilus, 0x8001_0001_5000, &mut header).unwrap();
+    assert_eq!(u32::from_le_bytes(header), 0xc002_3f00, "PM4 header must survive VRAM->GTT eviction");
+
+    // Release pressure, restore back to VRAM, and confirm PM4 header is still exact.
+    manager.gem_released(&mut bridge, &mut fences, pressure);
+    manager.gem_released(&mut bridge, &mut fences, pressure2);
+    manager.reap(&mut bridge, &mut fences);
+    bridge.now_ns += CALM_NS;
+    let outcome = manager.restore_tick(&mut bridge, &mut fences);
+    assert_eq!(outcome.moved_buffers, 1);
+    assert_eq!(domain(&manager, ib), Domain::Vram);
+    manager.read_va(&mut bridge, nautilus, 0x8001_0001_5000, &mut header).unwrap();
+    assert_eq!(u32::from_le_bytes(header), 0xc002_3f00, "PM4 header must survive GTT->VRAM restore");
+
+    for file in [nautilus, hog] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
+fn real_gpu_pressure_activates_proactively_and_spills_before_exhaustion() {
+    use slate_xtx::memory::buddy::Buddy;
+
+    let _guard = serial();
+    let vram_bytes = 2 * GIB;
+    let vram_pages = vram_bytes >> 12;
+    let mut cfg = config(&RESERVED);
+    cfg.vram_bytes = vram_bytes;
+    cfg.visible_bytes = vram_bytes;
+    cfg.gtt_limit_bytes = 4 * GIB;
+    cfg.reserved_vram = 0;
+
+    let mut storage = parts(256, 4096);
+    storage.vram_words = vec![0u64; Buddy::<Vec<u64>>::storage_words(vram_pages)];
+    let mut manager = MemoryManager::new(storage, &cfg).unwrap();
+    let mut bridge = ModelBridge { now_ns: START_NS, virtual_vram: true, ..ModelBridge::new() };
+    let mut fences = ModelFences::default();
+    let app = open(&mut manager, &mut bridge, 1);
+
+    // 2 GiB VRAM: low_watermark = 128 MiB, safety headroom = 32 MiB (2 GiB / 64).
+    // Filling 1920 MiB leaves < 128 MiB usable, triggering pressure proactively with 0 evictions.
+    let (fill, _) = manager.create(&mut bridge, &mut fences, app, &request(1920 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, fill), Domain::Vram);
+    assert!(manager.throttle().under_pressure());
+    assert_eq!(manager.throttle().stats.evictions, 0);
+
+    // Subsequent ordinary allocations proactively spill to GTT instead of exhausting VRAM.
+    let (spilled, _) = manager.create(&mut bridge, &mut fences, app, &request(4 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, spilled), Domain::Gtt);
+    assert_eq!(manager.throttle().stats.evictions, 0);
+    manager.file_close(&mut bridge, &mut fences, app);
 }

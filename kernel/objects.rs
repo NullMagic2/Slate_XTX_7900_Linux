@@ -106,13 +106,7 @@ pub fn run_callback(token: u64) -> bool {
 }
 
 /// Converts a bridge status into the core's result type.
-fn status(code: i32) -> Result<()> {
-    if code < 0 {
-        Err(Error::from_errno(code as i64))
-    } else {
-        Ok(())
-    }
-}
+use crate::status;
 
 /// Frees one object of a kind owned by slate_xtx::owners::objects.
 pub fn release(kind: OwnerKind, handle: u64) {

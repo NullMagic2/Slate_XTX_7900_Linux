@@ -1118,7 +1118,7 @@ out:
     return applied;
 }
 
-static void slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
+static bool slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
                                   struct drm_crtc_state *new_base);
 
 /* A reset can begin between the wait and mutex acquisition. Test frozen
@@ -1185,7 +1185,7 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
                 drm_err(drm, "DC refused the commit's streams\n");
         }
 
-        for_each_new_crtc_in_state(state, crtc, new_base, index) {
+        for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
             struct slate_dm_crtc_state *crtc_state = to_slate_crtc_state(new_base);
             struct dc_stream_state *stream = crtc_state->stream;
             struct slate_dm_crtc *display = to_slate_crtc(crtc);
@@ -1214,13 +1214,18 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
                          crtc->base.id, display->otg_inst, stream->timing.pix_clk_100hz / 10, stream->phy_pix_clk,
                          slate_dm_bpc(stream->timing.display_color_depth), stream->timing.pixel_encoding,
                          stream->sink->edid_caps.scdc_present);
-            slate_dm_update_vrr(dm, display, crtc_state);
+            if (modeset || new_base->vrr_enabled != old_base->vrr_enabled ||
+                memcmp(&display->freesync_config, &crtc_state->freesync_config, sizeof(display->freesync_config)) != 0)
+                slate_dm_update_vrr(dm, display, crtc_state);
         }
 
         if (committed) {
+            bool timings_changed = dm_state->context != NULL;
+
             for_each_new_crtc_in_state(state, crtc, new_base, index)
-                slate_dm_cache_timing(dm, crtc, new_base);
-            slate_dm_report_timings(dm);
+                timings_changed |= slate_dm_cache_timing(dm, crtc, new_base);
+            if (timings_changed)
+                slate_dm_report_timings(dm);
         }
     }
 
@@ -1401,30 +1406,34 @@ u32 slate_dm_bpc(enum dc_color_depth depth)
 
 /* The commit owns new_base until commit_hw_done. Hotplug must never chase
  * crtc->state, which a nonblocking commit can replace and free concurrently. */
-static void slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
+static bool slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
                                   struct drm_crtc_state *new_base)
 {
     struct slate_dm_crtc_state *state = to_slate_crtc_state(new_base);
     struct slate_display_output_timing *output = &dm->timings[drm_crtc_index(crtc)];
+    struct slate_display_output_timing next = { 0 };
     struct dc_stream_state *stream = state->stream;
     struct slate_dm_connector *connector;
+    bool changed;
 
-    memset(output, 0, sizeof(*output));
-    if (!new_base->active || !stream)
-        return;
+    if (new_base->active && stream) {
+        drm_mode_copy(&to_slate_crtc(crtc)->replay_mode, &new_base->adjusted_mode);
+        connector = stream->dm_stream_context;
+        next.active = 1;
+        next.h_active = stream->timing.h_addressable;
+        next.v_active = stream->timing.v_addressable;
+        next.h_total = stream->timing.h_total;
+        next.v_total = stream->timing.v_total;
+        next.pixel_clock_khz = stream->timing.pix_clk_100hz / 10;
+        next.bpc = slate_dm_bpc(stream->timing.display_color_depth);
+        next.vrr_state = state->freesync_config.state;
+        next.vrr_min_hz = connector ? connector->min_vfreq : 0;
+        next.vrr_max_hz = connector ? connector->max_vfreq : 0;
+    }
 
-    drm_mode_copy(&to_slate_crtc(crtc)->replay_mode, &new_base->adjusted_mode);
-    connector = stream->dm_stream_context;
-    output->active = 1;
-    output->h_active = stream->timing.h_addressable;
-    output->v_active = stream->timing.v_addressable;
-    output->h_total = stream->timing.h_total;
-    output->v_total = stream->timing.v_total;
-    output->pixel_clock_khz = stream->timing.pix_clk_100hz / 10;
-    output->bpc = slate_dm_bpc(stream->timing.display_color_depth);
-    output->vrr_state = state->freesync_config.state;
-    output->vrr_min_hz = connector ? connector->min_vfreq : 0;
-    output->vrr_max_hz = connector ? connector->max_vfreq : 0;
+    changed = memcmp(output, &next, sizeof(*output)) != 0;
+    *output = next;
+    return changed;
 }
 
 void slate_dm_report_timings(struct slate_dm *dm)

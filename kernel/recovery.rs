@@ -34,15 +34,16 @@ use slate_xtx::userq::manager::UserQueues;
 use crate::objects::KernelObjects;
 use crate::{
     log, slate_xtx_bridge_coredump_submit, slate_xtx_bridge_coredump_write_page, slate_xtx_bridge_drm_unmap_cpu,
-    slate_xtx_bridge_drm_wedged, slate_xtx_bridge_monotonic_ms, slate_xtx_bridge_param_lockup_timeout,
-    slate_xtx_bridge_param_user_queue, slate_xtx_bridge_recovery_work_cancel,
-    slate_xtx_bridge_recovery_work_queue, with_device, KernelProbe, LOG_ERROR, LOG_INFO,
-    LOG_WARNING, MAX_DEVICES,
+    slate_xtx_bridge_drm_wedged, slate_xtx_bridge_kill_process, slate_xtx_bridge_monotonic_ms,
+    slate_xtx_bridge_param_lockup_timeout, slate_xtx_bridge_param_user_queue,
+    slate_xtx_bridge_recovery_work_cancel, slate_xtx_bridge_recovery_work_queue, with_device, KernelProbe,
+    LOG_ERROR, LOG_INFO, LOG_WARNING, MAX_DEVICES,
 };
 
 const NS_PER_MS: u64 = 1_000_000;
 const PAGE_BYTES: usize = 4096;
 const PARAM_BUF_BYTES: usize = 64;
+const MES_BACKOFF_MS: u64 = 2_000;
 
 #[derive(Clone, Copy)]
 enum Pending {
@@ -54,6 +55,8 @@ struct RecoverySlot {
     timer: UnsafeCell<Option<Timer>>,
     /// The deadline the watchdog timer is armed for, in monotonic ms; 0 when it is not.
     armed_deadline_ms: AtomicU64,
+    /// Monotonic deadline until which MES TLB flushes back off after a MES timeout.
+    mes_backoff_until_ms: AtomicU64,
     attached: AtomicBool,
     device_lost: AtomicBool,
     cpu_revoked: AtomicBool,
@@ -100,6 +103,7 @@ static RECOVERY_SLOTS: [RecoverySlot; MAX_DEVICES] = [const {
     RecoverySlot {
         timer: UnsafeCell::new(None),
         armed_deadline_ms: AtomicU64::new(0),
+        mes_backoff_until_ms: AtomicU64::new(0),
         attached: AtomicBool::new(false),
         device_lost: AtomicBool::new(false),
         cpu_revoked: AtomicBool::new(false),
@@ -109,9 +113,7 @@ static RECOVERY_SLOTS: [RecoverySlot; MAX_DEVICES] = [const {
     }
 }; MAX_DEVICES];
 
-fn index_of(cookie: u64) -> Option<usize> {
-    (cookie as usize).checked_sub(1).filter(|index| *index < MAX_DEVICES)
-}
+use crate::slot_index as index_of;
 
 /// The task running recovery work for each device (0 when none), and how many general
 /// kernel allocations it made while doing so: RC17's tracing. Every recovery need comes
@@ -135,6 +137,33 @@ pub fn note_general_allocation() {
 /// True once the device entered terminal DeviceLost (checked lock-free on every ioctl).
 pub fn is_device_lost(index: usize) -> bool {
     RECOVERY_SLOTS.get(index).is_some_and(|slot| slot.device_lost.load(Ordering::Acquire))
+}
+
+/// Records a MES submission timeout so subsequent KFD/GART TLB flushes back off
+/// instead of stalling the device lock for seconds per unmap.
+pub fn note_mes_timeout(index: usize) {
+    if let Some(slot) = RECOVERY_SLOTS.get(index) {
+        // SAFETY: reads the monotonic clock.
+        let now = unsafe { slate_xtx_bridge_monotonic_ms() };
+        slot.mes_backoff_until_ms.store(now.saturating_add(MES_BACKOFF_MS), Ordering::Release);
+    }
+}
+
+/// True while MES TLB flushes are in cooldown after a recent MES timeout.
+pub fn mes_backoff_active(index: usize) -> bool {
+    let Some(slot) = RECOVERY_SLOTS.get(index) else { return false };
+    let until = slot.mes_backoff_until_ms.load(Ordering::Acquire);
+    if until == 0 {
+        return false;
+    }
+    // SAFETY: reads the monotonic clock.
+    let now = unsafe { slate_xtx_bridge_monotonic_ms() };
+    if now < until {
+        true
+    } else {
+        slot.mes_backoff_until_ms.store(0, Ordering::Release);
+        false
+    }
 }
 
 /// True while userspace CPU mappings are revoked (checked lock-free in gem_fault).
@@ -173,8 +202,12 @@ fn queue_recovery_work(index: usize) {
 }
 
 /// Schedules queue recovery for a CP error interrupt (IQ03).
+/// Unscoped faults without a ring cannot run per-queue recovery and must not
+/// preempt a real ring fault or consume the coredump slot.
 pub fn schedule_cp_fault(index: usize, fault: Fault) {
-    request_fault(index, ResetSource::CpFault { ring: fault.ring, fault });
+    if fault.ring.is_some() {
+        request_fault(index, ResetSource::CpFault { ring: fault.ring, fault });
+    }
 }
 
 fn request_fault(index: usize, source: ResetSource) {
@@ -513,6 +546,24 @@ impl RecoveryOps for KernelRecoveryOps<'_> {
         }
     }
 
+    #[inline(never)]
+    fn terminate_guilty_process(&mut self, pid: u64) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        let mut is_desktop = false;
+        crate::memory::try_snapshot(self.index, |memory| {
+            is_desktop = memory.manager.ledger().is_desktop_pid(pid);
+        });
+        if is_desktop {
+            log(LOG_WARNING, format_args!("recovery: refusing last-resort kill of desktop client pid {}", pid));
+            return false;
+        }
+        // SAFETY: slate_xtx_bridge_kill_process validates pid, kthread/exiting flags,
+        // and protected compositor/session names before sending SIGKILL.
+        unsafe { slate_xtx_bridge_kill_process(pid) == 0 }
+    }
+
     fn set_irq_in_reset(&mut self, in_reset: bool) {
         self.blocks.set_irq_in_reset(in_reset);
     }
@@ -601,14 +652,16 @@ fn trace_nested(memory: &mut crate::memory::MemoryState, file: FileId, parent: u
     // Log the slot generation to disambiguate reuse without dumping contents.
     if let Ok(Some((Some(bo), offset, _))) = memory.manager.find_mapping(file, va) {
         log(LOG_WARNING, format_args!(
-            "CP nested target va={:#x} bo={}:{} offset={:#x} domain={:?} flags={:#x} moves={:?} mc={:x?}",
-            va, bo.id.slot, bo.id.generation, offset, bo.placement().domain, bo.flags(),
+            "CP nested target va={:#x} bo={}:{} size={:#x} offset={:#x} domain={:?} flags={:#x} moves={:?} mc={:x?}",
+            va, bo.id.slot, bo.id.generation, bo.size(), offset, bo.placement().domain, bo.flags(),
             memory.manager.bo_moves(bo.id), bo.gpu_address().and_then(|base| base.checked_add(offset))
         ));
     }
     let first = memory.manager.check_vm_entries(&mut memory.bridge, file, va);
     let last = if (end ^ va) < 4096 { first } else { memory.manager.check_vm_entries(&mut memory.bridge, file, end) };
     let mut first_header = None;
+    let mut head = [0u32; 8];
+    let mut head_count = 0usize;
     let walk = coredump::inspect_pm4(len, |dw| {
         let mut bytes = [0; 4];
         memory.manager.read_va(&mut memory.bridge, file, va + u64::from(dw) * 4, &mut bytes)?;
@@ -618,9 +671,19 @@ fn trace_nested(memory: &mut crate::memory::MemoryState, file: FileId, parent: u
         }
         Ok(header)
     });
+    if matches!(walk, Ok(coredump::PacketWalk::UnexpectedType { .. } | coredump::PacketWalk::Truncated { .. })) {
+        let count = (len as usize).min(head.len());
+        let mut raw_head = [0u8; 32];
+        if memory.manager.read_va(&mut memory.bridge, file, va, &mut raw_head[..count * 4]).is_ok() {
+            for i in 0..count {
+                head[i] = u32::from_le_bytes([raw_head[i * 4], raw_head[i * 4 + 1], raw_head[i * 4 + 2], raw_head[i * 4 + 3]]);
+            }
+            head_count = count;
+        }
+    }
     log(LOG_WARNING, format_args!(
-        "CP trace nested parent={:#x} dw={} pte_first={:?} pte_last={:?} pm4={:?} first_header={:x?}",
-        parent, len, first, last, walk, first_header
+        "CP trace nested parent={:#x} dw={} pte_first={:?} pte_last={:?} pm4={:?} first_header={:x?} head={:x?}",
+        parent, len, first, last, walk, first_header, &head[..head_count]
     ));
     Ok(())
 }

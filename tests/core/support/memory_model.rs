@@ -22,8 +22,7 @@ use slate_xtx::memory::mappings::Mapping;
 use slate_xtx::memory::pte::{PDE_PTE, PTE_ADDR_MASK, PTE_VALID};
 use slate_xtx::memory::vm::{level_index, Directory, DIRECTORY_LEVELS, ENTRY_BYTES, TABLE_ENTRIES};
 use slate_xtx::owners::{OwnerKind, ReleaseFn};
-use slate_xtx::reserve::floor::KernelFloor;
-use slate_xtx::reserve::ledger::Client;
+use slate_xtx::reserve::ledger::{Client, KernelFloor};
 use slate_xtx::reserve::pool::ReserveUse;
 use slate_xtx::submit::fence::FenceRef;
 
@@ -109,12 +108,12 @@ pub struct ModelBridge {
     pub running_queue: Option<slate_xtx::uapi::file::FileId>,
     pub fail_gem: bool,
     pub fail_publish: bool,
+    /// Ignore VRAM byte I/O beyond the 64 MiB backing buffer when testing multi-GiB sizing.
+    pub virtual_vram: bool,
     /// A copy engine that resolves MC addresses through VRAM and the GART table.
     pub engine: bool,
-    pub cpu_page_tables: bool,
     pub engine_jobs: u64,
     pub engine_fills: u64,
-    pub engine_waits: u64,
     /// Copies submitted on the low-priority background entity.
     pub engine_background_jobs: u64,
     /// Emergency bounce pages the model may still hand out, and those it handed out.
@@ -250,18 +249,28 @@ impl ModelBridge {
 
 impl MemoryBridge for ModelBridge {
     fn vram_write(&mut self, offset: u64, source: &[u8]) -> Result<()> {
+        if self.virtual_vram && offset + source.len() as u64 > VRAM_BYTES {
+            return Ok(());
+        }
         self.check(offset, source.len())?;
         self.vram[offset as usize..offset as usize + source.len()].copy_from_slice(source);
         Ok(())
     }
 
     fn vram_read(&mut self, offset: u64, destination: &mut [u8]) -> Result<()> {
+        if self.virtual_vram && offset + destination.len() as u64 > VRAM_BYTES {
+            destination.fill(0);
+            return Ok(());
+        }
         self.check(offset, destination.len())?;
         destination.copy_from_slice(&self.vram[offset as usize..offset as usize + destination.len()]);
         Ok(())
     }
 
     fn vram_fill64(&mut self, offset: u64, value: u64, count: u64) -> Result<()> {
+        if self.virtual_vram && offset + count * 8 > VRAM_BYTES {
+            return Ok(());
+        }
         self.check(offset, (count * 8) as usize)?;
 
         for index in 0..count {
@@ -433,15 +442,6 @@ impl MemoryBridge for ModelBridge {
     fn engine_copy_background(&mut self, source: u64, destination: u64, bytes: u64) -> Result<FenceRef> {
         self.engine_background_jobs += 1;
         self.engine_copy(source, destination, bytes)
-    }
-
-    fn page_tables_on_engine(&self) -> bool {
-        self.engine && !self.cpu_page_tables
-    }
-
-    fn engine_wait(&mut self, _fence: &FenceRef, _timeout_ms: u64) -> Result<()> {
-        self.engine_waits += 1;
-        Ok(())
     }
 
     fn engine_fill(&mut self, destination: u64, value: u32, bytes: u64) -> Result<FenceRef> {

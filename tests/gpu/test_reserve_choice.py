@@ -124,3 +124,45 @@ with tempfile.TemporaryDirectory() as tmp:
         run("--card", slot, "init-gui")
         assert shared.read_text() == "0\n"
     print("PASS gated hybrid detection, saved preferences, BIOS changes and VRAM fallback")
+
+    # Dynamic launch-time GPU routing in coordinated mode.
+    ctl.PCI_DIR = root / "pci"
+    igpu = "0000:11:00.0"
+    for pci_slot, ven, dev in ((slot, "0x1002", "0x744c"), (igpu, "0x1002", "0x15bf")):
+        (ctl.PCI_DIR / pci_slot).mkdir(parents=True, exist_ok=True)
+        (ctl.PCI_DIR / pci_slot / "vendor").write_text(f"{ven}\n")
+        (ctl.PCI_DIR / pci_slot / "device").write_text(f"{dev}\n")
+    card_dir = ctl.DRIVER_DIR / slot
+    (card_dir / "mem_info_vram_total").write_text(f"{24 << 30}\n")
+    (card_dir / "mem_info_vram_used").write_text(f"{4 << 30}\n")
+    (reserve / "vram_moves").write_text("evictions 0\nunder_pressure 0\n")
+    shared.write_text("4096\n")
+    with patch.object(ctl, "integrated_gpu", return_value=igpu):
+        # Plenty of free VRAM -> stays on dGPU.
+        target, picked, _ = ctl.choose_render_gpu(slot, "auto", 2 << 30)
+        assert (target, picked) == ("dgpu", slot)
+        assert ctl.gpu_env(picked) == {
+            "DRI_PRIME": "pci-0000_03_00_0",
+            "MESA_VK_DEVICE_SELECT": "1002:744c!",
+        }
+        # Free VRAM below requested threshold -> dynamically offloads to iGPU.
+        (card_dir / "mem_info_vram_used").write_text(f"{23 << 30}\n")
+        target, picked, _ = ctl.choose_render_gpu(slot, "auto", 2 << 30)
+        assert (target, picked) == ("igpu", igpu)
+        assert ctl.gpu_env(picked) == {
+            "DRI_PRIME": "pci-0000_11_00_0",
+            "MESA_VK_DEVICE_SELECT": "1002:15bf!",
+        }
+        # Explicit dgpu override still targets dGPU even when tight.
+        target, picked, _ = ctl.choose_render_gpu(slot, "dgpu", 2 << 30)
+        assert (target, picked) == ("dgpu", slot)
+        # Pressure flag alone offloads to iGPU even if instantaneous free looks higher.
+        (card_dir / "mem_info_vram_used").write_text(f"{18 << 30}\n")
+        (reserve / "vram_moves").write_text("evictions 1\nunder_pressure 1\n")
+        target, picked, _ = ctl.choose_render_gpu(slot, "auto", 2 << 30)
+        assert (target, picked) == ("igpu", igpu)
+        # With coordinated mode off, auto stays on dGPU.
+        shared.write_text("0\n")
+        target, picked, _ = ctl.choose_render_gpu(slot, "auto", 2 << 30)
+        assert (target, picked) == ("dgpu", slot)
+    print("PASS dynamic coordinated GPU offload routing")

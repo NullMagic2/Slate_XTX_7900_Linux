@@ -38,13 +38,7 @@ unsafe impl Sync for PoolSlot {}
 static POOLS: [PoolSlot; MAX_DEVICES] =
     [const { PoolSlot { pool: UnsafeCell::new(None), shrinker: UnsafeCell::new(None) } }; MAX_DEVICES];
 
-fn status(code: i32) -> Result<()> {
-    if code < 0 {
-        Err(Error::from_errno(code as i64))
-    } else {
-        Ok(())
-    }
-}
+use crate::{slot_index as index_of, status};
 
 fn caching_of(cached: bool) -> Caching {
     if cached {
@@ -70,10 +64,6 @@ fn with_pool<R>(index: usize, f: impl FnOnce(&mut PagePool<KernelSlice<u64>>) ->
     unsafe { slate_xtx_bridge_pool_unlock(index as u32) };
 
     result
-}
-
-fn index_of(cookie: u64) -> Option<usize> {
-    (cookie as usize).checked_sub(1).filter(|index| *index < MAX_DEVICES)
 }
 
 /// Creates the pool of a device and registers its shrinker.

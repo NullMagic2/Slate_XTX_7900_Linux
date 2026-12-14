@@ -20,9 +20,8 @@ use crate::memory::gtt::{GartLayout, GttManager};
 use crate::memory::mappings::{Mapping, MappingArena, NIL};
 use crate::memory::vm::{Directories, Directory, Vm, GPU_PAGE_BYTES, GPU_PAGE_SHIFT, NO_TABLE, VA_HOLE_MASK};
 use crate::memory::vram::{VramManager, VRAM_PAGE_SHIFT};
-use crate::reserve::floor::KernelFloor;
-use crate::reserve::ledger::{Client, Ledger};
-use crate::reserve::throttle::Throttle;
+use crate::reserve::ledger::{Client, KernelFloor, Ledger};
+use crate::reserve::pressure::Throttle;
 use crate::submit::fence::FenceRef;
 use crate::uapi::file::FileId;
 
@@ -152,6 +151,20 @@ pub struct TableUse {
     pub gtt_pages: (u64, u64),
 }
 
+/// Explicit mode for one buffer placement or move, avoiding mutable flags on MemoryManager.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MoveMode {
+    pub(crate) evicting: bool,
+    pub(crate) invisible_only: bool,
+    pub(crate) scanout: bool,
+    pub(crate) background: bool,
+}
+
+impl MoveMode {
+    pub(crate) const NORMAL: MoveMode =
+        MoveMode { evicting: false, invisible_only: false, scanout: false, background: false };
+}
+
 /// The memory manager of one device.
 pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) vram: VramManager<S::Words, S::Extents>,
@@ -174,14 +187,6 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) next_epoch: u64,
     /// Buffers moved or dropped to make room, for statistics.
     pub(crate) evictions: u64,
-    /// Set while an eviction moves a buffer out of visible VRAM into invisible VRAM.
-    pub(crate) invisible_only: bool,
-    /// Staging pages for page-table writes on the copy engine, made on first use.
-    pub(crate) pt_staging: Option<crate::memory::vm_update::PtStaging>,
-    /// The newest page-table write on the engine, waited for when an update commits.
-    pub(crate) pt_last: Option<FenceRef>,
-    /// Set while page tables must be written by CPU (rebuild after VRAM loss).
-    pub(crate) pt_force_cpu: bool,
     pub(crate) doorbells: crate::memory::doorbell::DoorbellPool<S::Words>,
     pub(crate) doorbell_bus: u64,
     /// The LRU list of buffers, oldest use first (slot + 1, 0 for none).
@@ -197,13 +202,8 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) validate_limit: u64,
     /// Set by evictions and pressure fallbacks; the restore work runs while it is set.
     pub(crate) restore_armed: bool,
-    /// Set while a buffer moves into the scanout window; VRAM pages it holds there.
-    pub(crate) scanout_move: bool,
+    /// VRAM pages currently held inside the scanout window.
     pub(crate) scanout_pages: u64,
-    /// Set while an eviction moves a victim, which may take emergency bounce pages.
-    pub(crate) evicting: bool,
-    /// Set while the restore work moves a buffer: its copies run at low priority.
-    pub(crate) background_move: bool,
     /// Set when restore skipped buffers only their owners' context may move back.
     pub(crate) owner_restore_pending: bool,
     bo_hint: usize,
@@ -256,10 +256,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
             active_epoch: 0,
             next_epoch: 0,
             evictions: 0,
-            invisible_only: false,
-            pt_staging: None,
-            pt_last: None,
-            pt_force_cpu: false,
             doorbells: crate::memory::doorbell::DoorbellPool::new(parts.doorbell_words, config.doorbell_bytes)?,
             doorbell_bus: config.doorbell_bus,
             lru_head: 0,
@@ -271,10 +267,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             moved_bytes: 0,
             validate_limit: u64::MAX,
             restore_armed: false,
-            scanout_move: false,
             scanout_pages: 0,
-            evicting: false,
-            background_move: false,
             owner_restore_pending: false,
             bo_hint: 0,
         })
@@ -504,11 +497,6 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// Prepares teardown while files may still hold buffers: every CPU mapping is
     /// zapped, so dropping the manager frees no page a process can still reach.
     pub fn shutdown<B: MemoryBridge>(&mut self, bridge: &mut B) {
-        // The staging window must not stay in the GART after its pages are freed.
-        if let Some(mut staging) = self.pt_staging.take() {
-            let _ = self.gtt.unbind(bridge, &mut staging.gart);
-        }
-
         for record in self.bos.iter() {
             if let (BoState::Live, Some(gem)) = (record.state, record.gem.as_ref()) {
                 bridge.gem_unmap_cpu(gem.handle());
@@ -635,12 +623,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
     ) -> bool {
         let idle = match self.record_mut(id) {
             Ok(record) if record.state == BoState::Released && !record.is_pinned() => {
-                record.fences.is_idle(fences, Usage::Read)
+                let clear_idle = record.kernel_fence.is_none_or(|clear| fences.is_signaled(&clear));
+                if clear_idle {
+                    record.kernel_fence = None;
+                }
+                clear_idle && record.fences.is_idle(fences, Usage::Read)
             }
             _ => false,
         };
 
-        if !idle {
+        if !idle || self.user_queues_running(bridge, id, false) {
             return false;
         }
 
@@ -858,6 +850,55 @@ impl<S: MemoryStorage> MemoryManager<S> {
         Ok((mapping.last + 1) * GPU_PAGE_BYTES - va)
     }
 
+    /// Reads or writes bytes at offset inside a buffer in VRAM or system pages.
+    pub(crate) fn access_bo_bytes<B: MemoryBridge>(
+        &self,
+        bridge: &mut B,
+        id: BoId,
+        mut offset: u64,
+        bytes: &mut [u8],
+        write: bool,
+    ) -> Result<()> {
+        let record = self.record(id)?;
+        let end = offset.checked_add(bytes.len() as u64).ok_or(Error::InvalidArgument)?;
+        if end > record.size {
+            return Err(Error::InvalidArgument);
+        }
+
+        let mut done = 0;
+        let page_bytes = 1u64 << VRAM_PAGE_SHIFT;
+
+        while done < bytes.len() {
+            let within = offset & (page_bytes - 1);
+            let chunk = ((page_bytes - within) as usize).min(bytes.len() - done);
+            let slice = &mut bytes[done..done + chunk];
+            match (record.domain, record.pages.as_ref()) {
+                (Domain::Vram, _) => {
+                    let (vram_page, _) =
+                        self.vram.page_at(&record.vram, offset >> VRAM_PAGE_SHIFT).ok_or(Error::InvalidArgument)?;
+                    let address = (vram_page << VRAM_PAGE_SHIFT) + within;
+                    if write {
+                        bridge.vram_write(address, slice)?;
+                    } else {
+                        bridge.vram_read(address, slice)?;
+                    }
+                }
+                (Domain::Gtt | Domain::Cpu, Some(pages)) => {
+                    if write {
+                        bridge.pages_write(pages.handle(), offset, slice)?;
+                    } else {
+                        bridge.pages_read(pages.handle(), offset, slice)?;
+                    }
+                }
+                _ => return Err(Error::InvalidArgument),
+            }
+            offset += chunk as u64;
+            done += chunk;
+        }
+
+        Ok(())
+    }
+
     /// Reads a mapped buffer through the CPU at a GPU VA (amdgpu_cs_find_mapping, then
     /// amdgpu_bo_kmap): the video CS checks read IBs and decode messages this way. The
     /// range must lie inside one mapping of a buffer in VRAM or system pages.
@@ -872,29 +913,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         let id = mapping.bo.ok_or(Error::InvalidArgument)?;
-        let record = self.record(id)?;
-        let mut offset = mapping.offset + (va - mapping.start * GPU_PAGE_BYTES);
-        let mut done = 0;
-        let page_bytes = 1u64 << VRAM_PAGE_SHIFT;
-
-        while done < out.len() {
-            let within = offset & (page_bytes - 1);
-            let chunk = ((page_bytes - within) as usize).min(out.len() - done);
-            let target = &mut out[done..done + chunk];
-            match (record.domain, record.pages.as_ref()) {
-                (Domain::Vram, _) => {
-                    let (vram_page, _) =
-                        self.vram.page_at(&record.vram, offset >> VRAM_PAGE_SHIFT).ok_or(Error::InvalidArgument)?;
-                    bridge.vram_read((vram_page << VRAM_PAGE_SHIFT) + within, target)?;
-                }
-                (Domain::Gtt | Domain::Cpu, Some(pages)) => bridge.pages_read(pages.handle(), offset, target)?,
-                _ => return Err(Error::InvalidArgument),
-            }
-            offset += chunk as u64;
-            done += chunk;
-        }
-
-        Ok(())
+        let offset = mapping.offset + (va - mapping.start * GPU_PAGE_BYTES);
+        self.access_bo_bytes(bridge, id, offset, out, false)
     }
 
     /// Page-table updates still owed before a job may run; None while tables are
@@ -964,7 +984,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
             None => FenceSet::EMPTY,
         };
 
-        Ok((record.fences.clone(), vm))
+        let mut own = record.fences.clone();
+        if let Some(clear) = record.kernel_fence {
+            let _ = own.add_fresh(&clear, Usage::Write);
+        }
+        Ok((own, vm))
     }
 }
 

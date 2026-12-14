@@ -20,8 +20,7 @@ use slate_xtx::firmware::catalog::FirmwareVersions;
 use slate_xtx::firmware::gates::GateInputs;
 use slate_xtx::ip::mes11::{self, HEALTH_CHECK_TIMEOUT_US};
 use slate_xtx::ip::smu13::{
-    DEBUGSMC_MSG_MODE1_RESET, MODE1_PARAM_MIN_PMFW, MODE1_RESET_MAGIC_PARAM, MODE1_RESET_WAIT_MS,
-    PPSMC_MSG_GET_SMU_VERSION, SMU_RESULT_FAILED, SMU_RESULT_OK,
+    DEBUGSMC_MSG_MODE1_RESET, MODE1_PARAM_MIN_PMFW, PPSMC_MSG_GET_SMU_VERSION, SMU_RESULT_OK,
 };
 use slate_xtx::ip::Hardware;
 use slate_xtx::owners::objects::{CallbackFn, ObjectBridge};
@@ -31,7 +30,6 @@ use slate_xtx::recovery::coredump::{capture_snapshot, CoredumpHeader, CoredumpSt
 use slate_xtx::recovery::ladder::{
     recover, write_report, RecoveryOps, RecoveryState, ResetOutcome, ResetSource, ResetState, VideoRingKind,
 };
-use slate_xtx::recovery::mode1::{mode1_reset, Mode1Bridge, Mode1Method};
 use slate_xtx::recovery::timeout::parse_lockup_timeout;
 use slate_xtx::recovery::vram_magic::VramResetMagic;
 use slate_xtx::regs::gc_11_0_0::{SCRATCH_REG0, SDMA0_QUEUE_RESET_REQ, SDMA1_QUEUE_RESET_REQ};
@@ -550,6 +548,8 @@ struct MockOps {
     video_gate_calls: Vec<bool>,
     video_reset_result: Result<()>,
     irq_in_reset: bool,
+    killable_pids: Vec<u64>,
+    killed_pids: Vec<u64>,
 }
 
 impl MockOps {
@@ -571,31 +571,9 @@ impl MockOps {
             video_gate_calls: Vec::new(),
             video_reset_result: Ok(()),
             irq_in_reset: false,
+            killable_pids: Vec::new(),
+            killed_pids: Vec::new(),
         }
-    }
-}
-
-impl Mode1Bridge for MockOps {
-    fn pci_save_state(&mut self) -> Result<()> {
-        self.events.push("pci_save_state");
-        Ok(())
-    }
-
-    fn pci_clear_master(&mut self) -> Result<()> {
-        self.events.push("pci_clear_master");
-        Ok(())
-    }
-
-    fn pci_restore_state(&mut self) -> Result<()> {
-        self.events.push("pci_restore_state");
-        Ok(())
-    }
-
-    fn sleep_ms(&mut self, milliseconds: u32) {
-        if milliseconds == MODE1_RESET_WAIT_MS {
-            self.events.push("sleep_500ms");
-        }
-        self.clock_ms += milliseconds as u64;
     }
 }
 
@@ -666,6 +644,15 @@ impl RecoveryOps for MockOps {
     fn send_wedged(&mut self, needs_rebind: bool, guilty_pid: u64) {
         self.events.push(if needs_rebind { "wedged_rebind" } else { "wedged_none" });
         self.wedged.push((needs_rebind, guilty_pid));
+    }
+
+    fn terminate_guilty_process(&mut self, pid: u64) -> bool {
+        if self.killable_pids.contains(&pid) {
+            self.killed_pids.push(pid);
+            true
+        } else {
+            false
+        }
     }
 
     fn video_is_power_gated(&mut self, _kind: VideoRingKind, _instance: u32) -> bool {
@@ -1131,6 +1118,44 @@ fn timeout_blames_hardware_head_even_when_desktop_reuses_the_lower_slot() {
     assert_eq!(rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap().entity, desktop);
     assert_eq!(rig.contexts.check_submit(file, ctx), Ok(()));
     assert_eq!(rig.contexts.query(file, ctx).unwrap().2, INNOCENT_RESET);
+}
+
+#[test]
+fn queue_reset_drops_work_that_depended_on_the_interrupted_job() {
+    use slate_xtx::submit::sched::{Dependency, VmBinding};
+
+    let _guard = serial();
+    for explicit in [true, false] {
+        let mut rig = TestRig::new();
+        let (_, _, app) = rig.alloc_user_context(201, HW_IP_GFX);
+        let (_, _, desktop) = rig.alloc_user_context(202, HW_IP_GFX);
+        let desc = JobDesc::direct(IbRef { gpu_address: VRAM_BASE + 0x4000, length_dw: 4, flags: 0 });
+        let vm = VmBinding { vm_id: 201, pd_address: VRAM_BASE + 0x8000, generation: 1 };
+        let producer = rig.sched.push(&mut rig.objects, app, &desc, Some(vm), &mut [], 0).unwrap();
+        let dep = if explicit {
+            Dependency::Job(producer)
+        } else {
+            let handle = rig.sched.dma_fence(&producer).unwrap();
+            let fence = slate_xtx::owners::BridgeObject::adopt(OwnerKind::Fence, handle, noop_release);
+            Dependency::Reservation { fence, watch: None }
+        };
+        let consumer = rig.sched.push(&mut rig.objects, desktop, &desc, Some(vm), &mut [Some(dep)], 0).unwrap();
+        assert_eq!(rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 100), Ok(2));
+        let head = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+        assert_eq!(head.fence, producer);
+
+        let mut done = Vec::new();
+        assert_eq!(
+            rig.sched.recover_ring_after_queue_reset(
+                &mut rig.hw, &mut rig.submit, &mut rig.objects, RING_GFX0, Some(head.slot), 200,
+                &mut |job| done.push((job.fence, job.error)),
+            ),
+            Ok(0),
+        );
+        assert_eq!(done, [(producer, Some(Error::TimedOut)), (consumer, Some(Error::Canceled))]);
+        assert_eq!(rig.sched.entity_error(desktop), None);
+        assert!(rig.sched.push(&mut rig.objects, desktop, &desc, Some(vm), &mut [], 0).is_ok());
+    }
 }
 
 #[test]
@@ -2325,58 +2350,6 @@ fn rc08_coalescing_and_fatal_ras_stop_without_reset() {
     assert_no_adapter_reset(&rig);
 }
 
-// Low-level mailbox model only. No driver entry point calls this routine.
-// ---- RC09: Mode1 through the SMU debug mailbox (fatal flag on PMFW 78.77+), PSP fallback,
-// memsize timeout
-
-#[test]
-fn rc09_mode1_smu_debug_mailbox_psp_fallback_and_memsize_timeout() {
-    let _guard = serial();
-
-    // A healthy SMU takes Mode1 through the debug mailbox; no RAS fatal error, so the
-    // parameter is zero even on PMFW 78.77.
-    let mut hw = MockHw::new();
-    let mut ops = MockOps::new();
-    let method = mode1_reset(&mut hw, &mut ops, false, false).unwrap();
-    assert_eq!(method, Mode1Method::Smu);
-    assert_eq!(hw.smu_mode1_param_seen, Some(0));
-    assert!(!hw.psp_mode1_seen);
-    assert_eq!(ops.events, vec!["pci_save_state", "pci_clear_master", "sleep_500ms", "pci_restore_state"]);
-
-    // After a RAS fatal error, PMFW 78.77 and later get the fatal flag (1 << 16)...
-    let mut hw_fatal = MockHw::new();
-    mode1_reset(&mut hw_fatal, &mut MockOps::new(), true, false).unwrap();
-    assert_eq!(hw_fatal.smu_mode1_param_seen, Some(MODE1_RESET_MAGIC_PARAM));
-    assert_eq!(MODE1_RESET_MAGIC_PARAM, 1 << 16);
-
-    // ...older PMFW gets zero.
-    let mut hw_old = MockHw::new();
-    hw_old.smu_version = MODE1_PARAM_MIN_PMFW - 1;
-    mode1_reset(&mut hw_old, &mut MockOps::new(), true, false).unwrap();
-    assert_eq!(hw_old.smu_mode1_param_seen, Some(0));
-
-    // An SMU that fails its health check (its regular mailbox rejecting everything) still
-    // takes Mode1 through the debug mailbox, with parameter zero; the PSP is never asked.
-    let mut hw_psp = MockHw::new();
-    hw_psp.smu_reply = SMU_RESULT_FAILED;
-    let mut ops_psp = MockOps::new();
-    let method_psp = mode1_reset(&mut hw_psp, &mut ops_psp, true, false).unwrap();
-    assert_eq!(method_psp, Mode1Method::Smu);
-    assert!(!hw_psp.psp_mode1_seen);
-    assert_eq!(hw_psp.smu_mode1_param_seen, Some(0));
-    assert_eq!(ops_psp.events, vec!["pci_save_state", "pci_clear_master", "sleep_500ms", "pci_restore_state"]);
-
-    // Fault injection forces the PSP path even with a healthy SMU.
-    let mut hw_forced = MockHw::new();
-    assert_eq!(mode1_reset(&mut hw_forced, &mut MockOps::new(), false, true), Ok(Mode1Method::PspFallback));
-    assert_eq!(hw_forced.smu_mode1_param_seen, None);
-
-    let mut hw_bad_mem = MockHw::new();
-    hw_bad_mem.memsize_value = u32::MAX;
-    let mut ops_bad_mem = MockOps::new();
-    assert_eq!(mode1_reset(&mut hw_bad_mem, &mut ops_bad_mem, false, false), Err(Error::TimedOut));
-}
-
 // ---- RC10: RING_TABLE completeness and CVE-2026-89812 MES fence realignment
 
 #[test]
@@ -2638,4 +2611,58 @@ fn late_gfx_release_with_pending_reset_cannot_reuse_the_ring() {
     assert_eq!(rig.submit.mes_ring.wptr, 0);
     assert_eq!(rig.submit.gfx[0].wptr, old);
     assert!(!rig.submit.is_ready(RING_GFX0));
+}
+
+#[test]
+fn last_resort_kill_targets_only_runaway_or_unrecoverable_non_desktop_processes() {
+    use slate_xtx::recovery::ladder::{PROCESS_KILL_HANGS, RAPID_HANG_WINDOW_MS};
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (file, ctx, entity) = rig.alloc_user_context(4242, HW_IP_GFX);
+    rig.ops.killable_pids.push(4242);
+
+    // Spaced-out hangs beyond the rapid window never trigger last-resort termination.
+    for _ in 0..PROCESS_KILL_HANGS {
+        rig.ops.clock_ms += RAPID_HANG_WINDOW_MS + 1_000;
+        let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, rig.ops.clock_ms);
+        reset_gfx(&mut rig, ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity, is_kernel: false });
+        assert!(rig.ops.killed_pids.is_empty());
+        assert_eq!(rig.contexts.check_submit(file, ctx), Ok(()));
+    }
+
+    // Rapid repeated hangs within the window terminate the misbehaving process on the 4th hang.
+    rig.ops.clock_ms += RAPID_HANG_WINDOW_MS + 1_000;
+    for pass in 1..=PROCESS_KILL_HANGS {
+        rig.ops.clock_ms += 2_000;
+        let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, rig.ops.clock_ms);
+        reset_gfx(&mut rig, ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity, is_kernel: false });
+        if pass < PROCESS_KILL_HANGS {
+            assert!(rig.ops.killed_pids.is_empty());
+            assert_eq!(rig.contexts.check_submit(file, ctx), Ok(()));
+        } else {
+            assert_eq!(rig.ops.killed_pids, [4242]);
+            assert_eq!(rig.recovery.killed_processes, 1);
+            assert_eq!(rig.contexts.check_submit(file, ctx), Err(Error::Canceled));
+        }
+    }
+
+    // A failed queue reset triggers last-resort termination for an unrecoverable client.
+    let (_, _, wedged_entity) = rig.alloc_user_context(9001, HW_IP_GFX);
+    rig.ops.killable_pids.push(9001);
+    rig.hw.mes_auto_ack = false;
+    let (slot, hw_seq) = rig.submit_user_job(wedged_entity, RING_GFX0, rig.ops.clock_ms);
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity: wedged_entity, is_kernel: false },
+        &mut |_| {},
+    );
+    assert!(outcome.is_err());
+    assert_eq!(rig.ops.killed_pids, [4242, 9001]);
+    assert_eq!(rig.recovery.killed_processes, 2);
 }

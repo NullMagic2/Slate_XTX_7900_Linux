@@ -13,11 +13,10 @@ use crate::memory::bo::{BoId, BoState, Domain, DOMAIN_VRAM};
 use crate::memory::bridge::MemoryBridge;
 use crate::memory::extents::Chain;
 use crate::memory::fences::FenceOps;
-use crate::memory::manager::{MemoryManager, MemoryStorage};
+use crate::memory::manager::{MemoryManager, MemoryStorage, MoveMode};
 use crate::memory::vram::{VM_RESERVED_VRAM, VRAM_PAGE_SHIFT};
-use crate::reserve::dmem::DmemCharge;
-use crate::reserve::ledger::{ClientId, LedgerTotals, ProtectedSet};
-use crate::reserve::throttle::low_watermark;
+use crate::reserve::ledger::{ClientId, DmemCharge, KernelFloor, LedgerTotals, ProtectedSet};
+use crate::reserve::pressure::{low_watermark, Throttle};
 use crate::uapi::file::FileId;
 
 /// Copies on the copy engine, on the background entity while the restore work moves.
@@ -282,11 +281,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         &self.ledger
     }
 
-    pub fn throttle(&self) -> &crate::reserve::throttle::Throttle {
+    pub fn throttle(&self) -> &Throttle {
         &self.throttle
     }
 
-    pub fn floor(&self) -> &crate::reserve::floor::KernelFloor {
+    pub fn floor(&self) -> &KernelFloor {
         &self.floor
     }
 
@@ -312,10 +311,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Page bounds of a VRAM request: ordinary buffers stay above the scanout window; a
     /// buffer being pinned for scanout may use all of VRAM, the window included.
-    pub(crate) fn vram_bounds(&self, scanout: bool, low: u64, high: u64) -> (u64, u64) {
+    pub(crate) fn vram_bounds(&self, scanout: bool, mode: MoveMode, low: u64, high: u64) -> (u64, u64) {
         let (start, end) = self.window_pages();
 
-        if scanout && self.scanout_move {
+        if scanout && mode.scanout {
             (start, high)
         } else {
             (low.max(end), high)
@@ -330,16 +329,35 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.vram.free_pages().saturating_sub(window_free)
     }
 
-    /// Upper bound even if every ordinary allocation were evictable. A model
+    /// Dynamic VRAM headroom kept free from unprotected non-desktop allocations on
+    /// real GPUs (1/64 of VRAM, capped at 256 MiB; 0 on small <1 GiB test models) so
+    /// desktop surfaces, scanout, and page tables never starve even in shared mode.
+    pub(crate) fn vram_safety_pages(&self) -> u64 {
+        const MIN_REAL_GPU_BYTES: u64 = 1 << 30;
+        const MAX_SAFETY_BYTES: u64 = 256 << 20;
+        let total = self.vram.total_pages() << VRAM_PAGE_SHIFT;
+        if total < MIN_REAL_GPU_BYTES {
+            0
+        } else {
+            (total / 64).min(MAX_SAFETY_BYTES) >> VRAM_PAGE_SHIFT
+        }
+    }
+
+    /// Upper bound even if every ordinary allocation were evictable. A buffer
     /// larger than this must fail or fall back without displacing live clients.
-    pub(crate) fn fits_after_eviction(&self, id: BoId) -> bool {
+    pub(crate) fn fits_after_eviction(&self, id: BoId, mode: MoveMode) -> bool {
         let record = &self.bos[id.slot as usize];
-        if record.scanout && self.scanout_move {
+        if record.scanout && mode.scanout {
             return true;
         }
+        let safety = if !self.desktop_buffer(id) && !self.vram_protected(id) {
+            self.vram_safety_pages()
+        } else {
+            0
+        };
         let capacity = self.vram.total_pages()
             .saturating_sub(self.vram.reserved_pages())
-            .saturating_sub((self.floor.window() + VM_RESERVED_VRAM) >> VRAM_PAGE_SHIFT);
+            .saturating_sub(((self.floor.window() + VM_RESERVED_VRAM) >> VRAM_PAGE_SHIFT) + safety);
         self.ledger.may_place(
             ClientId::from_raw(record.client),
             self.desktop_held(id.slot as usize),
@@ -356,14 +374,22 @@ impl<S: MemoryStorage> MemoryManager<S> {
         bridge: &mut B,
         id: BoId,
         pages: u64,
+        mode: MoveMode,
     ) -> Result<Option<DmemCharge>> {
         let record = &self.bos[id.slot as usize];
         let client = ClientId::from_raw(record.client);
 
-        // Ordinary buffers leave the page-table headroom and the scanout window alone;
-        // the VRAM manager's own check counts the free window as room.
-        if !(record.scanout && self.scanout_move) {
-            let free = self.ordinary_free_pages().saturating_sub(VM_RESERVED_VRAM >> VRAM_PAGE_SHIFT);
+        // Ordinary buffers leave the page-table headroom, safety headroom, and scanout
+        // window alone; the VRAM manager's own check counts the free window as room.
+        if !(record.scanout && mode.scanout) {
+            let safety = if !self.desktop_buffer(id) && !self.vram_protected(id) {
+                self.vram_safety_pages()
+            } else {
+                0
+            };
+            let free = self
+                .ordinary_free_pages()
+                .saturating_sub((VM_RESERVED_VRAM >> VRAM_PAGE_SHIFT) + safety);
 
             if !self.ledger.may_place(client, self.desktop_held(id.slot as usize), pages, free) {
                 return Err(Error::OutOfMemory);
@@ -412,26 +438,41 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.gtt.reserve_desktop(pages);
     }
 
-    pub(crate) fn desktop_allocation(&self, id: BoId) -> bool {
-        (!self.evicting || self.gtt.shared_gui_pages() != 0) && self.desktop_buffer(id)
+    pub(crate) fn desktop_allocation(&self, id: BoId, evicting: bool) -> bool {
+        (!evicting || self.gtt.shared_gui_pages() != 0) && self.desktop_buffer(id)
     }
 
-    /// Only prefer RAM for flexible or CPU-facing desktop data. Keep
-    /// render targets local until VRAM pressure requires a fallback.
+    /// In coordinated mode (iGPU + dGPU), keep CPU-accessible non-scanout desktop
+    /// uploads in the protected shared GTT budget so dGPU VRAM stays free without
+    /// forcing VRAM-only render targets, DCC/HTILE surfaces, or shaders into GTT.
     pub(crate) fn prefer_shared(&self, id: BoId) -> bool {
         use crate::memory::bo::{create, DOMAIN_GTT};
         let record = &self.bos[id.slot as usize];
-        self.gtt.shared_gui_pages() != 0
+        let shared = self.gtt.shared_gui_pages();
+        shared != 0
             && record.allowed & DOMAIN_GTT != 0
             && record.preferred & DOMAIN_VRAM != 0
+            && record.flags & create::CPU_ACCESS_REQUIRED != 0
             && record.flags & (create::ENCRYPTED | create::VRAM_CONTIGUOUS | create::DISCARDABLE) == 0
-            && (record.preferred & DOMAIN_GTT != 0 || record.flags & create::CPU_ACCESS_REQUIRED != 0)
-            && !record.scanout && !record.imported && self.desktop_buffer(id)
+            && !record.scanout
+            && !record.imported
+            && self.desktop_buffer(id)
+            && (record.domain == Domain::Gtt
+                || self.gtt.desktop_used_pages().saturating_add(record.pages_count()) <= shared)
     }
 
     fn desktop_buffer(&self, id: BoId) -> bool {
         let slot = id.slot as usize;
         self.ledger.is_desktop(ClientId::from_raw(self.bos[slot].client)) || self.desktop_held(slot)
+    }
+
+    /// True when the buffer has a VRAM reservation (ledger minimum or shared desktop
+    /// floor). Coordinated mode protects the desktop in GTT, not VRAM.
+    pub(crate) fn vram_protected(&self, id: BoId) -> bool {
+        let slot = id.slot as usize;
+        let record = &self.bos[slot];
+        self.ledger.is_protected(ClientId::from_raw(record.client))
+            || (self.ledger.shared_protected() && record.shared_charged)
     }
 
     /// System pages for a buffer; an eviction the general allocator cannot serve takes
@@ -442,16 +483,18 @@ impl<S: MemoryStorage> MemoryManager<S> {
         id: BoId,
         pages: u64,
         cached: bool,
+        evicting: bool,
     ) -> Result<crate::memory::bridge::SystemPages> {
         use crate::memory::bridge::SystemPages;
 
-        if self.desktop_allocation(id) {
+        let result = if self.desktop_allocation(id, evicting) {
             crate::owners::require_admission()?;
-            let handle = bridge.desktop_pages_alloc(pages, cached)?;
-            return Ok(SystemPages::adopt(bridge, handle, pages));
-        }
-        match SystemPages::alloc(bridge, pages, cached) {
-            Err(Error::OutOfMemory) if self.evicting && cached => {
+            bridge.desktop_pages_alloc(pages, cached).map(|handle| SystemPages::adopt(bridge, handle, pages))
+        } else {
+            SystemPages::alloc(bridge, pages, cached)
+        };
+        match result {
+            Err(Error::OutOfMemory) if evicting && cached => {
                 SystemPages::alloc_reserve(bridge, pages, crate::reserve::pool::ReserveUse::Bounce)
             }
             other => other,
@@ -472,20 +515,20 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// May eviction take the buffer in slot for the requester? Not a protected
     /// client's buffer (ledger or dmem) unless it is the requester's own, not one that
-    /// moved within the hold interval (RS03, RS07), with queue safety checked separately.
-    /// A client over its reservation is protected too, but only up to the minimum: its
-    /// buffers go in the last resort pass, after every other candidate.
+    /// moved within the hold interval unless a required placement has no other choice.
+    /// Buffers of clients over their reservation go in the last resort pass.
     pub(crate) fn may_evict<B: MemoryBridge>(
         &self,
         bridge: &mut B,
         slot: usize,
         filter: &VictimFilter,
         last_resort: bool,
+        break_hold: bool,
     ) -> bool {
         let record = &self.bos[slot];
         let client = ClientId::from_raw(record.client);
 
-        if self.throttle.recently_moved(record.moved_ns, filter.now_ns) {
+        if !break_hold && self.throttle.recently_moved(record.moved_ns, filter.now_ns) {
             return false;
         }
 
@@ -540,13 +583,19 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.throttle.stats.refused += 1;
     }
 
-    /// Only schedule background promotion for a fallback caused by scarce VRAM.
+    /// Stamp hold time on any VRAM fallback and mark it evicted so CS validation
+    /// does not thrash VRAM while pressure is active.
     pub(crate) fn note_created<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) {
         let slot = id.slot as usize;
-        if self.bos[slot].preferred & DOMAIN_VRAM != 0 && self.bos[slot].domain != Domain::Vram
-            && !self.prefer_shared(id) && self.note_vram_pressure(bridge)
+        if self.bos[slot].preferred & DOMAIN_VRAM != 0
+            && self.bos[slot].domain != Domain::Vram
+            && !self.prefer_shared(id)
         {
+            self.bos[slot].moved_ns = bridge.now_ns();
             self.bos[slot].evicted = true;
+            if self.note_vram_pressure(bridge) || self.throttle.under_pressure() {
+                self.restore_armed = true;
+            }
         }
     }
 
@@ -562,7 +611,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
     pub(crate) fn begin_validate<B: MemoryBridge>(&mut self, bridge: &mut B) -> u64 {
         let now = bridge.now_ns();
         let total = self.vram.total_pages() << VRAM_PAGE_SHIFT;
-        let free = self.ordinary_free_pages() << VRAM_PAGE_SHIFT;
+        // Protected unused VRAM must not look like free headroom to the fast-fill rule.
+        let free = self.ledger.unprotected_pages(self.ordinary_free_pages()) << VRAM_PAGE_SHIFT;
         let threshold = self.throttle.threshold(now, total, free);
 
         self.validate_limit = self.moved_bytes.saturating_add(threshold);
@@ -576,19 +626,21 @@ impl<S: MemoryStorage> MemoryManager<S> {
     }
 
     /// True when validation should leave a buffer in its allowed domain instead of
-    /// moving it to the preferred one: the budget is spent or the buffer is held.
+    /// moving it to the preferred one: the budget is spent, VRAM is under shortage,
+    /// or the buffer is held.
     pub(crate) fn hold_in_allowed<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId) -> bool {
         let record = &self.bos[id.slot as usize];
-        // Avoid swapping a displaced buffer back at the expense of another
-        // resident when the only apparent room is reserved for the desktop.
+        // Avoid swapping an unprotected GTT buffer back while unprotected VRAM is
+        // below the low watermark or cannot fit it without evicting live buffers.
+        let free = self.promotion_space();
+        let low = low_watermark(self.vram.total_pages() << VRAM_PAGE_SHIFT);
+        let unprotected_evicted = record.domain == Domain::Gtt && record.evicted && !self.vram_protected(id);
         let held = record.is_pinned()
             || (record.domain == Domain::Gtt && self.prefer_shared(id))
             || self.moved_bytes >= self.validate_limit
             || self.throttle.recently_moved(record.moved_ns, bridge.now_ns())
-            || (record.domain == Domain::Gtt && record.evicted
-                && (self.ledger.desktop_floor() != 0 || self.gtt.shared_gui_pages() != 0) && !self.desktop_buffer(id)
-                && !self.ledger.is_protected(ClientId::from_raw(record.client))
-                && record.size > self.promotion_space());
+            || (unprotected_evicted
+                && ((self.throttle.under_pressure() && free < low) || record.size > free));
 
         if held {
             self.throttle.stats.throttled += 1;
@@ -635,14 +687,19 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             let was_scanout = record.scanout;
             self.bos[id.slot as usize].scanout = true;
-            self.scanout_move = true;
-            let moved = self.move_with::<true, B, F>(bridge, fences, id, Domain::Vram);
-            self.scanout_move = false;
+            let mode = MoveMode { scanout: true, ..MoveMode::NORMAL };
+            let moved = self.move_with::<true, B, F>(bridge, fences, id, Domain::Vram, mode);
 
             if let Err(error) = moved {
                 self.bos[id.slot as usize].scanout = was_scanout;
                 return Err(error);
             }
+        }
+
+        // Scanout bypasses the command scheduler, so wait for any pending SDMA clear.
+        if let Some(fence) = self.bos[id.slot as usize].kernel_fence {
+            fences.wait(&fence, crate::memory::manager::MOVE_IDLE_WAIT_MS)?;
+            self.bos[id.slot as usize].kernel_fence = None;
         }
 
         self.bos[id.slot as usize].scanout = true;

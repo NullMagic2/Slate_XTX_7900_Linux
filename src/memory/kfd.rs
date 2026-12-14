@@ -84,14 +84,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
     }
 
-    /// amdgpu_vm_make_compute: drain earlier SDMA table writes before changing
-    /// this VM's update method. Graphics and small-BAR VMs keep using SDMA.
-    pub fn kfd_acquire_vm<B: MemoryBridge>(&mut self, bridge: &mut B, file: FileId) -> Result<()> {
-        let visible = self.vram.visible_pages() == self.vram.total_pages();
-        if visible && self.pt_last.is_some() {
-            self.pt_commit(bridge)?;
-        }
-        self.file_mut(file)?.vm.cpu_update = visible;
+    /// amdgpu_vm_make_compute: verifies the VM exists (page tables always update by CPU).
+    pub fn kfd_acquire_vm<B: MemoryBridge>(&mut self, _bridge: &mut B, file: FileId) -> Result<()> {
+        self.file_mut(file)?;
         Ok(())
     }
 
@@ -212,33 +207,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
         offset: u64,
         write: Option<u64>,
     ) -> Result<u64> {
-        let record = self.record(id)?;
         let mut bytes = write.unwrap_or(0).to_le_bytes();
-
-        if offset + bytes.len() as u64 > record.size {
-            return Err(Error::InvalidArgument);
-        }
-
-        match record.domain {
-            Domain::Vram => {
-                let (page, _) =
-                    self.vram.page_at(&record.vram, offset >> VRAM_PAGE_SHIFT).ok_or(Error::InvalidArgument)?;
-                let address = (page << VRAM_PAGE_SHIFT) + (offset & ((1 << VRAM_PAGE_SHIFT) - 1));
-                match write {
-                    Some(_) => bridge.vram_write(address, &bytes)?,
-                    None => bridge.vram_read(address, &mut bytes)?,
-                }
-            }
-            Domain::Gtt | Domain::Cpu => {
-                let pages = record.pages.as_ref().ok_or(Error::InvalidArgument)?;
-                match write {
-                    Some(_) => bridge.pages_write(pages.handle(), offset, &bytes)?,
-                    None => bridge.pages_read(pages.handle(), offset, &mut bytes)?,
-                }
-            }
-            _ => return Err(Error::InvalidArgument),
-        }
-
+        self.access_bo_bytes(bridge, id, offset, &mut bytes, write.is_some())?;
         Ok(u64::from_le_bytes(bytes))
     }
 

@@ -8,7 +8,7 @@
 //! kernel entity on VMID 0, so they complete in order; the last job's fence is returned.
 
 use super::fence::FenceRef;
-use super::ib::JobDesc;
+use super::ib::{JobDesc, IB_FLAG_EMIT_MEM_SYNC};
 use super::ring::IbRef;
 use super::sched::Scheduler;
 use super::state::{SubmitState, RING_SDMA0};
@@ -129,7 +129,11 @@ fn submit_on<B: ObjectBridge>(
         let end = sdma6::pad_ib(&mut pad, start);
         let flushed = flush(hw, ib.vram, written, &stage[..staged]).and_then(|at| flush(hw, ib.vram, at, &pad[start..end]));
 
-        let desc = JobDesc::direct(IbRef { gpu_address: ib.gpu, length_dw: length as u32, flags: 0 });
+        let desc = JobDesc::direct(IbRef {
+            gpu_address: ib.gpu,
+            length_dw: length as u32,
+            flags: IB_FLAG_EMIT_MEM_SYNC,
+        });
         let pushed = flushed.and_then(|_| {
             if background {
                 sched.push_background(bridge, &desc, ib)

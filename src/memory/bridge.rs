@@ -111,18 +111,6 @@ pub trait MemoryBridge {
         let _ = (destination, value, bytes);
         Err(Error::NoDevice)
     }
-
-    /// True when page tables may be written on the copy engine (vm_update_mode SDMA):
-    /// it needs engine_wait as well as the engine itself.
-    fn page_tables_on_engine(&self) -> bool {
-        false
-    }
-
-    /// Waits for a copy-engine fence; TimedOut after timeout_ms.
-    fn engine_wait(&mut self, fence: &FenceRef, timeout_ms: u64) -> Result<()> {
-        let _ = (fence, timeout_ms);
-        Err(Error::NoDevice)
-    }
 }
 
 /// A creation reference transferred under the memory lock. Publishing consumes it on

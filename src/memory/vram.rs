@@ -301,8 +301,19 @@ impl<W: DerefMut<Target = [u64]>, E: DerefMut<Target = [Extent]>> VramManager<W,
     /// Allocates one page for a page table or directory, in [0, high) pages, top-down
     /// so tables stay away from the visible pages buffers want first.
     pub fn alloc_page(&mut self, high: u64) -> Result<u64> {
+        self.alloc_page_above(0, high)
+    }
+
+    /// Allocates one page table page in [low, high) first so tables stay out of the
+    /// scanout window, falling back to [0, high) only if the upper region is full.
+    pub fn alloc_page_above(&mut self, low: u64, high: u64) -> Result<u64> {
         let high = if high == 0 { self.buddy.total_pages() } else { high };
-        let page = self.buddy.alloc_block(0, 0, high, Direction::TopDown).ok_or(Error::OutOfMemory)?;
+        let low = low.min(high);
+        let page = self
+            .buddy
+            .alloc_block(0, low, high, Direction::TopDown)
+            .or_else(|| (low > 0).then(|| self.buddy.alloc_block(0, 0, high, Direction::TopDown)).flatten())
+            .ok_or(Error::OutOfMemory)?;
 
         self.used_pages += 1;
 

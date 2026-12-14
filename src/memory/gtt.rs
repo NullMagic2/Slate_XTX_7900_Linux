@@ -44,11 +44,11 @@ pub struct GartLayout {
     pub dummy_page: u64,
 }
 
-/// GART pages of the transfer window (16 MiB): copies between VRAM and system pages map
+/// GART pages of the transfer window (64 MiB): copies between VRAM and system pages map
 /// the system side through it piece by piece, as amdgpu_ttm_map_buffer does with its
 /// AMDGPU_GTT_MAX_TRANSFER_SIZE windows, so a move never depends on free GART space or
 /// on the buffer fitting the GART.
-pub const TRANSFER_WINDOW_PAGES: u64 = 4096;
+pub const TRANSFER_WINDOW_PAGES: u64 = 16384;
 
 /// The GTT manager of one device.
 pub struct GttManager<W: DerefMut<Target = [u64]>> {
@@ -56,6 +56,8 @@ pub struct GttManager<W: DerefMut<Target = [u64]>> {
     layout: GartLayout,
     /// The transfer window: the GART pages above the ones space hands out.
     transfer: GartRange,
+    /// High-water page count written in the transfer window since last unmap.
+    transfer_mapped: u64,
     limit_pages: u64,
     used_pages: u64,
     desktop_pages: u64,
@@ -80,6 +82,7 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
             space: Buddy::new(words, first)?,
             layout,
             transfer: GartRange { first, pages },
+            transfer_mapped: 0,
             limit_pages: limit_bytes / GPU_PAGE_SIZE,
             used_pages: 0,
             desktop_pages: 0,
@@ -108,14 +111,19 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
         }
 
         self.write_pages(bridge, self.transfer.first, pages, first, count, cached)?;
+        self.transfer_mapped = self.transfer_mapped.max(count);
         self.flush(bridge)?;
 
         Ok(self.layout.gart_start + self.transfer.first * GPU_PAGE_SIZE)
     }
 
-    /// Points the transfer window back at the dummy page once the last copy is done.
+    /// Points the mapped portion of the transfer window back at the dummy page once done.
     pub fn unmap_transfer<B: MemoryBridge>(&mut self, bridge: &mut B) -> Result<()> {
-        let window = self.transfer;
+        let pages = core::mem::take(&mut self.transfer_mapped);
+        if pages == 0 {
+            return Ok(());
+        }
+        let window = GartRange { first: self.transfer.first, pages };
 
         self.clear(bridge, &window)
     }
@@ -168,7 +176,8 @@ impl<W: DerefMut<Target = [u64]>> GttManager<W> {
 
     pub(crate) fn available_for(&self, desktop: bool) -> u64 {
         // Count RAM already in use by the desktop toward its own guarantee.
-        let credit = if desktop { 0 } else { self.shared_gui.min(self.desktop_used) };
+        let reserve = self.desktop_pages.max(self.shared_gui);
+        let credit = if desktop { 0 } else { reserve.min(self.desktop_used) };
         self.limit_for(desktop).saturating_sub(self.used_pages - credit)
     }
 

@@ -275,7 +275,9 @@ pub(super) fn schedule_traced(
 
     let previous_seq = ring.fence.sync_seq();
     let need_ctx_switch = ring.current_ctx != job.fence_context;
-    let need_pipe_sync = job.explicit_sync || need_ctx_switch || job.vm_flush.is_some();
+    // Bare-metal GFX11 overlaps independent contexts via CONTEXT_CONTROL; only
+    // true pipelined dependencies and VM flushes need a full EOP pipeline sync.
+    let need_pipe_sync = job.explicit_sync || job.vm_flush.is_some();
 
     let mut trace = DispatchTrace {
         start_dw: ring.wptr as u32 & ring.buf_mask,
@@ -304,6 +306,11 @@ pub(super) fn schedule_traced(
     if let (Some(pd), Some(flush)) = (job.vm_flush, funcs.emit_vm_flush) {
         flush(ring, job.vmid, pd);
         trace.flush_fence = Some(ring.emit_fence_polling());
+        // Always invalidate L1/GLV/GL2 after a VM switch or buffer move so caches
+        // never serve stale texture or glyph lines, even if IB0 synced pre-switch.
+        if let Some(sync) = funcs.emit_mem_sync {
+            sync(ring);
+        }
     }
 
     if let Some(flush) = funcs.emit_hdp_flush {
@@ -335,6 +342,14 @@ pub(super) fn schedule_traced(
 
     if is_gfx {
         gfx11_rings::emit_frame_cntl(ring, false, secure);
+    }
+
+    // SDMA writes through GL2 write-back and OP_FENCE carries no GCR flush;
+    // write back and invalidate GL2 before signaling so scanout and CPU see it.
+    if funcs.ring_type == RingType::Sdma {
+        if let Some(sync) = funcs.emit_mem_sync {
+            sync(ring);
+        }
     }
 
     let last_flags = job.ibs[job.num_ibs - 1].flags;

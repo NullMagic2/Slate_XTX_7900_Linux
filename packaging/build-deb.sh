@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-3"
+deb_version="$version~$target-11"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -101,7 +101,18 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
         'Restore VM bindings on resume and reject premature fence completion.' \
         'Keep the previous graphics context and fence sequence if command staging fails.' \
         'Defer optional VRAM moves while mapped address spaces are busy.' \
-        'Capture pending graphics commands when the hardware read pointer lags.'
+        'Capture pending graphics commands when the hardware read pointer lags.' \
+        'Keep non-CPU-accessible desktop VRAM surfaces out of forced shared GTT placement and clear small visible VRAM buffers synchronously.' \
+        'Invalidate VM TLBs on new VA mappings, use 32-bit SDMA constant fills, and guard active user queues during buffer reap.' \
+        'Prevent KFD MES TLB flushes from starving the desktop lock and skip a compute ring own doorbell during MES reset.' \
+        'Add last-resort termination for runaway or unrecoverable non-desktop GPU processes while protecting desktop compositors.' \
+        'Require physical page alignment on GFX11 VM PTE fragments (capped at 2 MiB) and synchronously clear visible VRAM slabs up to 2 MiB to prevent buffer aliasing.' \
+        'Activate VRAM memory pressure proactively at the low watermark on real GPUs, spill ordinary allocations to GTT early, and preserve a VRAM safety headroom floor.' \
+        'Unmap a stalled graphics queue from MES before escalating to a CP restart, ignore unscoped CP faults, and allow brief kernel compute drain before restarting GFX.' \
+        'Reset VMID 0 with SE broadcast during GFX11 queue release and CP restart, fix MEC dequeue selection, and log corrupted nested-IB leading words.' \
+        'Add dynamic coordinated GPU offload routing (DRI_PRIME and MESA_VK_DEVICE_SELECT) to slate-xtx-ctl run.' \
+        'Reject imported cross-GPU framebuffers during plane atomic_check so direct-scanout tests fall back cleanly to compositing.' \
+        'Remove redundant pipeline stalls on GFX context switches and signaled dependencies, reclaim completed ring credits before queueing, pool per-CS scratch buffers, keep runtime PM active while displays are lit, and skip per-flip display power/VRR churn.'
     printf '\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
         "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")"
 } | gzip -9n > "$doc/changelog.Debian.gz"

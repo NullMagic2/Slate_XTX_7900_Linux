@@ -386,6 +386,7 @@ extern "C" {
     fn slate_xtx_bridge_drm_unmap_cpu(drm: u64);
     fn slate_xtx_bridge_log_timeout_owner(pid: u64);
     fn slate_xtx_bridge_drm_wedged(drm: u64, needs_rebind: u32, pid: u64) -> i32;
+    fn slate_xtx_bridge_kill_process(pid: u64) -> i32;
     fn slate_xtx_bridge_coredump_write_page(page: u64, offset: u64, source: *const u8, length: u64) -> i32;
     fn slate_xtx_bridge_coredump_submit(pdev: u64, cookie: u64, pages: *const u64, page_count: u64, bytes: u64) -> i32;
     fn slate_xtx_bridge_pending_lock() -> u64;
@@ -447,13 +448,18 @@ fn log(level: u32, arguments: fmt::Arguments<'_>) {
     unsafe { slate_xtx_bridge_log(level, line.bytes.as_ptr(), line.length as u64) }
 }
 
-/// Converts a bridge status and out-handle into the core's result type.
-fn handle_result(status: i32, handle: u64) -> Result<u64, Error> {
-    if status < 0 {
-        Err(Error::from_errno(status as i64))
+/// Converts a bridge errno status into the core's result type.
+pub(crate) fn status(code: i32) -> Result<(), Error> {
+    if code < 0 {
+        Err(Error::from_errno(code as i64))
     } else {
-        Ok(handle)
+        Ok(())
     }
+}
+
+/// Converts a bridge status and out-handle into the core's result type.
+fn handle_result(status_code: i32, handle: u64) -> Result<u64, Error> {
+    status(status_code).map(|()| handle)
 }
 
 pub(crate) fn release(kind: OwnerKind, handle: u64) {
@@ -1106,14 +1112,8 @@ fn claim_free_slot() -> Option<usize> {
     })
 }
 
-fn slot_index(cookie: u64) -> Option<usize> {
-    let index = (cookie as usize).checked_sub(1)?;
-
-    if index < MAX_DEVICES {
-        Some(index)
-    } else {
-        None
-    }
+pub(crate) fn slot_index(cookie: u64) -> Option<usize> {
+    (cookie as usize).checked_sub(1).filter(|index| *index < MAX_DEVICES)
 }
 
 /// Logs the claimed card's IP count and the version of each block Slate requires.

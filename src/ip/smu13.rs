@@ -673,37 +673,12 @@ pub fn check_fw_status<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
         Err(Error::Io)
     }
 }
-/// smu_v13_0_0_set_mode1_reset_param: the fatal-error flag only after a RAS fatal error
-/// and only on PMFW 78.77 or later; otherwise zero.
-pub const fn mode1_reset_param(pmfw_version: u32, fatal_error: bool) -> u32 {
-    if pmfw_version >= MODE1_PARAM_MIN_PMFW && fatal_error {
-        MODE1_RESET_MAGIC_PARAM
-    } else {
-        0
-    }
-}
-
-/// The SMU health check recovery runs before trusting the SMU with Mode1: a test message
-/// and the PMFW version, each within SMU_HEALTH_TIMEOUT_US. Returns the PMFW version.
-pub fn health_check<H: Hardware + ?Sized>(hw: &mut H) -> Result<u32> {
-    send_message(hw, PPSMC_MSG_TEST_MESSAGE, 0, SMU_HEALTH_TIMEOUT_US)?;
-    send_message(hw, PPSMC_MSG_GET_SMU_VERSION, 0, SMU_HEALTH_TIMEOUT_US)
-}
-
 /// smu_cmn_send_debug_smc_msg_with_param: parameter, message, then the response cleared;
 /// the debug mailbox gives no answer to wait for.
 pub fn send_debug_message<H: Hardware + ?Sized>(hw: &mut H, msg: u32, param: u32) -> Result<()> {
     hw.write(MP1_SMN_C2PMSG_53, param)?;
     hw.write(MP1_SMN_C2PMSG_75, msg)?;
     hw.write(MP1_SMN_C2PMSG_54, SMU_RESULT_NONE)
-}
-
-/// smu_v13_0_0_mode1_reset for MP1 13.0.0 (RC09): the Mode1 message goes through the
-/// debug mailbox with the fatal-error parameter rule. The caller checked the SMU's
-/// health first and waits MODE1_RESET_WAIT_MS afterwards.
-#[cfg(not(target_os = "none"))]
-pub fn mode1_reset<H: Hardware + ?Sized>(hw: &mut H, pmfw_version: u32, fatal_error: bool) -> Result<()> {
-    send_debug_message(hw, DEBUGSMC_MSG_MODE1_RESET, mode1_reset_param(pmfw_version, fatal_error))
 }
 
 /// smu_v13_0_irq_process: decodes and records a THM, GPIO19 or MP1 vector,

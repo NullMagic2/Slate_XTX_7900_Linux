@@ -17,7 +17,7 @@ use crate::memory::buddy::Direction;
 use crate::memory::extents::Chain;
 use crate::memory::fences::{FenceOps, Usage};
 use crate::memory::gtt::Transfer;
-use crate::memory::manager::{MemoryManager, MemoryStorage, MOVE_IDLE_WAIT_MS};
+use crate::memory::manager::{MemoryManager, MemoryStorage, MoveMode, MOVE_IDLE_WAIT_MS};
 use crate::memory::onchip::{OnChip, GDS_GRANULE};
 use crate::memory::vram::{VramRequest, VRAM_PAGE_BYTES, VRAM_PAGE_SHIFT};
 use crate::reserve::protect::engine_copy;
@@ -26,6 +26,10 @@ use crate::uapi::file::FileId;
 
 /// Bytes moved per CPU copy step; small enough for the kernel stack budget.
 const COPY_CHUNK_BYTES: usize = 1024;
+
+/// Maximum page count (2 MiB) cleared synchronously through BAR 0 for visible
+/// CPU-accessible VRAM allocations so command buffers avoid async clear races.
+const CPU_CLEAR_MAX_PAGES: u64 = 512;
 
 /// The pattern freed VRAM_WIPE_ON_RELEASE buffers are filled with (AMDGPU_POISON).
 pub const POISON: u64 = 0xd0be_d0be_d0be_d0be;
@@ -112,6 +116,48 @@ impl<S: MemoryStorage> MemoryManager<S> {
         Ok((id, PendingGem::new(bridge, drm_file, gem)))
     }
 
+    /// Shared slot-init and GEM-creation tail for non-VRAM/GTT special domains.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_create_special<B: MemoryBridge>(
+        &mut self,
+        bridge: &mut B,
+        drm_file: u64,
+        id: BoId,
+        size: u64,
+        alignment: u64,
+        domain: Domain,
+        flags: u64,
+        onchip_start: u32,
+    ) -> Result<(BoId, PendingGem)> {
+        {
+            let record = &mut self.bos[id.slot as usize];
+            record.size = size;
+            record.alignment = alignment;
+            record.preferred = domain.bit();
+            record.allowed = domain.bit();
+            record.flags = flags;
+            record.domain = domain;
+            record.onchip_start = onchip_start;
+        }
+
+        let gem = match GemObject::create(bridge, size, id.to_raw()) {
+            Ok(gem) => gem,
+            Err(error) => {
+                self.free_backing(bridge, id);
+                self.clear_slot(id);
+                return Err(error);
+            }
+        };
+
+        let handle_object = gem.handle();
+        let record = &mut self.bos[id.slot as usize];
+        record.gem = Some(gem);
+        record.state = BoState::Live;
+        self.touch(id);
+
+        Ok((id, PendingGem::new(bridge, drm_file, handle_object)))
+    }
+
     /// GEM_CREATE in the GDS, GWS or OA domain (amdgpu_bo_create): size and alignment
     /// count units (GDS rounded to 4), the range comes from the on-chip pool, and the
     /// buffer has no CPU access. Its GEM size is units << PAGE_SHIFT, as upstream.
@@ -147,33 +193,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
             }
         };
 
-        {
-            let record = &mut self.bos[id.slot as usize];
-            record.size = size_bytes;
-            record.alignment = alignment;
-            record.preferred = Domain::OnChip(pool).bit();
-            record.allowed = record.preferred;
-            record.flags = flags | create::NO_CPU_ACCESS;
-            record.domain = Domain::OnChip(pool);
-            record.onchip_start = start;
-        }
-
-        let gem = match GemObject::create(bridge, size_bytes, id.to_raw()) {
-            Ok(gem) => gem,
-            Err(error) => {
-                self.free_backing(bridge, id);
-                self.clear_slot(id);
-                return Err(error);
-            }
-        };
-
-        let handle_object = gem.handle();
-        let record = &mut self.bos[id.slot as usize];
-        record.gem = Some(gem);
-        record.state = BoState::Live;
-        self.touch(id);
-
-        Ok((id, PendingGem::new(bridge, drm_file, handle_object)))
+        self.finish_create_special(
+            bridge,
+            drm_file,
+            id,
+            size_bytes,
+            alignment,
+            Domain::OnChip(pool),
+            flags | create::NO_CPU_ACCESS,
+            start,
+        )
     }
 
     /// GEM_CREATE in the DOORBELL domain (AMDGPU_PL_DOORBELL): whole pages of the doorbell
@@ -203,32 +232,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             }
         };
 
-        {
-            let record = &mut self.bos[id.slot as usize];
-            record.size = size;
-            record.preferred = crate::memory::bo::DOMAIN_DOORBELL;
-            record.allowed = record.preferred;
-            record.flags = flags;
-            record.domain = Domain::Doorbell;
-            record.onchip_start = first as u32;
-        }
-
-        let gem = match GemObject::create(bridge, size, id.to_raw()) {
-            Ok(gem) => gem,
-            Err(error) => {
-                self.free_backing(bridge, id);
-                self.clear_slot(id);
-                return Err(error);
-            }
-        };
-
-        let handle_object = gem.handle();
-        let record = &mut self.bos[id.slot as usize];
-        record.gem = Some(gem);
-        record.state = BoState::Live;
-        self.touch(id);
-
-        Ok((id, PendingGem::new(bridge, drm_file, handle_object)))
+        self.finish_create_special(bridge, drm_file, id, size, 0, Domain::Doorbell, flags, first as u32)
     }
 
     /// amdgpu_gem_object_create: a record, its first placement and its GEM object.
@@ -296,11 +300,25 @@ impl<S: MemoryStorage> MemoryManager<S> {
     ) -> Result<()> {
         let mut last = Err(Error::InvalidArgument);
 
-        // Favor shared memory for desktop uploads. For render targets try
-        // local VRAM first, then allowed RAM before displacing any live job.
-        let coordinated = self.gtt.shared_gui_pages() != 0 && self.desktop_allocation(id);
-        let domains = if coordinated { self.bos[id.slot as usize].allowed } else { domains };
-        let order = if coordinated && self.prefer_shared(id) {
+        // Favor shared memory for desktop CPU-accessible uploads, proactively for
+        // non-scanout desktop allocations under pressure, and proactively for
+        // unprotected ordinary buffers once a real GPU drops below low_watermark.
+        let record = &self.bos[id.slot as usize];
+        let coordinated = self.gtt.shared_gui_pages() != 0 && self.desktop_allocation(id, false);
+        let under_pressure = self.throttle.under_pressure();
+        let can_spill_gtt = !record.scanout
+            && !record.imported
+            && record.flags & (create::ENCRYPTED | create::VRAM_CONTIGUOUS) == 0
+            && record.allowed & crate::memory::bo::DOMAIN_GTT != 0;
+        let proactive_spill = under_pressure
+            && can_spill_gtt
+            && (coordinated
+                || (self.vram_safety_pages() != 0
+                    && !self.vram_protected(id)
+                    && self.gtt.available_for(false) >= record.pages_count()));
+        let prefer_shared = (coordinated && self.prefer_shared(id)) || proactive_spill;
+        let domains = if prefer_shared { record.allowed } else { domains };
+        let order = if prefer_shared || (coordinated && evict && under_pressure) {
             [Domain::Gtt, Domain::Vram, Domain::Cpu]
         } else {
             [Domain::Vram, Domain::Gtt, Domain::Cpu]
@@ -310,8 +328,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 continue;
             }
 
-            last =
-                if evict { self.place_evicting(bridge, fences, id, domain) } else { self.place_in(bridge, id, domain) };
+            last = if evict {
+                self.place_evicting(bridge, fences, id, domain, MoveMode::NORMAL)
+            } else {
+                self.place_in(bridge, id, domain, MoveMode::NORMAL)
+            };
 
             if last.is_ok() {
                 break;
@@ -323,17 +344,17 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// The VRAM request for a buffer: CPU-access buffers bottom-up in visible VRAM,
     /// others top-down. With CPU clears and moves, every placement stays visible.
-    fn vram_request(&self, record: &BoRecord, engine: bool) -> VramRequest {
+    fn vram_request(&self, record: &BoRecord, engine: bool, mode: MoveMode) -> VramRequest {
         let alignment_pages = (record.alignment >> VRAM_PAGE_SHIFT).max(1).next_power_of_two();
         let direction =
             if record.flags & create::CPU_ACCESS_REQUIRED != 0 { Direction::BottomUp } else { Direction::TopDown };
 
         // An eviction out of visible VRAM asks for the invisible part only; with a copy
         // engine only CPU-access buffers need visible VRAM. The scanout window is apart.
-        let low = if self.invisible_only { self.vram.visible_pages() } else { 0 };
+        let low = if mode.invisible_only { self.vram.visible_pages() } else { 0 };
         let high =
             if engine && record.flags & create::CPU_ACCESS_REQUIRED == 0 { 0 } else { self.vram.visible_pages() };
-        let (low, high) = self.vram_bounds(record.scanout, low, high);
+        let (low, high) = self.vram_bounds(record.scanout, mode, low, high);
 
         VramRequest {
             pages: record.pages_count(),
@@ -355,10 +376,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         fences: &mut F,
         id: BoId,
         domain: Domain,
+        mode: MoveMode,
     ) -> Result<()> {
         let before = self.evictions;
         loop {
-            let error = match self.place_in(bridge, id, domain) {
+            let error = match self.place_in(bridge, id, domain, mode) {
                 Ok(()) => {
                     // Measure after the request consumes the space freed by its victims.
                     if domain == Domain::Vram && self.evictions != before {
@@ -373,34 +395,40 @@ impl<S: MemoryStorage> MemoryManager<S> {
             let record = &self.bos[id.slot as usize];
             let over_budget = if domain == Domain::Gtt && record.flags & create::PREEMPTIBLE == 0 {
                 // Evict only if freeing other buffers can actually satisfy this request.
-                let desktop = self.desktop_allocation(id);
+                let desktop = self.desktop_allocation(id, mode.evicting);
                 let pages = record.pages_count();
                 pages <= self.gtt.limit_for(desktop) && pages > self.gtt.available_for(desktop)
             } else {
                 false
             };
-            if domain == Domain::Vram && error == Error::OutOfMemory && !self.fits_after_eviction(id) {
+            if domain == Domain::Vram && error == Error::OutOfMemory && !self.fits_after_eviction(id, mode) {
                 self.note_refused();
                 return Err(error);
             }
             let full = error == Error::OutOfMemory && (domain == Domain::Vram || over_budget);
-            let request = self.vram_request(&self.bos[id.slot as usize], bridge.copy_engine_ready());
+            let request = self.vram_request(&self.bos[id.slot as usize], bridge.copy_engine_ready(), mode);
             let need_visible = domain == Domain::Vram
                 && request.high == self.vram.visible_pages()
                 && self.vram.visible_pages() < self.vram.total_pages();
 
-            if !full || !self.evict_one(bridge, fences, domain, id, need_visible)? {
+            if !full || !self.evict_one(bridge, fences, domain, id, need_visible, mode)? {
                 return Err(error);
             }
         }
     }
 
     /// Gives a buffer new backing in domain; the old backing is untouched.
-    fn place_in<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId, domain: Domain) -> Result<()> {
+    fn place_in<B: MemoryBridge>(
+        &mut self,
+        bridge: &mut B,
+        id: BoId,
+        domain: Domain,
+        mode: MoveMode,
+    ) -> Result<()> {
         match domain {
             Domain::Vram => {
-                let request = self.vram_request(&self.bos[id.slot as usize], bridge.copy_engine_ready());
-                let charge = self.admit_vram(bridge, id, request.pages)?;
+                let request = self.vram_request(&self.bos[id.slot as usize], bridge.copy_engine_ready(), mode);
+                let charge = self.admit_vram(bridge, id, request.pages, mode)?;
 
                 let chain = self.vram.alloc(&request)?;
 
@@ -408,11 +436,24 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 // old backing, even when obtaining space first moves another buffer.
                 let record = &self.bos[id.slot as usize];
                 if record.domain == Domain::None && record.flags & create::VRAM_CLEARED != 0 {
-                    match self.fill_vram(bridge, &chain, 0) {
+                    let sync_cpu_clear = record.flags & create::CPU_ACCESS_REQUIRED != 0
+                        && request.pages <= CPU_CLEAR_MAX_PAGES
+                        && self.vram.is_visible(&chain);
+                    let cleared = if sync_cpu_clear {
+                        self.fill_vram_cpu(bridge, &chain, 0).map(|()| None)
+                    } else {
+                        self.fill_vram(bridge, &chain, 0)
+                    };
+                    match cleared {
                         Ok(Some(fence)) => {
                             // The clear runs on the engine; jobs and CPU faults wait for it.
                             let _ = self.bos[id.slot as usize].fences.add_fresh(&fence, Usage::Write);
                             self.bos[id.slot as usize].kernel_fence = Some(fence);
+                            if let Some(owner) = self.bos[id.slot as usize].vm_owner {
+                                if let Ok(file) = self.file_mut(owner) {
+                                    file.vm.pending_clear = Some(fence);
+                                }
+                            }
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -427,6 +468,16 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 record.vram = chain;
                 record.domain = Domain::Vram;
                 self.vram_attached(id, charge);
+
+                // On real GPUs (>= 1 GiB VRAM), proactively enter pressure once
+                // unprotected free VRAM drops below the low watermark so subsequent
+                // allocations spill to GTT before VRAM hits exhaustion.
+                if self.vram_safety_pages() != 0 {
+                    let total = self.vram.total_pages() << VRAM_PAGE_SHIFT;
+                    if self.promotion_space() < crate::reserve::pressure::low_watermark(total) {
+                        self.note_vram_pressure(bridge);
+                    }
+                }
             }
             Domain::Gtt | Domain::Cpu => {
                 let (pages, cached) = {
@@ -435,10 +486,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 };
 
                 if domain == Domain::Gtt {
-                    self.charge_gtt(id, pages)?;
+                    self.charge_gtt(id, pages, mode.evicting)?;
                 }
 
-                match self.system_pages(bridge, id, pages, cached) {
+                match self.system_pages(bridge, id, pages, cached, mode.evicting) {
                     Ok(backing) => {
                         let record = &mut self.bos[id.slot as usize];
                         record.pages = Some(backing);
@@ -461,12 +512,12 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Charges GTT pages to the budget. PREEMPTIBLE buffers live in the PREEMPT domain,
     /// which upstream keeps out of the GTT budget (AMDGPU_PL_PREEMPT), so they are free.
-    fn charge_gtt(&mut self, id: BoId, pages: u64) -> Result<()> {
+    fn charge_gtt(&mut self, id: BoId, pages: u64, evicting: bool) -> Result<()> {
         if self.bos[id.slot as usize].flags & create::PREEMPTIBLE != 0 {
             return Ok(());
         }
 
-        let desktop = self.desktop_allocation(id);
+        let desktop = self.desktop_allocation(id, evicting);
         self.gtt.charge_for(pages, desktop)?;
         self.bos[id.slot as usize].desktop_gtt = desktop;
         Ok(())
@@ -479,6 +530,18 @@ impl<S: MemoryStorage> MemoryManager<S> {
         } else if record.flags & create::PREEMPTIBLE == 0 {
             self.gtt.uncharge(pages);
         }
+    }
+
+    /// Synchronously fills every page of a visible VRAM placement through BAR 0
+    /// and flushes the HDP write buffer.
+    fn fill_vram_cpu<B: MemoryBridge>(&self, bridge: &mut B, chain: &Chain, value: u64) -> Result<()> {
+        let words_per_page = VRAM_PAGE_BYTES / 8;
+
+        self.vram.for_each_run(chain, |first, pages| {
+            bridge.vram_fill64(first << VRAM_PAGE_SHIFT, value, pages * words_per_page)
+        })?;
+
+        bridge.flush_hdp()
     }
 
     /// Writes value over every page of a VRAM placement: on the copy engine when it is
@@ -498,13 +561,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Ok(last);
         }
 
-        let words_per_page = VRAM_PAGE_BYTES / 8;
-
-        self.vram.for_each_run(chain, |first, pages| {
-            bridge.vram_fill64(first << VRAM_PAGE_SHIFT, value, pages * words_per_page)
-        })?;
-
-        bridge.flush_hdp()?;
+        self.fill_vram_cpu(bridge, chain, value)?;
 
         Ok(None)
     }
@@ -536,11 +593,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             if flags & create::VRAM_WIPE_ON_RELEASE != 0 {
                 if self.vram.is_visible(&chain) {
-                    let words = VRAM_PAGE_BYTES / 8;
-                    let _ = self.vram.for_each_run(&chain, |first, pages| {
-                        bridge.vram_fill64(first << VRAM_PAGE_SHIFT, POISON, pages * words)
-                    });
-                    let _ = bridge.flush_hdp();
+                    let _ = self.fill_vram_cpu(bridge, &chain, POISON);
                 } else {
                     let _ = self.fill_vram(bridge, &chain, POISON);
                 }
@@ -572,7 +625,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         id: BoId,
         target: Domain,
     ) -> Result<()> {
-        self.move_with::<true, B, F>(bridge, fences, id, target)
+        self.move_with::<true, B, F>(bridge, fences, id, target, MoveMode::NORMAL)
     }
 
     /// The move itself. Eviction moves use EVICT = false, so eviction never nests and the
@@ -583,12 +636,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
         fences: &mut F,
         id: BoId,
         target: Domain,
+        mode: MoveMode,
     ) -> Result<()> {
         let current = self.record(id)?.domain;
 
         // Moving within VRAM is the eviction from visible to invisible VRAM, or a move
         // into the scanout window.
-        if current == target && !(target == Domain::Vram && (self.invisible_only || self.scanout_move)) {
+        if current == target && !(target == Domain::Vram && (mode.invisible_only || mode.scanout)) {
             return Ok(());
         }
 
@@ -596,6 +650,14 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Err(Error::Busy);
         }
 
+        if self.user_queues_running(bridge, id, !mode.evicting) {
+            return Err(Error::Busy);
+        }
+
+        if let Some(fence) = self.record(id)?.kernel_fence {
+            fences.wait(&fence, MOVE_IDLE_WAIT_MS)?;
+            self.record_mut(id)?.kernel_fence = None;
+        }
         self.record_mut(id)?.fences.wait(fences, Usage::Read, MOVE_IDLE_WAIT_MS)?;
 
         self.wait_mapped_vms(fences, id)?;
@@ -609,7 +671,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         // CPU <-> GTT keeps the same pages: only the budget and GPU reachability change.
         if matches!((current, target), (Domain::Cpu, Domain::Gtt) | (Domain::Gtt, Domain::Cpu)) {
-            return self.switch_system_domain(bridge, id, target);
+            return self.switch_system_domain(bridge, id, target, mode.evicting);
         }
 
         if let Some(gem) = self.record(id)?.gem.as_ref() {
@@ -621,8 +683,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let old_dmem = self.bos[id.slot as usize].dmem.take();
         let old_domain = current;
 
-        let placed =
-            if EVICT { self.place_evicting(bridge, fences, id, target) } else { self.place_in(bridge, id, target) };
+        let placed = if EVICT {
+            self.place_evicting(bridge, fences, id, target, mode)
+        } else {
+            self.place_in(bridge, id, target, mode)
+        };
 
         // A discarded buffer has nothing to copy: its new backing is already zeroed.
         if old_domain == Domain::None {
@@ -632,7 +697,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         let copied = placed.and_then(|_| {
             if bridge.copy_engine_ready() {
-                self.engine_copy_backing(bridge, fences, id, old_domain, &old_vram, old_pages.as_ref())
+                self.engine_copy_backing(bridge, fences, id, old_domain, &old_vram, old_pages.as_ref(), mode.background)
             } else {
                 self.copy_backing(bridge, id, old_domain, &old_vram, old_pages.as_ref())
             }
@@ -676,11 +741,39 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.after_move(bridge, id)
     }
 
-    fn switch_system_domain<B: MemoryBridge>(&mut self, bridge: &mut B, id: BoId, target: Domain) -> Result<()> {
+    /// Moves a live GTT buffer to CPU without copying pages or recursing into eviction.
+    pub(crate) fn demote_gtt_to_cpu<B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        id: BoId,
+    ) -> Result<()> {
+        if self.record(id)?.domain != Domain::Gtt {
+            return Ok(());
+        }
+        if self.record(id)?.is_pinned() {
+            return Err(Error::Busy);
+        }
+
+        self.record_mut(id)?.fences.wait(fences, Usage::Read, MOVE_IDLE_WAIT_MS)?;
+        self.wait_mapped_vms(fences, id)?;
+
+        let mut gart = core::mem::take(&mut self.bos[id.slot as usize].gart);
+        let _ = self.gtt.unbind(bridge, &mut gart);
+        self.switch_system_domain(bridge, id, Domain::Cpu, true)
+    }
+
+    fn switch_system_domain<B: MemoryBridge>(
+        &mut self,
+        bridge: &mut B,
+        id: BoId,
+        target: Domain,
+        evicting: bool,
+    ) -> Result<()> {
         let pages = self.record(id)?.pages_count();
 
         if target == Domain::Gtt {
-            self.charge_gtt(id, pages)?;
+            self.charge_gtt(id, pages, evicting)?;
         } else {
             self.uncharge_gtt(id, pages);
         }
@@ -698,6 +791,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// Copies the old backing into the new one on the copy engine (amdgpu_move_blit):
     /// system pages are reached through a temporary GART window, VRAM by MC address,
     /// one copy per VRAM run. The move waits for the copy before the window closes.
+    #[allow(clippy::too_many_arguments)]
     fn engine_copy_backing<B: MemoryBridge, F: FenceOps>(
         &mut self,
         bridge: &mut B,
@@ -706,6 +800,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         old_domain: Domain,
         old_vram: &Chain,
         old_pages: Option<&SystemPages>,
+        background: bool,
     ) -> Result<()> {
         let new_domain = self.record(id)?.domain;
         let cached = self.record(id)?.cached();
@@ -717,17 +812,43 @@ impl<S: MemoryStorage> MemoryManager<S> {
             (Domain::Gtt | Domain::Cpu, Domain::Vram) => {
                 (self.bos[id.slot as usize].vram, old_pages.ok_or(Error::InvalidArgument)?, true)
             }
-            (Domain::Vram, Domain::Vram) => return self.engine_copy_vram(bridge, fences, id, old_vram),
+            (Domain::Vram, Domain::Vram) => return self.engine_copy_vram(bridge, fences, id, old_vram, background),
             _ => return Err(Error::InvalidArgument),
         };
 
-        let mut transfer =
-            Transfer::new(pages, self.vram_start, to_vram, cached, self.background_move, MOVE_IDLE_WAIT_MS);
-        let (vram_manager, gtt) = (&self.vram, &mut self.gtt);
-        let issued = vram_manager
-            .for_each_buffer_run(&vram, pages.count(), |first, run| transfer.run(gtt, bridge, fences, first, run));
+        Self::transfer_vram_pages(
+            &self.vram,
+            &mut self.gtt,
+            self.vram_start,
+            bridge,
+            fences,
+            &vram,
+            pages,
+            to_vram,
+            cached,
+            background,
+        )
+    }
 
-        transfer.finish(&mut self.gtt, bridge, fences, issued)
+    /// Copies a VRAM chain to or from system pages through the GART transfer window.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transfer_vram_pages<B: MemoryBridge, F: FenceOps>(
+        vram: &crate::memory::vram::VramManager<S::Words, S::Extents>,
+        gtt: &mut crate::memory::gtt::GttManager<S::Words>,
+        vram_start: u64,
+        bridge: &mut B,
+        fences: &mut F,
+        chain: &Chain,
+        pages: &SystemPages,
+        to_vram: bool,
+        cached: bool,
+        background: bool,
+    ) -> Result<()> {
+        let mut transfer = Transfer::new(pages, vram_start, to_vram, cached, background, MOVE_IDLE_WAIT_MS);
+        let issued =
+            vram.for_each_buffer_run(chain, pages.count(), |first, run| transfer.run(gtt, bridge, fences, first, run));
+
+        transfer.finish(gtt, bridge, fences, issued)
     }
 
     /// Copies one VRAM placement into another on the engine, run against run, then waits.
@@ -737,6 +858,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         fences: &mut F,
         id: BoId,
         old_vram: &Chain,
+        background: bool,
     ) -> Result<()> {
         let new_vram = self.bos[id.slot as usize].vram;
         let pages = self.record(id)?.pages_count();
@@ -750,7 +872,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             let fence = engine_copy(
                 bridge,
-                self.background_move,
+                background,
                 self.vram_start + (source << VRAM_PAGE_SHIFT),
                 self.vram_start + (target << VRAM_PAGE_SHIFT),
                 run << VRAM_PAGE_SHIFT,
@@ -765,6 +887,39 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
     }
 
+    /// Copies a VRAM chain to or from system pages by CPU through BAR 0, then flushes HDP.
+    pub(crate) fn copy_vram_pages_cpu<B: MemoryBridge>(
+        &self,
+        bridge: &mut B,
+        chain: &Chain,
+        pages: &SystemPages,
+        to_vram: bool,
+    ) -> Result<()> {
+        let mut buffer = [0u8; 256];
+
+        for page in 0..pages.count() {
+            let (vram_page, _) = self.vram.page_at(chain, page).ok_or(Error::InvalidArgument)?;
+            let mut done = 0;
+
+            while done < VRAM_PAGE_BYTES {
+                let vram_offset = (vram_page << VRAM_PAGE_SHIFT) + done;
+                let page_offset = page * VRAM_PAGE_BYTES + done;
+
+                if to_vram {
+                    bridge.pages_read(pages.handle(), page_offset, &mut buffer)?;
+                    bridge.vram_write(vram_offset, &buffer)?;
+                } else {
+                    bridge.vram_read(vram_offset, &mut buffer)?;
+                    bridge.pages_write(pages.handle(), page_offset, &buffer)?;
+                }
+
+                done += buffer.len() as u64;
+            }
+        }
+
+        bridge.flush_hdp()
+    }
+
     /// Copies the old backing into the new one, page by page, through a small buffer.
     fn copy_backing<B: MemoryBridge>(
         &mut self,
@@ -774,9 +929,23 @@ impl<S: MemoryStorage> MemoryManager<S> {
         old_vram: &Chain,
         old_pages: Option<&SystemPages>,
     ) -> Result<()> {
+        let new_domain = self.record(id)?.domain;
+
+        match (old_domain, new_domain) {
+            (Domain::Vram, Domain::Gtt | Domain::Cpu) => {
+                let target = self.bos[id.slot as usize].pages.as_ref().ok_or(Error::InvalidArgument)?;
+                return self.copy_vram_pages_cpu(bridge, old_vram, target, false);
+            }
+            (Domain::Gtt | Domain::Cpu, Domain::Vram) => {
+                let source = old_pages.ok_or(Error::InvalidArgument)?;
+                let chain = self.bos[id.slot as usize].vram;
+                return self.copy_vram_pages_cpu(bridge, &chain, source, true);
+            }
+            _ => {}
+        }
+
         let mut buffer = [0u8; COPY_CHUNK_BYTES];
         let pages = self.record(id)?.pages_count();
-        let new_domain = self.record(id)?.domain;
 
         for page in 0..pages {
             let mut done = 0;
@@ -841,6 +1010,19 @@ impl<S: MemoryStorage> MemoryManager<S> {
         result
     }
 
+    /// Marks a file's VM_ALWAYS_VALID buffers in the active reservation epoch so
+    /// validating the CS BO list cannot evict its own unlisted per-VM buffers.
+    pub fn reserve_vm(&mut self, file: FileId) {
+        if self.active_epoch == 0 {
+            return;
+        }
+        for record in self.bos.iter_mut() {
+            if record.state == BoState::Live && record.vm_owner == Some(file) {
+                record.reserved_epoch = self.active_epoch;
+            }
+        }
+    }
+
     /// Brings a VM's evicted VM_ALWAYS_VALID buffers back before its CS (amdgpu_vm_validate):
     /// they are in no BO list, so the CS cannot name them. They join the reservation, so
     /// validating one never evicts another; nothing is scanned unless one was evicted.
@@ -858,19 +1040,24 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Ok(());
         }
 
+        self.reserve_vm(file);
+        let start = self.begin_validate(bridge);
+        let mut result = Ok(());
+
         for slot in 0..self.bos.len() {
             let record = &self.bos[slot];
 
             if record.state == BoState::Live && record.vm_owner == Some(file) {
                 let id = BoId { slot: slot as u32, generation: record.generation };
-
-                if self.active_epoch != 0 {
-                    self.bos[slot].reserved_epoch = self.active_epoch;
+                result = self.validate_one(bridge, fences, id);
+                if result.is_err() {
+                    break;
                 }
-
-                self.validate_one(bridge, fences, id)?;
             }
         }
+
+        self.end_validate(start);
+        result?;
 
         self.file_mut(file)?.vm.always_valid_evicted = 0;
 
@@ -885,32 +1072,45 @@ impl<S: MemoryStorage> MemoryManager<S> {
     ) -> Result<()> {
         self.touch(id);
 
-        let (domain, preferred, allowed) = {
+        let (domain, preferred, allowed, evicted) = {
             let record = self.record(id)?;
-            (record.domain, record.preferred, record.allowed)
+            (record.domain, record.preferred, record.allowed, record.evicted)
         };
 
         if domain.bit() & preferred != 0 {
             return Ok(());
         }
 
+        let in_allowed = domain.bit() & allowed != 0;
+
         // amdgpu_cs_bo_validate: past the move budget, or while the buffer is in its hold
         // time, an allowed placement is good enough (RS07).
-        if domain.bit() & allowed != 0
+        if in_allowed
             && (self.hold_in_allowed(bridge, id)
                 || (domain == Domain::Gtt && preferred & DOMAIN_VRAM != 0 && !self.idle_for_move(fences, id.slot as usize)))
         {
             return Ok(());
         }
 
+        // Optional promotions of displaced unprotected buffers only use spare VRAM so
+        // CS validation never evicts live desktop or app buffers under pressure.
+        let non_evicting = in_allowed && evicted && !self.vram_protected(id);
+
         for target in [Domain::Vram, Domain::Gtt] {
-            if preferred & target.bit() != 0 && self.move_to(bridge, fences, id, target).is_ok() {
-                self.note_moved_in(bridge, id);
-                return Ok(());
+            if preferred & target.bit() != 0 {
+                let moved = if non_evicting && target == Domain::Vram {
+                    self.move_with::<false, B, F>(bridge, fences, id, target, MoveMode::NORMAL)
+                } else {
+                    self.move_to(bridge, fences, id, target)
+                };
+                if moved.is_ok() {
+                    self.note_moved_in(bridge, id);
+                    return Ok(());
+                }
             }
         }
 
-        if domain.bit() & allowed != 0 {
+        if in_allowed {
             return Ok(());
         }
 
@@ -984,6 +1184,27 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Err(Error::InvalidArgument);
         }
 
+        if record.domain == Domain::None {
+            let target = if record.allowed & DOMAIN_GTT != 0 {
+                Domain::Gtt
+            } else if record.allowed & DOMAIN_VRAM != 0 {
+                self.record_mut(id)?.flags |= create::CPU_ACCESS_REQUIRED;
+                Domain::Vram
+            } else if record.allowed & DOMAIN_CPU != 0 {
+                Domain::Cpu
+            } else {
+                return Err(Error::InvalidArgument);
+            };
+            if self.move_to(bridge, fences, id, target).is_err() {
+                return Err(Error::Busy);
+            }
+            if let Some(fence) = self.record(id)?.kernel_fence {
+                fences.wait(&fence, MOVE_IDLE_WAIT_MS)?;
+                self.record_mut(id)?.kernel_fence = None;
+            }
+        }
+
+        let record = self.record(id)?;
         if record.domain == Domain::Vram && !self.vram.is_visible(&record.vram) {
             self.record_mut(id)?.flags |= create::CPU_ACCESS_REQUIRED;
 

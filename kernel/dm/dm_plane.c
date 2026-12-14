@@ -20,6 +20,7 @@
 #include <drm/drm_blend.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_plane_helper.h>
@@ -365,9 +366,16 @@ static void slate_dm_cleanup_fb(struct drm_plane *plane, struct drm_plane_state 
 static int slate_dm_plane_atomic_check_state(struct drm_plane *plane, struct drm_plane_state *new_state)
 {
     struct drm_crtc_state *crtc_state;
+    struct drm_gem_object *object;
 
     if (!new_state->crtc || !new_state->fb)
         return 0;
+
+    /* Imported cross-GPU buffers cannot be pinned into our scanout window; reject
+     * during atomic_check so TEST_ONLY direct scanout falls back cleanly to compositing. */
+    object = drm_gem_fb_get_obj(new_state->fb, 0);
+    if (!object || object->import_attach)
+        return -EINVAL;
 
     crtc_state = drm_atomic_get_new_crtc_state(new_state->state, new_state->crtc);
     if (!crtc_state)

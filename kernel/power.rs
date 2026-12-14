@@ -38,6 +38,8 @@ struct PowerSlot {
     no_fan: AtomicBool,
     sysfs_added: AtomicBool,
     runpm: AtomicBool,
+    runpm_ready: AtomicBool,
+    display_pm_held: AtomicBool,
     runpm_param: AtomicU32,
     /// The device sits in BACO between runtime_suspend and runtime_resume.
     runtime_suspended: AtomicBool,
@@ -60,6 +62,8 @@ static SLOTS: [PowerSlot; MAX_DEVICES] = [const {
         no_fan: AtomicBool::new(false),
         sysfs_added: AtomicBool::new(false),
         runpm: AtomicBool::new(false),
+        runpm_ready: AtomicBool::new(false),
+        display_pm_held: AtomicBool::new(false),
         runpm_param: AtomicU32::new(0),
         runtime_suspended: AtomicBool::new(false),
         resuming_s3: AtomicBool::new(false),
@@ -68,9 +72,7 @@ static SLOTS: [PowerSlot; MAX_DEVICES] = [const {
     }
 }; MAX_DEVICES];
 
-fn index_of(cookie: u64) -> Option<usize> {
-    (cookie as usize).checked_sub(1).filter(|index| *index < MAX_DEVICES)
-}
+use crate::slot_index as index_of;
 
 fn index_of_pdev(pdev: u64) -> Option<usize> {
     SLOTS.iter().position(|slot| pdev != 0 && slot.pdev.load(Ordering::Acquire) == pdev)
@@ -149,7 +151,37 @@ pub(crate) fn finish_probe(index: usize, pdev: u64, mode: RunpmMode, published: 
     } else if mode != RunpmMode::None {
         // SAFETY: the bound PCI device and its driver data remain live.
         unsafe { slate_xtx_bridge_runpm_init(pdev, RUNPM_AUTOSUSPEND_DELAY_MS) };
+        SLOTS[index].runpm_ready.store(true, Ordering::Release);
+        sync_display_pm(index);
         log(LOG_INFO, format_args!("using {} for runtime pm", mode.as_str()));
+    }
+}
+
+/// Keeps one runtime-PM usage reference held while any display CRTC is active so
+/// per-ioctl get/put stays on the lockless usage_count > 1 fast path instead of
+/// dropping to zero and re-arming autosuspend on every CS ioctl.
+fn sync_display_pm(index: usize) {
+    let Some(slot) = SLOTS.get(index) else {
+        return;
+    };
+    if !slot.runpm.load(Ordering::Acquire) || !slot.runpm_ready.load(Ordering::Acquire) {
+        return;
+    }
+    let pdev = slot.pdev.load(Ordering::Acquire);
+    if pdev == 0 {
+        return;
+    }
+    let active = (slot.display_state.load(Ordering::Acquire) & 2) != 0;
+    if active {
+        if slot.display_pm_held.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            // SAFETY: process context; pdev is live until detach drops runpm_ready.
+            if unsafe { slate_xtx_bridge_runpm_get(pdev) } < 0 {
+                slot.display_pm_held.store(false, Ordering::Release);
+            }
+        }
+    } else if slot.display_pm_held.compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        // SAFETY: paired with the get taken above.
+        unsafe { slate_xtx_bridge_runpm_put(pdev) };
     }
 }
 
@@ -164,6 +196,11 @@ pub(crate) fn detach(index: usize) {
     }
     let pdev = slot.pdev.load(Ordering::Acquire);
 
+    slot.runpm_ready.store(false, Ordering::Release);
+    if slot.display_pm_held.swap(false, Ordering::AcqRel) {
+        // SAFETY: releases the display usage ref before runpm_fini forbids runtime PM.
+        unsafe { slate_xtx_bridge_runpm_put(pdev) };
+    }
     if slot.runpm.swap(false, Ordering::AcqRel) {
         // SAFETY: pdev is live until remove returns; this resumes the device first.
         unsafe { slate_xtx_bridge_runpm_fini(pdev) };
@@ -425,6 +462,7 @@ pub(crate) fn runtime_facts(index: usize) -> RunpmFacts {
 /// back a stale copy of the independently updated user-queue blocker.
 pub fn report_display(index: usize, connected: bool, active: bool) {
     SLOTS[index].display_state.store(u32::from(connected) | (u32::from(active) << 1), Ordering::Release);
+    sync_display_pm(index);
 }
 
 /// The user-queue part of the runtime PM facts alone (M12): a mapped user queue keeps

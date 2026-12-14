@@ -234,8 +234,11 @@ impl FenceDriver {
                 return Err(Error::TimedOut);
             }
 
-            mem.delay_us(step_us);
-            waited += step_us;
+            // Spin briefly for fast completions, then sleep so a firmware stall
+            // cannot hog a CPU core for the full multi-second timeout.
+            let delay = if waited >= 200 && step_us < 100 { 100 } else { step_us };
+            mem.delay_us(delay);
+            waited = waited.saturating_add(delay);
         }
     }
 

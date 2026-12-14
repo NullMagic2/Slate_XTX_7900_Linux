@@ -299,6 +299,7 @@ SLATE_BRIDGE_CALLBACK u64 slate_xtx_bridge_fence_reserve_available(void);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_drm_unmap_cpu(u64 drm);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_log_timeout_owner(u64 pid);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_drm_wedged(u64 drm, u32 needs_rebind, u64 pid);
+SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_kill_process(u64 pid);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_coredump_write_page(u64 page, u64 offset, const u8 *source, u64 length);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_coredump_submit(u64 pdev, u64 cookie, const u64 *pages, u64 page_count, u64 bytes);
 SLATE_BRIDGE_CALLBACK u64 slate_xtx_bridge_pending_lock(void);

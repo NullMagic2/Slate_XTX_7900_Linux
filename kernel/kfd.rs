@@ -317,13 +317,7 @@ fn wake_waiters() {
     unsafe { slate_xtx_bridge_kfd_wake() };
 }
 
-fn status(code: i32) -> Result<()> {
-    if code < 0 {
-        Err(Error::from_errno(code as i64))
-    } else {
-        Ok(())
-    }
-}
+use crate::status;
 
 /// A process handle: slot + 1 in the low half, the generation in the high half.
 fn encode_handle(slot: usize, generation: u32) -> u64 {
@@ -1591,7 +1585,7 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
     let bytes = args.n_devices as usize * 4;
     KernelUser.copy_from_user(args.device_ids, &mut ids[..bytes])?;
 
-    let done = with_kfd(|kfd| -> Result<u32> {
+    let (done, flush_device) = with_kfd(|kfd| -> Result<(u32, Option<usize>)> {
         let gpu_id = handle_gpu_id(args.handle);
         for id in 0..args.n_devices as usize {
             if read_u32(&ids, id * 4)? != gpu_id {
@@ -1606,6 +1600,7 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
             .filter(|entry| entry.used)
             .ok_or(Error::InvalidArgument)?;
 
+        let mut flush_device = None;
         if entry.mapped != map {
             let held = *entry;
             with_memory(bound.index, |state| map_allocation(state, bound.file, &held, map))
@@ -1613,21 +1608,34 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
             entry.mapped = map;
 
             if !map {
-                flush_user_tlbs(bound.index);
+                flush_device = Some(bound.index);
             }
         }
 
-        Ok(args.n_devices)
+        Ok((args.n_devices, flush_device))
     })?;
+
+    if let Some(index) = flush_device {
+        flush_user_tlbs(index);
+    }
 
     uapi::write_n_success(arg, done)
 }
 
 /// MES assigns user VMIDs dynamically. Invalidate both hubs through MES,
-/// avoiding direct register polling while GFXOFF is allowed.
+/// avoiding direct register polling while GFXOFF is allowed. Skips flushing
+/// when no user queues are active or while MES is in timeout backoff so
+/// teardown unmaps never starve the desktop on the device lock.
+#[inline(never)]
 fn flush_user_tlbs(index: usize) {
+    if crate::recovery::mes_backoff_active(index) {
+        return;
+    }
     let result = with_device(index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, _, _, _| {
+        with_user_queues(bridge, device, |hw, s, userq, _, _| {
+            if userq.active_count() == 0 {
+                return Ok(());
+            }
             let mut pending = VMID_UQ_MASK;
             while pending != 0 {
                 let vmid = pending.trailing_zeros();
@@ -1638,6 +1646,9 @@ fn flush_user_tlbs(index: usize) {
         }).flatten()
     });
     if let Some(Err(error)) = result {
+        if error == Error::TimedOut {
+            crate::recovery::note_mes_timeout(index);
+        }
         log(LOG_WARNING, format_args!("KFD TLB flush failed: {:?}", error));
     }
 }
@@ -1907,7 +1918,8 @@ fn create_queue_hw(
             eop_va: args.eop_address,
             shadow_va: 0,
             csa_va: args.ctx_save_restore_address,
-            owner_pid: 0,
+            // SAFETY: reads the current task's tgid for KFD queue ownership tracking.
+            owner_pid: unsafe { crate::slate_xtx_bridge_current_tgid() },
             kfd: Some(KfdQueueDesc {
                 mqd,
                 tba_addr: trap.0,
@@ -1928,7 +1940,10 @@ fn create_queue_hw(
                     process.pd_addr = pd_addr;
                 }
                 let inserted = userq.insert(hw, s, objects, desc);
-                if let (Err(_), Some((step, error))) = (&inserted, userq.stats.last_insert_failure) {
+                if let (Err(err), Some((step, error))) = (&inserted, userq.stats.last_insert_failure) {
+                    if *err == Error::TimedOut || error == Error::TimedOut {
+                        crate::recovery::note_mes_timeout(index);
+                    }
                     log(LOG_WARNING, format_args!("kfd: user queue insert failed at {}: {:?}", step, error));
                 }
                 inserted
@@ -2799,10 +2814,17 @@ pub fn topology_show(kind: u32, node: u32, index: u32, buffer: &mut [u8]) -> i64
     let Some(file) = TopologyFile::from_raw(kind) else {
         return Error::InvalidArgument.to_errno() as i64;
     };
-    let facts = with_kfd(|kfd| kfd.devices.iter().flatten().next().map(|device| device.facts));
-    let Some(facts) = facts else {
+    let found = with_kfd(|kfd| {
+        kfd.devices.iter().enumerate().find_map(|(dev_index, slot)| slot.map(|device| (dev_index, device.facts)))
+    });
+    let Some((dev_index, mut facts)) = found else {
         return Error::NoDevice.to_errno() as i64;
     };
+    if file == TopologyFile::MemBank {
+        if let Some(local) = with_memory(dev_index, |state| state.manager.kfd_local_vram()) {
+            facts.local_mem_bytes = local;
+        }
+    }
 
     let mut failed = false;
     let length = format_report(buffer, |out| {

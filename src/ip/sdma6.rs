@@ -54,6 +54,8 @@ const INV_MM_ENG_SHIFT: u32 = 24;
 const INV_RANGE_HI_SHIFT: u32 = 16;
 const GCR_CONTROL_LO_SHIFT: u32 = 16;
 const GCR_CONTROL_LO_MASK: u32 = 0xFFFF;
+const CONST_FILL_SIZE_SHIFT: u32 = 30;
+const CONST_FILL_SIZE_32: u32 = 2 << CONST_FILL_SIZE_SHIFT;
 
 const fn header(op: u32, sub_op: u32) -> u32 {
     op | (sub_op << SUB_OP_SHIFT)
@@ -65,10 +67,19 @@ const GCR_GL2_INV: u32 = 1 << 14;
 const GCR_GL1_INV: u32 = 1 << 9;
 const GCR_GLV_INV: u32 = 1 << 8;
 const GCR_GLK_INV: u32 = 1 << 7;
+const GCR_GLK_WB: u32 = 1 << 6;
 const GCR_GLM_INV: u32 = 1 << 5;
+const GCR_GLM_WB: u32 = 1 << 4;
 const GCR_GLI_INV_1: u32 = 1;
-const MEM_SYNC_GCR: u32 =
-    GCR_GL2_INV | GCR_GL2_WB | GCR_GLM_INV | GCR_GL1_INV | GCR_GLV_INV | GCR_GLK_INV | GCR_GLI_INV_1;
+const MEM_SYNC_GCR: u32 = GCR_GL2_INV
+    | GCR_GL2_WB
+    | GCR_GLM_INV
+    | GCR_GLM_WB
+    | GCR_GL1_INV
+    | GCR_GLV_INV
+    | GCR_GLK_INV
+    | GCR_GLK_WB
+    | GCR_GLI_INV_1;
 
 /// Polls compare "equal", retry 0xfff times, every 10 (or 4 for the pipeline sync).
 const POLL_EQUAL: u32 = 3;
@@ -359,50 +370,12 @@ pub const FILL_MAX_BYTES: u32 = 1 << 30;
 pub const FILL_NUM_DW: usize = 5;
 
 pub fn emit_fill_buffer(ib: &mut [u32], value: u32, destination: u64, bytes: u32) -> usize {
-    ib[0] = header(OP_CONST_FILL, 0);
+    ib[0] = header(OP_CONST_FILL, 0) | CONST_FILL_SIZE_32;
     ib[1] = destination as u32;
     ib[2] = (destination >> 32) as u32;
     ib[3] = value;
     ib[4] = bytes - 1;
     FILL_NUM_DW
-}
-
-/// sdma_v6_0_vm_copy_pte: copies count PTEs from GART-visible memory.
-pub fn vm_copy_pte(ib: &mut [u32], pe: u64, source: u64, count: u32) -> usize {
-    emit_copy_buffer(ib, source, pe, count * 8, false)
-}
-
-/// sdma_v6_0_vm_write_pte: writes count PTEs inline, value stepping by increment.
-pub fn vm_write_pte(ib: &mut [u32], pe: u64, value: u64, count: u32, increment: u32) -> usize {
-    let ndw = count * 2;
-    ib[0] = header(OP_WRITE, SUBOP_WRITE_LINEAR);
-    ib[1] = pe as u32;
-    ib[2] = (pe >> 32) as u32;
-    ib[3] = ndw - 1;
-
-    let mut value = value;
-    for entry in 0..count as usize {
-        ib[4 + entry * 2] = value as u32;
-        ib[5 + entry * 2] = (value >> 32) as u32;
-        value += increment as u64;
-    }
-
-    4 + ndw as usize
-}
-
-/// sdma_v6_0_vm_set_pte_pde: the hardware generates count entries for contiguous memory.
-pub fn vm_set_pte_pde(ib: &mut [u32], pe: u64, address: u64, count: u32, increment: u32, flags: u64) -> usize {
-    ib[0] = header(OP_PTEPDE, 0);
-    ib[1] = pe as u32;
-    ib[2] = (pe >> 32) as u32;
-    ib[3] = flags as u32;
-    ib[4] = (flags >> 32) as u32;
-    ib[5] = address as u32;
-    ib[6] = (address >> 32) as u32;
-    ib[7] = increment;
-    ib[8] = 0;
-    ib[9] = count - 1;
-    10
 }
 
 /// Packets the ring and IB tests write: one dword to memory.
@@ -648,33 +621,9 @@ pub fn ring_test<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState, insta
         Err(crate::error::Error::TimedOut)
     })();
 
-    if result.is_err() {
-        use core::sync::atomic::Ordering::Relaxed;
-        let ring = &s.sdma[instance as usize];
-        let values = [
-            instance as u64,
-            read(hw, gc::SDMA0_QUEUE0_RB_RPTR, instance).unwrap_or(u32::MAX) as u64,
-            read(hw, gc::SDMA0_QUEUE0_RB_WPTR, instance).unwrap_or(u32::MAX) as u64,
-            read(hw, gc::SDMA0_QUEUE0_RB_CNTL, instance).unwrap_or(u32::MAX) as u64,
-            read(hw, gc::SDMA0_STATUS_REG, instance).unwrap_or(u32::MAX) as u64,
-            read(hw, gc::SDMA0_F32_CNTL, instance).unwrap_or(u32::MAX) as u64,
-            super::super::submit::read_vram64(hw, ring.wptr_vram).unwrap_or(u64::MAX),
-            super::super::submit::read_vram64(hw, ring.rptr_vram).unwrap_or(u64::MAX),
-            read_vram32(hw, vram).unwrap_or(u32::MAX) as u64,
-            ring.gpu_addr,
-        ];
-        for (slot, value) in BRINGUP_RING_TEST.iter().zip(values) {
-            slot.store(value, Relaxed);
-        }
-    }
-
     s.wb.free(slot);
     result
 }
-
-/// BRING-UP (temporary): a failed SDMA ring test's state: [instance, RB_RPTR, RB_WPTR,
-/// RB_CNTL, STATUS_REG, F32_CNTL, wptr poll copy, rptr writeback, test slot, ring gpu].
-pub static BRINGUP_RING_TEST: [core::sync::atomic::AtomicU64; 10] = [const { core::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// The SDMA block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

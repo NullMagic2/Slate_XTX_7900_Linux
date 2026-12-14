@@ -9,7 +9,9 @@
 
 use super::pm4::*;
 use crate::error::Result;
-use crate::submit::ring::{pad_ib_with, IbRef, Ring, RingFuncs, RingType, FENCE_FLAG_64BIT, FENCE_FLAG_INT};
+use crate::submit::ring::{
+    pad_ib_with, IbRef, Ring, RingFuncs, RingType, FENCE_FLAG_64BIT, FENCE_FLAG_INT, FENCE_FLAG_TC_WB_ONLY,
+};
 use crate::submit::{read_vram32, read_vram64, write_vram64, RingHardware};
 
 /// SOC15_FLUSH_GPU_TLB_NUM_WREG and _NUM_REG_WAIT: dwords a VM flush may take.
@@ -77,6 +79,7 @@ pub static GFX_FUNCS: RingFuncs = RingFuncs {
         + FLUSH_TLB_REG_WAIT * 7
         + 4
         + 8
+        + 8
         + 20
         + 5
         + 7
@@ -113,7 +116,7 @@ pub static COMPUTE_FUNCS: RingFuncs = RingFuncs {
     align_mask: ALIGN_MASK,
     nop: RING_NOP,
     support_64bit_ptrs: true,
-    emit_frame_size: 5 + 20 + 7 + 5 + 7 + FLUSH_TLB_WREG * 5 + FLUSH_TLB_REG_WAIT * 7 + 2 + 8 + 8 + 8 + 8 + 2,
+    emit_frame_size: 5 + 20 + 7 + 5 + 7 + FLUSH_TLB_WREG * 5 + FLUSH_TLB_REG_WAIT * 7 + 2 + 8 + 8 + 8 + 8 + 8 + 2,
     emit_ib_size: 7,
     get_rptr,
     get_wptr,
@@ -234,11 +237,13 @@ pub fn emit_ib_compute(ring: &mut Ring, ib: &IbRef, vmid: u32) {
 pub fn emit_fence(ring: &mut Ring, address: u64, seq: u64, flags: u32) {
     let write64 = flags & FENCE_FLAG_64BIT != 0;
     let interrupt = flags & FENCE_FLAG_INT != 0;
+    let gl2_inv = if flags & FENCE_FLAG_TC_WB_ONLY == 0 { RELEASE_MEM_GCR_GL2_INV } else { 0 };
 
     ring.write(packet3(RELEASE_MEM, 6));
     ring.write(
         RELEASE_MEM_GCR_SEQ
             | RELEASE_MEM_GCR_GL2_WB
+            | gl2_inv
             | RELEASE_MEM_GCR_GLM_INV
             | RELEASE_MEM_GCR_GLM_WB
             | release_mem_cache_policy(RELEASE_MEM_CACHE_POLICY_BYPASS)

@@ -268,7 +268,7 @@ impl GpuModel {
 
     /// Watches the writes that set up queues and the IH ring; also keeps the value.
     pub fn write(&mut self, dword: u32, value: u32) {
-        if self.is("vmid_reset", dword) && value == 0xffff_fffe {
+        if self.is("vmid_reset", dword) && value & 0xffff_fffe == 0xffff_fffe {
             self.stuck_direct = false;
         }
         if self.is("soft_reset", dword) {
