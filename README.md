@@ -7,19 +7,31 @@ Architecture: Entry point to desktop packages, Slate Display, core model tests a
 
 # Welcome to Slate XTX 7900
 
-**Slate** is an experimental, Rust-powered Linux graphics and compute driver for **AMD Radeon RX 7900 XT and XTX** cards (Navi 31, x86-64). It aims for smooth desktop responsiveness, graceful recovery when a GPU job or memory workload misbehaves, and clean everyday controls — all while keeping memory management, scheduling, and recovery written in Rust.
+**Slate** is an experimental, Rust-powered Linux graphics and compute driver for **AMD Radeon RX 7900 XT and XTX** cards (Navi 31, x86-64). It aims for smooth desktop responsiveness, graceful recovery when a GPU job or memory workload misbehaves, and clean everyday controls.
 
-Whether you're here to test-drive Slate on your desktop or poke around a GPU driver you can actually test offline without crashing a machine, welcome!
+# Why this driver when an official one exists?
+
+While it's impossible to fully prevent memory leaks (and especially so at a lower level), Rust discourages dynamic memory allocation without proper memory tracking. 
+In theory, this makes Slate much more robust.
+
+But that is not all: this driver has the main goal of handling memory pressure scenarios more gracefully. 
+
+If a discrete GPU is detected and your system is tight on memory, as a first measure, the external GPU will use some of the reserved memory.
+If this is not enough, the discrete GPU will come to help and ease some of the system burden.
+Applications which attempt to use excessive memory allocation will, only then, be ejected from memory!
+
+*If you prefer that a specific application runs with either the integrated or external GPU, this behavior can be changed in the settings.*
+
 
 ![Slate Display control panel](docs/slate-panel.png)
 
-## Meet Slate Display
+## Slate Display
 
 Every driver package includes **Slate Display**, a lightweight GNOME control panel built with HexTk. Open **Slate Display** from your app menu (or run `slate-display`) to:
 
 - **Tune your screen live** — adjust brightness, contrast, gamma, RGB balance, presets, and monitor ICC profiles with instant preview.
 - **Switch layouts fast** — project, mirror, or extend displays with a Super+P picker and 30-second safety confirmation.
-- **Coordinate VRAM & apps** — share desktop memory budget with an integrated GPU when available, protect local VRAM, and assign individual apps to your preferred GPU.
+- **Integrated color profile support** – easily calibrate your monitor!
 
 See the [Slate Display guide](tools/slate-display/README.md) for all panel features and shortcuts.
 
