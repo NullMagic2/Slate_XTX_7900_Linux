@@ -299,6 +299,7 @@ struct dc_stream_state *slate_dm_create_stream(struct slate_dm_connector *connec
 void slate_dm_connector_detect_all(struct slate_dm *dm);
 
 /* dm_plane.c: primary and cursor planes. */
+u64 slate_dm_legacy_modifier(const struct slate_dm *dm, u64 tiling);
 struct drm_plane *slate_dm_plane_create(struct slate_dm *dm, enum drm_plane_type type, u32 possible_crtcs);
 void slate_dm_fill_plane_addr(const struct drm_framebuffer *fb, u64 fb_addr, struct dc_plane_address *addr);
 int slate_dm_fill_plane_info(struct slate_dm *dm, const struct slate_dm_plane_state *state,

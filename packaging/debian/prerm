@@ -15,6 +15,7 @@ case "$1" in
     remove|deconfigure)
         # Give /dev/kfd back to amdgpu's device before the view's script is removed.
         if [ -d /run/systemd/system ]; then
+            systemctl stop slate-xtx-route.service || true
             systemctl stop slate-xtx-kfd.service || true
         fi
         ;;

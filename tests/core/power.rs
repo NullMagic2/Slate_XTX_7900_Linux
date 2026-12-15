@@ -718,12 +718,12 @@ fn pm08_power_cap_without_overdrive_skips_od_table_and_clamps_to_message_limit()
 }
 
 #[test]
-fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idle() {
+fn pm07_balanced_boosts_sustained_frames_and_cools_down_on_idle() {
     let mut hw = PowerHw::new();
     let mut block = bring_up(&mut hw);
     let power = &mut block.manager;
 
-    // Sparse desktop/browser redraws (< 16 submits per 500 ms) must stay in quiet BOOTUP_DEFAULT.
+    // Sparse desktop/browser redraws (< 15 submits per 500 ms) must stay in quiet BOOTUP_DEFAULT.
     for i in 0..10u64 {
         assert!(!power.note_gfx_activity(100 + i * 40));
     }
@@ -731,8 +731,9 @@ fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idl
     assert_eq!(power.service_gfx_boost(&mut hw, 500), None);
     assert_eq!(hw.smu.workload_mask, 1 << 0);
     assert!(!power.gfx_boost_active());
+    assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
 
-    // Sustained 3D game throughput (16 submits within 500 ms = 32/s) engages tuned CUSTOM (bit 6)
+    // Sustained 3D game throughput (15 submits within 500 ms) engages tuned CUSTOM (bit 6)
     // and disables GPO throttling so partial-load / 60 FPS scenes ramp clocks smoothly.
     let start = 1_000u64;
     for i in 0..(PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) {
@@ -746,19 +747,30 @@ fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idl
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
     assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&0));
     assert_eq!(power.profiles.user_profile, 0);
+    assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], u32::from(smu_model::BASE_CLOCK_MHZ));
 
     // Ongoing frames extend the active window without redundant wakeup requests.
     let active_ms = trigger_ms + 1_000;
-    assert!(!power.note_gfx_activity(active_ms));
+    let messages = hw.smu.messages.len();
+    for frame in 0..30 {
+        assert!(!power.note_gfx_activity(active_ms - (29 - frame) * 16));
+    }
     assert!(!power.gfx_boost_transition_due(active_ms + 1_000));
     assert_eq!(power.service_gfx_boost(&mut hw, active_ms + 1_000), Some(PowerManager::GFX_BOOST_IDLE_MS - 1_000));
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
+
+    assert_eq!(hw.smu.messages.len(), messages);
+    // Isolated redraws must not keep the previous game's boost alive.
+    for second in 1..5 {
+        assert!(!power.note_gfx_activity(active_ms + second * 1_000));
+    }
 
     // After GFX_BOOST_IDLE_MS with no game frames, boost drops back to quiet BOOTUP_DEFAULT + GPO=1.
     let idle_ms = active_ms + PowerManager::GFX_BOOST_IDLE_MS;
     assert!(power.gfx_boost_transition_due(idle_ms));
     assert_eq!(power.service_gfx_boost(&mut hw, idle_ms), None);
     assert!(!power.gfx_boost_active());
+    assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
     assert_eq!(hw.smu.workload_mask, 1 << 0);
     assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&1));
 
@@ -771,6 +783,7 @@ fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idl
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
     power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "2").unwrap();
     assert!(!power.gfx_boost_active());
+    assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
     assert_eq!(hw.smu.workload_mask, 1 << 2);
     assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&1));
     for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
@@ -787,6 +800,90 @@ fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idl
     assert!(power.gfx_boost_active());
     assert_eq!(hw.smu.workload_mask, (1 << PROFILE_FULLSCREEN3D) | (1 << PROFILE_CUSTOM));
     assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&0));
+}
+
+#[test]
+fn pm07_paced_games_use_board_clocks_and_respect_plan_changes() {
+    for fps in [30u64, 60, 120] {
+        let mut hw = PowerHw::new();
+        let mut block = bring_up(&mut hw);
+        let power = &mut block.manager;
+        let before = hw.smu.messages.len();
+        let maxima = hw.smu.soft_max.clone();
+        let mut minima = hw.smu.soft_min.clone();
+        let mut trigger = None;
+        for frame in 0..fps {
+            let now = 1_000 + frame * 1_000 / fps + frame % 3;
+            if power.note_gfx_activity(now) {
+                assert!(trigger.replace(now).is_none());
+            }
+        }
+        assert!(trigger.unwrap() <= 1_500);
+        assert_eq!(hw.smu.messages.len(), before);
+        power.service_gfx_boost(&mut hw, 2_000);
+        minima.insert(PPCLK_GFXCLK, u32::from(smu_model::BASE_CLOCK_MHZ));
+        assert_eq!(hw.smu.soft_min, minima);
+        power.set_app_power_plan(&mut hw, 0, 3).unwrap();
+        minima.insert(PPCLK_GFXCLK, u32::from(smu_model::GAME_CLOCK_MHZ));
+        assert_eq!(hw.smu.soft_min, minima);
+        power.set_app_power_plan(&mut hw, 0, 0).unwrap();
+        assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], u32::from(smu_model::BASE_CLOCK_MHZ));
+        power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "1").unwrap();
+        assert_eq!(hw.smu.soft_min, minima);
+        assert_eq!(hw.smu.soft_max, maxima);
+        power.store(&mut hw, PowerSysfsAttr::ForcePerfLevel, "manual").unwrap();
+        assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
+        assert!(!power.gfx_boost_active());
+        assert_eq!(power.gfx_boost_pending_delay_ms(2_001), None);
+    }
+}
+
+#[test]
+fn pm07_balanced_handles_missing_base_clock_and_disabled_gfx_dpm() {
+    for enabled in [true, false] {
+        let mut hw = PowerHw::new();
+        let mut block = bring_up(&mut hw);
+        let power = &mut block.manager;
+        power.info.base_clock_ac = 0;
+        power.dpm.populate_umd_state_clk(&power.info);
+        if !enabled {
+            power.supported &= !features::DPM_GFXCLK;
+        }
+        for frame in 0..15 {
+            power.note_gfx_activity(1_000 + frame * 33);
+        }
+        power.service_gfx_boost(&mut hw, 1_500);
+        let expected = if enabled { u32::from(smu_model::GAME_CLOCK_MHZ) * 4 / 5 } else { 0 };
+        assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], expected);
+        power.set_app_power_plan(&mut hw, 0, 1).unwrap();
+        assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
+        assert!(!power.gfx_boost_active());
+    }
+}
+
+#[test]
+fn pm07_paced_boost_retries_release_and_skips_stale_work() {
+    let mut hw = PowerHw::new();
+    let mut block = bring_up(&mut hw);
+    let power = &mut block.manager;
+    for frame in 0..15 {
+        power.note_gfx_activity(frame * 34);
+    }
+    let before = hw.smu.messages.len();
+    assert_eq!(power.service_gfx_boost(&mut hw, 6_000), None);
+    assert_eq!(hw.smu.messages.len(), before);
+    for frame in 0..15 {
+        power.note_gfx_activity(7_000 + frame * 34);
+    }
+    power.service_gfx_boost(&mut hw, 7_500);
+    assert!(power.gfx_boost_active());
+    hw.smu.forced_response = Some(SMU_RESULT_CMD_REJECTED_BUSY);
+    assert_eq!(power.service_gfx_boost(&mut hw, 12_500), Some(500));
+    assert!(power.gfx_boost_active());
+    hw.smu.forced_response = None;
+    assert_eq!(power.service_gfx_boost(&mut hw, 13_000), None);
+    assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
+    assert!(!power.gfx_boost_active());
 }
 
 #[test]

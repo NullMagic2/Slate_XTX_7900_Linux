@@ -42,6 +42,11 @@ class DisplayTests(unittest.TestCase):
         self.b = Backend(self.display, self.path)
         self.addCleanup(self.b.revert)
 
+    def test_icon_theme_needs_no_monitor(self):
+        self.display.outputs_present = False
+        self.assertIsInstance(self.b.request({"op": "icon-theme"}), str)
+        self.assertEqual(self.display.writes, [])
+
     def test_default_does_not_rewrite_calibration(self):
         self.b.apply("one", DEFAULTS)
         self.b.confirm()

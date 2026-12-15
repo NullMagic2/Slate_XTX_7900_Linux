@@ -2011,6 +2011,18 @@ pub extern "C" fn slate_xtx_rust_reserve_store(cookie: u64, attribute: u32, valu
     reserve::store(cookie, attribute, value)
 }
 
+/// Snapshot the layout while the framebuffer creator holds the GEM reference.
+/// # Safety
+/// The bridge supplies one writable u64 for this call.
+#[no_mangle]
+pub unsafe extern "C" fn slate_xtx_rust_gem_tiling(cookie: u64, id: u64, tiling: *mut u64) -> i32 {
+    // SAFETY: the bridge supplies an exclusive output slot.
+    let Some(tiling) = (unsafe { tiling.as_mut() }) else {
+        return Error::InvalidArgument.to_errno();
+    };
+    reserve::scanout_tiling(cookie, id, tiling)
+}
+
 /// Pins a GEM buffer for scanout in the kernel floor's window (memory_bridge.c, display).
 /// # Safety
 /// Called only by the C bridge, with pointers valid and unaliased for the call.

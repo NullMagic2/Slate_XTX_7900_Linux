@@ -156,12 +156,13 @@ pub fn theme_icon(light: bool, ink: Color) -> CpuSurface {
     s
 }
 
-/// 454×258 calibrated landscape preview + 16-step grayscale ramp.
-pub fn preview_surface(scene: &[u32], app: &App) -> CpuSurface {
+/// Calibrated 2:1 landscape preview and a 16-step grayscale ramp.
+pub fn preview_surface(scene: &[u32], w: i32, app: &App) -> CpuSurface {
     let c = app.ui.colors();
-    let w = 454i32;
-    let img_h = 227i32;
-    let total_h = 258i32;
+    let img_h = w / 2;
+    let total_h = img_h + 31;
+    // Keep the comparison position as a fraction of the original slider range.
+    let split = (app.split * w / 454).clamp(1, w - 2);
     let mut s = CpuSurface::new(
         PixelDimensions::new(w as u32, total_h as u32).unwrap(),
         Pixel::new(0, 0, 0, 0),
@@ -191,14 +192,14 @@ pub fn preview_surface(scene: &[u32], app: &App) -> CpuSurface {
             }
             let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
             let mut col = scene[(py * w + px) as usize];
-            if !app.compare || px >= app.split {
+            if !app.compare || px >= split {
                 col = adjust(&lut, col);
             }
             put(&mut s, px, py, rgba(col, (cov * 255.0).round() as u8));
         }
     }
     if app.compare {
-        let sx = app.split.clamp(30, w - 30);
+        let sx = split;
         for py in 2..img_h - 2 {
             put(&mut s, sx - 1, py, rgba(0x000000, 120));
             put(&mut s, sx, py, rgb(0xffffff));
@@ -209,7 +210,7 @@ pub fn preview_surface(scene: &[u32], app: &App) -> CpuSurface {
     }
 
     // 16-step grayscale calibration ramp below the landscape
-    let bar_y = 236;
+    let bar_y = img_h + 9;
     let bar_h = 20;
     let border_px = rgb(c.border);
     fill_rect(&mut s, 0, bar_y - 1, w, bar_h + 2, border_px);
@@ -220,7 +221,7 @@ pub fn preview_surface(scene: &[u32], app: &App) -> CpuSurface {
         let base = g << 16 | g << 8 | g;
         for py in bar_y..bar_y + bar_h {
             for px in x0..x1 {
-                let col = if app.compare && px < app.split {
+                let col = if app.compare && px < split {
                     base
                 } else {
                     adjust(&lut, base)

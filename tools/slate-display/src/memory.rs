@@ -75,8 +75,11 @@ pub struct Memory {
     pub steps: i32,
     initial_shared: bool,
     initial_steps: i32,
+    status_query: Option<(Child, std::time::Instant)>,
     pub pending: Option<Child>,
     pub list: Value,
+    pub draft_gpu: String,
+    pub draft_power: String,
     pub search: Search,
     pub file: Option<String>,
     pub picker: Option<Child>,
@@ -94,22 +97,67 @@ impl Memory {
         Self::from_state(state.unwrap_or_default())
     }
 
+    // The Memory page and application picker must work even when probing
+    // the driver is slow. Only the controls backed by gui-status need to wait.
+    pub fn begin_read() -> Self {
+        let query = Command::new(CTL)
+            .arg("gui-status")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()
+            .map(|child| (child, std::time::Instant::now()));
+        Self { status_query: query, ..Self::from_state(Value::Null) }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.status_query.is_some()
+    }
+
+    pub fn poll_status(&mut self) -> bool {
+        let Some((child, started)) = self.status_query.as_mut() else { return false };
+        match child.try_wait() {
+            Ok(None) => {
+                if started.elapsed() >= std::time::Duration::from_secs(5) {
+                    let _ = child.kill();
+                }
+                return false;
+            }
+            Ok(Some(_)) => (),
+            Err(_) => {
+                self.status_query = None;
+                return true;
+            }
+        }
+        let (child, _) = self.status_query.take().unwrap();
+        if let Some(state) = child.wait_with_output().ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        {
+            self.update_status(state);
+        }
+        true
+    }
+
     fn from_state(state: Value) -> Self {
+        let mut memory = Self::default();
+        memory.update_status(state);
+        memory
+    }
+
+    // Preserve a picker, search or draft assignment opened during detection.
+    fn update_status(&mut self, state: Value) {
         let supported = state["supported"] == true;
         let available = supported && state["integrated"] == true;
         let shared = available && state["shared"] == true;
         let steps = ((state["mib"].as_i64().unwrap_or(2048) + 256) / 512).clamp(1, 16) as i32;
-        Self {
-            integrated_card: field(&state, "integrated_card").into(),
-            card: state["card"].as_str().unwrap_or_default().into(),
-            available,
-            supported,
-            shared,
-            steps,
-            initial_shared: shared,
-            initial_steps: steps,
-            ..Default::default()
-        }
+        self.integrated_card = field(&state, "integrated_card").into();
+        self.card = field(&state, "card").into();
+        self.available = available;
+        self.supported = supported;
+        self.shared = shared;
+        self.steps = steps;
+        self.initial_shared = shared;
+        self.initial_steps = steps;
     }
 
     pub fn changed(&self) -> bool {
@@ -200,6 +248,35 @@ mod tests {
         assert_eq!(m.rows(Dialog::Apps).len(), 1);
         assert!(m.search.edit(0xff08, false, false));
         assert_eq!(m.search.0.text(), "");
+    }
+
+    #[test]
+    fn delayed_status_preserves_application_edits() {
+        let mut m = Memory::default();
+        m.list = json!({"apps":[{"id":"probe.desktop"}]});
+        m.search.set_text("probe");
+        m.draft_gpu = "0000:11:00.0".into();
+        m.draft_power = "balanced".into();
+        // The helper cannot finish until the test releases its input.
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut query = Command::new("cat")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input = query.stdin.take().unwrap();
+        m.status_query = Some((query, std::time::Instant::now()));
+        assert!(!m.poll_status());
+        assert!(m.loading());
+        input.write_all(br#"{"supported":true,"integrated":true,"shared":true,"mib":2048}"#).unwrap();
+        drop(input);
+        m.status_query.as_mut().unwrap().0.wait().unwrap();
+        assert!(m.poll_status());
+        assert!(!m.loading());
+        assert!(m.shared && !m.changed());
+        assert_eq!(m.steps, 4);
+        assert_eq!(m.search.0.text(), "probe");
+        assert_eq!(m.list["apps"][0]["id"], json!("probe.desktop"));
+        assert_eq!(m.draft_gpu, "0000:11:00.0");
+        assert_eq!(m.draft_power, "balanced");
     }
 
     #[test]

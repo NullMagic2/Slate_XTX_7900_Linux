@@ -46,14 +46,18 @@ fn main() -> Result<(), Failure> {
         Some("--screenshot") => {
             let path = args.next().ok_or("--screenshot needs a path")?;
             let view = args.next();
+            // Offscreen rendering has no event loop to poll the status query.
+            if matches!(view.as_deref(), Some("memory" | "apps" | "gpus" | "running")) {
+                app.memory = memory::Memory::read();
+                app.set_dialog(Dialog::Memory);
+            }
             match view.as_deref() {
                 Some("project") => app.activate(Action::Project),
                 Some("picker") => (),
-                Some("memory") => app.activate(Action::Memory),
+                Some("memory") => (),
                 Some("power") => app.activate(Action::Power),
                 Some("save") | Some("save-hover") => app.activate(Action::Save),
                 Some("apps" | "gpus" | "running") => {
-                    app.activate(Action::Memory);
                     app.activate(Action::Apps);
                     if view.as_deref() == Some("running") {
                         app.activate(Action::Filter(1));

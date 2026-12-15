@@ -157,17 +157,28 @@ with tempfile.TemporaryDirectory() as tmp:
         # Explicit dgpu override still targets dGPU even when tight.
         target, picked, _ = ctl.choose_render_gpu(slot, "dgpu", 2 << 30)
         assert (target, picked) == ("dgpu", slot)
-        # A historical pressure flag or high occupancy alone cannot reject a game that fits.
+        # A current pressure signal takes priority over an estimated working set.
         (card_dir / "mem_info_vram_used").write_text(f"{21 << 30}\n")
         (reserve / "vram_moves").write_text("evictions 1\nunder_pressure 1\n")
-        assert ctl.choose_render_gpu(slot, "auto", 2 << 30)[:2] == ("dgpu", slot)
+        assert ctl.choose_render_gpu(slot, "auto", 2 << 30)[:2] == ("igpu", igpu)
         assert ctl.choose_render_gpu(slot, "auto", 4 << 30)[:2] == ("igpu", igpu)
         # The kernel's ordinary-client budget is authoritative, even if raw free is higher.
         (reserve / "vram_moves").write_text(f"launch_vram_bytes {2 << 30}\nunder_pressure 1\n")
-        assert ctl.choose_render_gpu(slot, "auto", 2 << 30)[:2] == ("dgpu", slot)
+        assert ctl.choose_render_gpu(slot, "auto", 2 << 30)[:2] == ("igpu", igpu)
         assert ctl.choose_render_gpu(slot, "auto", (2 << 30) + 1)[:2] == ("igpu", igpu)
         assert ctl.choose_render_gpu(slot, "auto", 4 << 30, forced=slot)[:2] == ("dgpu", slot)
         assert ctl.choose_render_gpu(slot, "auto", 1 << 30, forced=igpu)[:2] == ("igpu", igpu)
+        route = ctl.desktop_route(slot, igpu)
+        assert route == "pci-0000_11_00_0"
+        ctl.publish_route(root, route)
+        assert "pci-0000_11_00_0" in (root / "99-slate.conf").read_text()
+        (reserve / "vram_moves").write_text(f"under_pressure 1\nlaunch_vram_bytes {8 << 30}\n")
+        assert ctl.choose_render_gpu(slot, "auto", 1)[:2] == ("igpu", igpu)
+        assert ctl.desktop_route(slot, igpu) == route
+        (reserve / "vram_moves").write_text(f"under_pressure 0\nlaunch_vram_bytes {8 << 30}\n")
+        assert ctl.desktop_route(slot, igpu) is None
+        ctl.publish_route(root, None)
+        assert "device_id" not in (root / "99-slate.conf").read_text()
         with patch.object(ctl, "integrated_gpu", return_value=None):
             assert ctl.choose_render_gpu(slot, "auto", 4 << 30)[:2] == ("dgpu", slot)
         with patch.dict(os.environ, {"XDG_CACHE_HOME": str(root), "SteamAppId": "123"}):

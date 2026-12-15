@@ -42,6 +42,7 @@ if [ -d /run/systemd/system ]; then
     fi
     if [ -d /sys/bus/pci/drivers/slate_xtx_7900 ]; then
         /usr/bin/slate-xtx-ctl init-power || true
+        systemctl restart slate-xtx-route.service || true
     fi
 fi
 if [ "$built_running" = 1 ] && [ -d /run/systemd/system ] &&

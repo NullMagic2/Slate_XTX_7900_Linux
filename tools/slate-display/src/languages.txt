@@ -160,3 +160,5 @@ Active while running|Ενεργό κατά την εκτέλεση|Activo durant
 Global plan (default)|Γενικό σχέδιο (προεπιλογή)|Plan global (predeterminado)|Plano global (padrão)|Plano global (predefinição)
 Application assignment removed|Η ανάθεση εφαρμογής αφαιρέθηκε|Asignación de aplicación eliminada|Atribuição do aplicativo removida|Atribuição da aplicação removida
 Power profile unavailable|Μη διαθέσιμο προφίλ ενέργειας|Perfil de energía no disponible|Perfil de energia indisponível|Perfil de energia indisponível
+Coordinated (Auto-offload)|Συντονισμένη (αυτόματη ανάθεση)|Coordinada (asignación automática)|Coordenada (seleção automática)|Coordenada (seleção automática)
+Use the primary GPU when the app fits in VRAM, otherwise use the integrated GPU.|Χρήση της κύριας GPU όταν η VRAM επαρκεί για την εφαρμογή, αλλιώς της ενσωματωμένης GPU.|Usar la GPU principal si hay suficiente VRAM para la aplicación. En caso contrario, usar la integrada.|Usar a GPU principal se houver VRAM suficiente para o aplicativo. Caso contrário, usar a GPU integrada.|Usar a GPU principal se houver VRAM suficiente para a aplicação. Caso contrário, usar a GPU integrada.

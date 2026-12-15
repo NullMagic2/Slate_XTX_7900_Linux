@@ -26,6 +26,7 @@
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_print.h>
 
+#include "../uapi/drm/amdgpu_drm.h"
 #include "dm.h"
 #include "hw/hubp.h"
 
@@ -117,6 +118,30 @@ static int slate_dm_gfx11_modifiers(const struct slate_dm *dm, u64 *mods)
     mods[count++] = DRM_FORMAT_MOD_INVALID;
 
     return count;
+}
+
+/* Xorg's drmModeAddFB has no modifier argument. Mesa records the layout in
+ * GEM_METADATA instead. Use the same pipe/packer bits we advertise to KMS.
+ * A nonzero DCC offset requires an auxiliary plane, which this single-plane
+ * legacy path cannot describe. Never silently display it as raw pixels. */
+u64 slate_dm_legacy_modifier(const struct slate_dm *dm, u64 tiling)
+{
+    u32 tile = AMDGPU_TILING_GET(tiling, SWIZZLE_MODE);
+    u64 mods[SLATE_DM_MAX_MODIFIERS];
+    int i, count;
+
+    if (AMDGPU_TILING_GET(tiling, DCC_OFFSET_256B))
+        return DRM_FORMAT_MOD_INVALID;
+    if (!tile)
+        return DRM_FORMAT_MOD_LINEAR;
+
+    count = slate_dm_gfx11_modifiers(dm, mods);
+    for (i = 0; i < count; i++) {
+        if (IS_AMD_FMT_MOD(mods[i]) && !AMD_FMT_MOD_GET(DCC, mods[i]) &&
+            AMD_FMT_MOD_GET(TILE, mods[i]) == tile)
+            return mods[i];
+    }
+    return DRM_FORMAT_MOD_INVALID;
 }
 
 /* amdgpu_dm_plane_format_mod_supported: cursors are linear; DCC needs a single-plane

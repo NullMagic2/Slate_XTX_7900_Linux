@@ -299,7 +299,6 @@ pub struct PowerManager {
     /// Dynamic 3D game boost in Balanced/Gaming (Auto): promotes sustained
     /// non-compositor GFX/compute bursts to responsive 3D activity-monitor tuning,
     /// disables GPO throttling, and holds GFXOFF off until 5 s idle.
-    gfx_boost_active: bool,
     gfx_boost_wanted: bool,
     gfx_boost_gpo_off: bool,
     gfx_boost_profile: Option<usize>,
@@ -355,7 +354,6 @@ impl PowerManager {
         profiles: ProfileState::INITIAL,
         kfd_compute_active: false,
         app_power_votes: [(0, 0); MAX_APP_POWER_VOTES],
-        gfx_boost_active: false,
         gfx_boost_wanted: false,
         gfx_boost_gpo_off: false,
         gfx_boost_profile: None,
@@ -389,7 +387,6 @@ impl PowerManager {
         self.profiles = ProfileState::INITIAL;
         self.kfd_compute_active = false;
         self.app_power_votes = [(0, 0); MAX_APP_POWER_VOTES];
-        self.gfx_boost_active = false;
         self.gfx_boost_wanted = false;
         self.gfx_boost_gpo_off = false;
         self.gfx_boost_profile = None;
@@ -447,17 +444,13 @@ impl PowerManager {
         Ok(())
     }
 
-    /// Burst window, submission threshold and idle cooldown for dynamic 3D game boost.
-    /// Requires sustained 3D game frame throughput (>= 32 submits/s over 500 ms) so
-    /// 30-60 FPS games engage promptly while sparse desktop/browser redraws stay quiet,
-    /// and holds boost for 5 s of idle hysteresis before returning to quiet idle.
+    /// Fifteen submissions span 14 frame intervals, leaving room for jitter at 30 FPS.
     pub const GFX_BOOST_WINDOW_MS: u64 = 500;
-    pub const GFX_BOOST_MIN_SUBMITS: u16 = 16;
+    pub const GFX_BOOST_MIN_SUBMITS: u16 = 15;
     pub const GFX_BOOST_IDLE_MS: u64 = 5_000;
 
-    /// True while active 3D game boost is holding responsive clocks, GPO=0, and GFXOFF off.
     pub fn gfx_boost_active(&self) -> bool {
-        self.gfx_boost_active
+        self.gfx_boost_profile.is_some()
     }
 
     fn effective_app_plan(&self) -> u8 {
@@ -494,9 +487,7 @@ impl PowerManager {
             return Ok(());
         }
         self.profiles.app_override = target;
-        if !self.balanced_boost_eligible() {
-            self.drop_gfx_boost(hw);
-        }
+        self.sync_game_clock(hw)?;
         if self.dpm_enabled && !matches!(self.dpm.level, PerfLevel::Manual | PerfLevel::PerfDeterminism) {
             let table = self.table()?;
             self.profiles.bump(hw, &mut self.mailbox, table, None)?;
@@ -533,20 +524,56 @@ impl PowerManager {
         self.sync_app_power(hw)
     }
 
-    pub fn drop_gfx_boost<H: Hardware + GpuMemory + ?Sized>(&mut self, hw: &mut H) {
+    /// A paced game can be idle between frames even when each frame is clock limited.
+    /// Request only a soft GFX minimum, leaving the maximum and other domains on Auto.
+    fn set_game_clock<H: Hardware + ?Sized>(&mut self, hw: &mut H, boost: bool) -> Result<()> {
+        if !self.dpm_enabled || self.dpm.level != PerfLevel::Auto || self.supported & features::DPM_GFXCLK == 0 {
+            return Ok(());
+        }
+        let gaming = self.effective_base_profile() == profiles::PROFILE_FULLSCREEN3D;
+        let gfx = &mut self.dpm.pstates[ClockDomain::Gfx as usize];
+        if gfx.peak <= gfx.min {
+            return Ok(());
+        }
+        let target = if !boost {
+            gfx.min
+        } else if gaming {
+            gfx.peak
+        } else if self.info.base_clock_ac == 0 {
+            // Without a board base clock, keep Balanced below the game clock.
+            (gfx.peak * 4 / 5).max(gfx.min)
+        } else {
+            gfx.standard.clamp(gfx.min, gfx.peak)
+        };
+        if gfx.curr_min != target {
+            // Zero gives control of the minimum back to PMFW, as in PerfLevel::Auto.
+            let mhz = if target == gfx.min { 0 } else { target };
+            self.mailbox.set_soft_freq(hw, smu13::PPCLK_GFXCLK, mhz, false)?;
+            gfx.curr_min = target;
+        }
+        Ok(())
+    }
+
+    fn sync_game_clock<H: Hardware + GpuMemory + ?Sized>(&mut self, hw: &mut H) -> Result<()> {
+        if !self.balanced_boost_eligible() {
+            self.drop_gfx_boost(hw)?;
+        } else if self.gfx_boost_active() {
+            self.set_game_clock(hw, true)?;
+        }
+        Ok(())
+    }
+
+    pub fn drop_gfx_boost<H: Hardware + GpuMemory + ?Sized>(&mut self, hw: &mut H) -> Result<()> {
         self.gfx_boost_wanted = false;
         self.gfx_boost_burst = 0;
         if let Some(profile) = self.gfx_boost_profile {
-            if let Ok(table) = self.table() {
-                if self.profiles.clear_game_boost(hw, &mut self.mailbox, table, profile).is_ok() {
-                    self.gfx_boost_profile = None;
-                    self.gfx_boost_active = false;
-                }
-            }
-        } else {
-            self.gfx_boost_active = false;
+            // Retain the workload reference until the firmware accepts the release.
+            self.set_game_clock(hw, false)?;
+            let table = self.table()?;
+            self.profiles.clear_game_boost(hw, &mut self.mailbox, table, profile)?;
+            self.gfx_boost_profile = None;
         }
-        if !self.gfx_boost_active && self.gfx_boost_gpo_off {
+        if self.gfx_boost_gpo_off {
             self.gfx_boost_gpo_off = false;
             if self.dpm_enabled
                 && self.dpm.level == PerfLevel::Auto
@@ -555,88 +582,73 @@ impl PowerManager {
                 let _ = self.mailbox.send(hw, smu13::PPSMC_MSG_SET_GPO_ALLOW, 1);
             }
         }
+        Ok(())
     }
 
-    /// Lock-held, zero-SMU-IO hot-path tracker for non-compositor 3D/compute frames.
-    /// Returns true when `power_work` should wake immediately to engage 3D game boost.
+    /// Count non-compositor submissions without firmware I/O on the submit path.
+    /// Only sustained activity renews the boost. Occasional redraws after a game
+    /// exits must allow the clock floor and GFXOFF hold to expire.
     pub fn note_gfx_activity(&mut self, now_ms: u64) -> bool {
         if !self.balanced_boost_eligible() {
             return false;
         }
-        self.gfx_boost_last_ms = now_ms;
-        if self.gfx_boost_active || self.gfx_boost_wanted {
-            return false;
-        }
-        if now_ms.saturating_sub(self.gfx_boost_window_ms) > Self::GFX_BOOST_WINDOW_MS {
+        if self.gfx_boost_burst == 0 || now_ms.saturating_sub(self.gfx_boost_window_ms) > Self::GFX_BOOST_WINDOW_MS {
             self.gfx_boost_window_ms = now_ms;
             self.gfx_boost_burst = 1;
         } else {
             self.gfx_boost_burst = self.gfx_boost_burst.saturating_add(1);
         }
-        if self.gfx_boost_burst >= Self::GFX_BOOST_MIN_SUBMITS {
-            self.gfx_boost_wanted = true;
-            return true;
+        if self.gfx_boost_burst < Self::GFX_BOOST_MIN_SUBMITS {
+            return false;
         }
-        false
+        self.gfx_boost_last_ms = now_ms;
+        if self.gfx_boost_active() || self.gfx_boost_wanted {
+            return false;
+        }
+        self.gfx_boost_wanted = true;
+        true
     }
 
-    /// True when `service_gfx_boost` needs to send an SMU workload-mask transition now.
     pub fn gfx_boost_transition_due(&self, now_ms: u64) -> bool {
-        if !self.balanced_boost_eligible() {
-            return self.gfx_boost_active;
-        }
-        if self.gfx_boost_wanted && !self.gfx_boost_active {
-            return true;
-        }
-        self.gfx_boost_active && now_ms.saturating_sub(self.gfx_boost_last_ms) >= Self::GFX_BOOST_IDLE_MS
+        self.gfx_boost_pending_delay_ms(now_ms) == Some(0)
     }
 
     /// Pending delay in ms until the next dynamic game-boost transition, if any.
     pub fn gfx_boost_pending_delay_ms(&self, now_ms: u64) -> Option<u64> {
-        if !self.balanced_boost_eligible() {
-            return self.gfx_boost_active.then_some(0);
-        }
-        if self.gfx_boost_wanted && !self.gfx_boost_active {
+        if self.gfx_boost_wanted || (self.gfx_boost_active() && !self.balanced_boost_eligible()) {
             return Some(0);
         }
-        if self.gfx_boost_active {
-            return Some(Self::GFX_BOOST_IDLE_MS.saturating_sub(now_ms.saturating_sub(self.gfx_boost_last_ms)));
-        }
-        None
+        self.gfx_boost_active()
+            .then(|| Self::GFX_BOOST_IDLE_MS.saturating_sub(now_ms.saturating_sub(self.gfx_boost_last_ms)))
     }
 
-    /// Runs on `power_work`: promotes Balanced/Gaming bursts to responsive 3D activity-monitor
-    /// tuning (and disables GPO throttling) and drops back after `GFX_BOOST_IDLE_MS` idle.
+    /// Run firmware transitions on power_work, including a delayed retry if the
+    /// firmware is busy when the clock floor should be released.
     pub fn service_gfx_boost<H: Hardware + GpuMemory + ?Sized>(&mut self, hw: &mut H, now_ms: u64) -> Option<u64> {
-        if !self.balanced_boost_eligible() {
-            self.drop_gfx_boost(hw);
-            return None;
-        }
-        if self.gfx_boost_wanted && !self.gfx_boost_active {
-            self.gfx_boost_wanted = false;
-            if let Ok(table) = self.table() {
-                if let Ok(profile) = self.profiles.set_game_boost(hw, &mut self.mailbox, table) {
-                    self.gfx_boost_profile = Some(profile);
-                    self.gfx_boost_active = true;
-                    if self.supported & features::DPM_GFX_POWER_OPTIMIZER != 0
-                        && !self.gfx_boost_gpo_off
-                        && self.mailbox.send(hw, smu13::PPSMC_MSG_SET_GPO_ALLOW, 0).is_ok()
-                    {
-                        self.gfx_boost_gpo_off = true;
-                    }
-                }
-            }
-        }
-        if !self.gfx_boost_active {
+        if !self.gfx_boost_active() && !self.gfx_boost_wanted {
             return None;
         }
         let elapsed = now_ms.saturating_sub(self.gfx_boost_last_ms);
-        if elapsed >= Self::GFX_BOOST_IDLE_MS {
-            self.drop_gfx_boost(hw);
-            None
-        } else {
-            Some(Self::GFX_BOOST_IDLE_MS - elapsed)
+        if !self.balanced_boost_eligible() || elapsed >= Self::GFX_BOOST_IDLE_MS {
+            return self.drop_gfx_boost(hw).err().map(|_| Self::GFX_BOOST_WINDOW_MS);
         }
+        if self.gfx_boost_wanted {
+            self.gfx_boost_wanted = false;
+            let table = self.table().ok()?;
+            let profile = self.profiles.set_game_boost(hw, &mut self.mailbox, table).ok()?;
+            self.gfx_boost_profile = Some(profile);
+            if self.supported & features::DPM_GFX_POWER_OPTIMIZER != 0
+                && !self.gfx_boost_gpo_off
+                && self.mailbox.send(hw, smu13::PPSMC_MSG_SET_GPO_ALLOW, 0).is_ok()
+            {
+                self.gfx_boost_gpo_off = true;
+            }
+        }
+        let remaining = Self::GFX_BOOST_IDLE_MS - elapsed;
+        if self.set_game_clock(hw, true) == Err(Error::Busy) {
+            return Some(remaining.min(Self::GFX_BOOST_WINDOW_MS));
+        }
+        Some(remaining)
     }
 
     /// smu_get_vbios_bootup_values and the smc_dpm_info BoardTable that
@@ -826,6 +838,9 @@ impl PowerManager {
         if force || self.dpm.level != level {
             self.dpm.set_performance_level(hw, &mut self.mailbox, self.supported, level)?;
             self.dpm.level = level;
+            if level == PerfLevel::Auto && self.gfx_boost_active() {
+                self.set_game_clock(hw, true)?;
+            }
         }
 
         if !matches!(self.dpm.level, PerfLevel::Manual | PerfLevel::PerfDeterminism) {
@@ -951,6 +966,9 @@ impl PowerManager {
             return Err(Error::NotSupported);
         }
 
+        if requested != PerfLevel::Auto {
+            self.drop_gfx_boost(hw)?;
+        }
         let mut level = requested;
         let was_auto = self.dpm.level == PerfLevel::Auto;
         let in_umd = self.dpm.level.is_umd_pstate();
@@ -1160,27 +1178,17 @@ impl PowerManager {
         match attr {
             PowerSysfsAttr::ForcePerfLevel => {
                 let level = PerfLevel::parse(input)?;
-                if level != PerfLevel::Auto {
-                    self.drop_gfx_boost(hw);
-                }
-                self.force_performance_level(hw, level).map_err(|_| Error::InvalidArgument)?;
-                if !self.balanced_boost_eligible() {
-                    self.drop_gfx_boost(hw);
-                }
-                Ok(())
+                self.force_performance_level(hw, level).map_err(|_| Error::InvalidArgument)
             }
             PowerSysfsAttr::PowerProfileMode => {
                 let (profile, count) = parse_profile_write(input, &mut params[..63])?;
                 if !matches!(profile, profiles::PROFILE_BOOTUP_DEFAULT | profiles::PROFILE_FULLSCREEN3D) {
-                    self.drop_gfx_boost(hw);
+                    self.drop_gfx_boost(hw)?;
                 }
                 self.profiles
                     .set_user_profile(hw, &mut self.mailbox, table, profile, &params[..count])
                     .map_err(|_| Error::InvalidArgument)?;
-                if !self.balanced_boost_eligible() {
-                    self.drop_gfx_boost(hw);
-                }
-                Ok(())
+                self.sync_game_clock(hw)
             }
             PowerSysfsAttr::OdClkVoltage => {
                 if !self.od_enabled {

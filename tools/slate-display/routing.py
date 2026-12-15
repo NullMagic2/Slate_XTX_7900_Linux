@@ -356,36 +356,33 @@ def launcher_executable(source):
 
 
 def save_assignments(rows, sources):
-    try:
-        config_dir = Path(GLib.get_user_config_dir()) / "slate-display"
-        config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        apps = {row["id"]: row["gpu"] for row in rows if row["gpu"] and row["gpu"] != "?"}
-        app_power = {row["id"]: row["power"] for row in rows if row.get("power")}
-        executables = {}
-        executable_power = {}
-        for row in rows:
-            has_gpu = bool(row["gpu"] and row["gpu"] != "?")
-            has_power = bool(row.get("power"))
-            if (has_gpu or has_power) and row["id"] in sources:
-                exe = launcher_executable(sources[row["id"]])
-                if exe:
-                    if has_gpu:
-                        executables[exe] = row["gpu"]
-                        executables[Path(exe).name] = row["gpu"]
-                    if has_power:
-                        executable_power[exe] = row["power"]
-                        executable_power[Path(exe).name] = row["power"]
-        dest = config_dir / "gpu-assignments.json"
-        tmp = dest.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({
-            "apps": apps,
-            "app_power": app_power,
-            "executables": executables,
-            "executable_power": executable_power,
-        }, indent=2) + "\n")
-        os.replace(tmp, dest)
-    except OSError:
-        pass
+    config_dir = Path(GLib.get_user_config_dir()) / "slate-display"
+    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    apps = {row["id"]: row["gpu"] for row in rows if row["gpu"] and row["gpu"] != "?"}
+    app_power = {row["id"]: row["power"] for row in rows if row.get("power")}
+    executables = {}
+    executable_power = {}
+    for row in rows:
+        has_gpu = bool(row["gpu"] and row["gpu"] != "?")
+        has_power = bool(row.get("power"))
+        if (has_gpu or has_power) and row["id"] in sources:
+            exe = launcher_executable(sources[row["id"]])
+            if exe:
+                if has_gpu:
+                    executables[exe] = row["gpu"]
+                    executables[Path(exe).name] = row["gpu"]
+                if has_power:
+                    executable_power[exe] = row["power"]
+                    executable_power[Path(exe).name] = row["power"]
+    dest = config_dir / "gpu-assignments.json"
+    tmp = dest.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({
+        "apps": apps,
+        "app_power": app_power,
+        "executables": executables,
+        "executable_power": executable_power,
+    }, indent=2) + "\n")
+    os.replace(tmp, dest)
 
 
 def request(req):
@@ -395,8 +392,18 @@ def request(req):
     sources = {}
     changed = False
     launchers = list(applications())
+    selected = None
     if req.get("file"):
-        launchers = file_choices(Path(req["file"]), launchers)
+        choices = file_choices(Path(req["file"]), launchers)
+        selected = {key for key, _, _ in choices}
+        # Rebuild the routing index from every launcher, including assignments
+        # outside the file picker. Restrict only the selection and response.
+        if req["op"] == "route":
+            if req["app"] not in selected:
+                raise ValueError("Application unavailable. Reopen the list.")
+            launchers = [entry for entry in launchers if entry[0] not in selected] + choices
+        else:
+            launchers = choices
     active = running(launchers) if req.get("running") else set()
     for key, name, source in launchers:
         sources[key] = source
@@ -425,5 +432,7 @@ def request(req):
         raise ValueError("Application unavailable. Reopen the list.")
     if changed:
         save_assignments(rows, sources)
+        if selected is not None:
+            rows = [row for row in rows if row["id"] in selected]
     return dict(apps=sorted(rows, key=lambda a: (not (a["gpu"] or a["power"]), a["name"].casefold())),
                 gpus=[dict(id=g["id"], name=g["name"]) for g in targets])

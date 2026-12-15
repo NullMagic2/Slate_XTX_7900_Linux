@@ -122,6 +122,11 @@ impl App {
         }
         Ok(app)
     }
+    pub fn desktop_icon_theme(&mut self) -> Option<String> {
+        let name = self.bridge.request(json!({"op":"icon-theme"})).ok()?;
+        name.as_str().filter(|name| !name.is_empty()).map(str::to_owned)
+    }
+
     pub fn display(&self) -> Option<&Device> {
         self.displays.get(self.selected)
     }
@@ -311,24 +316,13 @@ impl App {
             None
         }
     }
-    fn route(&mut self, id: String, gpu: String, power: String, stay_open: bool) -> Result<(), Failure> {
+    fn route(&mut self, id: String, gpu: String, power: String) -> Result<(), Failure> {
         self.memory.list = self.bridge.request(json!({
             "op":"route", "app":id, "gpu":gpu, "power":power,
             "running": self.memory.filter == 1, "file": self.memory.file,
         }))?;
         let cleared = gpu.is_empty() && power.is_empty();
-        if stay_open {
-            if let Some(new_idx) = self.memory.list["apps"]
-                .as_array()
-                .and_then(|apps| apps.iter().position(|v| v["id"].as_str() == Some(&id)))
-            {
-                self.dialog = Dialog::Gpus(new_idx);
-            } else {
-                self.show(Dialog::Apps);
-            }
-        } else {
-            self.show(Dialog::Apps);
-        }
+        self.show(Dialog::Apps);
         self.note = if cleared {
             "Application assignment removed"
         } else {
@@ -358,7 +352,9 @@ impl App {
             }
             return true;
         }
-        let mut changed = false;
+        // Coordination can add a GPU choice while the picker is visible.
+        let mut changed = self.memory.poll_status()
+            && matches!(self.dialog, Dialog::Memory | Dialog::Gpus(_));
         if let Some(child) = self.power.pending.as_mut() {
             match child.try_wait() {
                 Ok(None) => {}
@@ -379,7 +375,7 @@ impl App {
         match child.try_wait() {
             Ok(None) => return changed,
             Ok(Some(status)) if status.success() => {
-                self.memory = crate::memory::Memory::read();
+                self.memory.pending = None;
                 self.show(Dialog::Main);
                 self.note = "Memory settings saved".into();
             }
@@ -402,7 +398,9 @@ impl App {
         use Action::*;
         match (self.dialog, a) {
             (Dialog::Main, Memory) => {
-                self.memory = crate::memory::Memory::read();
+                if !self.memory.loading() {
+                    self.memory = crate::memory::Memory::begin_read();
+                }
                 self.show(Dialog::Memory);
             }
             (Dialog::Main, Power) => {
@@ -462,36 +460,38 @@ impl App {
             (Dialog::Apps, Remove(i)) => {
                 let rows = self.memory.rows(self.dialog);
                 let id = &rows.get(i).ok_or("Application unavailable")?["id"];
-                self.route(id.as_str().ok_or("Application unavailable")?.to_owned(), String::new(), String::new(), false)?;
+                self.route(id.as_str().ok_or("Application unavailable")?.to_owned(), String::new(), String::new())?;
             }
             (Dialog::Apps, Choose(i)) => {
                 let rows = self.memory.rows(self.dialog);
                 let id = &rows.get(i).ok_or("Application unavailable")?["id"];
                 let index = self.memory.list["apps"].as_array().unwrap().iter()
                     .position(|v| &v["id"] == id).ok_or("Application unavailable")?;
+                let item = &self.memory.list["apps"][index];
+                let gpu = item["gpu"].as_str().unwrap_or_default();
+                self.memory.draft_gpu = if gpu == "?" { String::new() } else { gpu.to_owned() };
+                self.memory.draft_power = item["power"].as_str().unwrap_or_default().to_owned();
                 self.show(Dialog::Gpus(index));
             }
-            (Dialog::Gpus(index), Choose(i)) => {
+            (Dialog::Gpus(_), Choose(i)) => {
                 let rows = self.memory.rows(self.dialog);
-                let gpu = rows.get(i).ok_or("GPU unavailable")?["id"].as_str().unwrap_or_default().to_owned();
-                let item = &self.memory.list["apps"][index];
-                let id = item["id"].as_str().ok_or("Application unavailable")?.to_owned();
-                let power = item["power"].as_str().unwrap_or_default().to_owned();
-                self.route(id, gpu, power, true)?;
+                self.memory.draft_gpu = rows.get(i).ok_or("GPU unavailable")?["id"]
+                    .as_str().unwrap_or_default().to_owned();
             }
-            (Dialog::Gpus(index), AppPower(i)) => {
-                let power = crate::memory::APP_POWER_PLANS
-                    .get(i)
-                    .ok_or("Power profile unavailable")?
-                    .0
-                    .to_owned();
-                let item = &self.memory.list["apps"][index];
-                let id = item["id"].as_str().ok_or("Application unavailable")?.to_owned();
-                let gpu = item["gpu"].as_str().unwrap_or_default().to_owned();
-                let gpu = if gpu == "?" { String::new() } else { gpu };
-                self.route(id, gpu, power, true)?;
+            (Dialog::Gpus(_), AppPower(i)) => {
+                self.memory.draft_power = crate::memory::APP_POWER_PLANS
+                    .get(i).ok_or("Power profile unavailable")?.0.to_owned();
             }
-            (Dialog::Gpus(_), Commit | Cancel) => self.show(Dialog::Apps),
+            (Dialog::Gpus(_), Reset) => {
+                self.memory.draft_gpu.clear();
+                self.memory.draft_power.clear();
+            }
+            (Dialog::Gpus(index), Apply | Commit) => {
+                let id = self.memory.list["apps"][index]["id"].as_str()
+                    .ok_or("Application unavailable")?.to_owned();
+                self.route(id, self.memory.draft_gpu.clone(), self.memory.draft_power.clone())?;
+            }
+            (Dialog::Gpus(_), Cancel) => self.show(Dialog::Apps),
             (Dialog::Apps, Cancel) => self.show(Dialog::Memory),
             (Dialog::Main, Project) | (Dialog::Project, Detect) => self.project_menu()?,
             (Dialog::Project, Choose(i)) if self.layout.available(i) => {

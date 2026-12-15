@@ -327,6 +327,12 @@ class Backend:
 
     def request(self, req):
         op = req["op"]
+        if op == "icon-theme":
+            source = Gio.SettingsSchemaSource.get_default()
+            schema = source and source.lookup("org.gnome.desktop.interface", True)
+            if schema and schema.has_key("icon-theme"):
+                return Gio.Settings.new_full(schema, None, None).get_string("icon-theme")
+            return ""
         if op in ("apps", "route"):
             import routing
             return routing.request(req)

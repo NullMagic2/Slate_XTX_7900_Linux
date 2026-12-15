@@ -98,6 +98,7 @@ SLATE_RUST_EXPORT int slate_xtx_rust_runtime_idle(u64 cookie);
 SLATE_RUST_EXPORT int slate_xtx_rust_runtime_suspend(u64 cookie);
 SLATE_RUST_EXPORT int slate_xtx_rust_runtime_resume(u64 cookie);
 SLATE_RUST_EXPORT s64 slate_xtx_rust_power_report(u8 *buffer, u64 capacity);
+SLATE_RUST_EXPORT int slate_xtx_rust_gem_tiling(u64 cookie, u64 id, u64 *tiling);
 SLATE_RUST_EXPORT int slate_xtx_rust_gem_pin_scanout(u64 cookie, u64 id, u64 *vram_offset);
 SLATE_RUST_EXPORT void slate_xtx_rust_gem_unpin_scanout(u64 cookie, u64 id);
 SLATE_RUST_EXPORT void slate_xtx_rust_gem_sync_export(u64 cookie, u64 id);
@@ -338,6 +339,7 @@ struct drm_gem_object *slate_xtx_gem_prime_import(struct drm_device *drm, struct
 struct drm_gem_object *slate_xtx_gem_import_sg_table(struct drm_device *drm, struct dma_buf_attachment *attach, struct sg_table *sgt);
 
 /* Scanout pinning for the display bridge (M10), in memory_bridge.c; not part of the Rust ABI. */
+int slate_xtx_scanout_tiling(struct drm_gem_object *object, u64 *tiling);
 int slate_xtx_scanout_pin(struct drm_gem_object *object, u64 *vram_offset);
 void slate_xtx_scanout_unpin(struct drm_gem_object *object);
 /* A dumb buffer maps through the VRAM BAR for the fbdev console (memory_bridge.c, M10). */

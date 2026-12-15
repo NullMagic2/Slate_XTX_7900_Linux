@@ -20,6 +20,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
@@ -1271,8 +1272,62 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     drm_atomic_helper_cleanup_planes(drm, state);
 }
 
+/* Resolve implicit tiling before DRM registers the framebuffer. This keeps
+ * GETFB2, DC programming and the atomic layout-change check in agreement. */
+static struct drm_framebuffer *slate_dm_fb_create(struct drm_device *drm, struct drm_file *file,
+#ifdef SLATE_XTX_HAVE_FB_CREATE_INFO
+                                                  const struct drm_format_info *info,
+#endif
+                                                  const struct drm_mode_fb_cmd2 *cmd)
+{
+    struct drm_mode_fb_cmd2 layout;
+    struct drm_gem_object *object = NULL;
+    struct drm_framebuffer *fb;
+    u64 tiling;
+    int error;
+
+    if (!(cmd->flags & DRM_MODE_FB_MODIFIERS)) {
+        struct slate_dm *dm = slate_dm_of(drm);
+
+        if (!dm)
+            return ERR_PTR(-ENODEV);
+        object = drm_gem_object_lookup(file, cmd->handles[0]);
+        if (!object)
+            return ERR_PTR(-ENOENT);
+        error = slate_xtx_scanout_tiling(object, &tiling);
+        if (error) {
+            drm_gem_object_put(object);
+            return ERR_PTR(error);
+        }
+
+        layout = *cmd;
+        layout.modifier[0] = slate_dm_legacy_modifier(dm, tiling);
+        if (layout.modifier[0] == DRM_FORMAT_MOD_INVALID) {
+            drm_gem_object_put(object);
+            return ERR_PTR(-EINVAL);
+        }
+        layout.flags |= DRM_MODE_FB_MODIFIERS;
+        cmd = &layout;
+    }
+
+#ifdef SLATE_XTX_HAVE_FB_CREATE_INFO
+    fb = drm_gem_fb_create(drm, file, info, cmd);
+#else
+    fb = drm_gem_fb_create(drm, file, cmd);
+#endif
+    if (object) {
+        /* A concurrent close and handle reuse must not mix two BOs' layouts. */
+        if (!IS_ERR(fb) && drm_gem_fb_get_obj(fb, 0) != object) {
+            drm_framebuffer_put(fb);
+            fb = ERR_PTR(-ENOENT);
+        }
+        drm_gem_object_put(object);
+    }
+    return fb;
+}
+
 static const struct drm_mode_config_funcs slate_dm_mode_funcs = {
-    .fb_create = drm_gem_fb_create,
+    .fb_create = slate_dm_fb_create,
     .atomic_check = slate_dm_atomic_check,
     .atomic_commit = drm_atomic_helper_commit,
     .atomic_state_alloc = slate_dm_atomic_state_alloc,

@@ -1,0 +1,12 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_SLATE_route",
+    "type": "GLOBAL",
+    "library_path": "libVkLayer_SLATE_route.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "Slate coordinated graphics selection",
+    "disable_environment": {"SLATE_DISABLE_ROUTING": "1"}
+  }
+}

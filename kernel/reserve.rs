@@ -495,6 +495,21 @@ pub fn lend_array(index: usize, use_: ReserveUse, count: u64) -> Result<Reserved
     Ok(array)
 }
 
+/// Snapshot GEM tiling for legacy KMS clients before framebuffer registration.
+pub fn scanout_tiling(cookie: u64, raw: u64, tiling: &mut u64) -> i32 {
+    let (Some(index), Some(id)) = (index_of(cookie), BoId::from_raw(raw)) else {
+        return Error::NoDevice.to_errno();
+    };
+    match with_memory(index, |state| state.manager.metadata(id).map(|(flags, _)| flags)) {
+        Some(Ok(flags)) => {
+            *tiling = flags;
+            0
+        }
+        Some(Err(error)) => error.to_errno(),
+        None => Error::NoDevice.to_errno(),
+    }
+}
+
 /// Pins a buffer for scanout in the kernel floor's window (display, M10); writes its
 /// VRAM byte offset.
 pub fn pin_scanout(cookie: u64, raw: u64, offset: &mut u64) -> i32 {

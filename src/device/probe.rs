@@ -2541,7 +2541,7 @@ pub fn suspend_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice)
     if device.smu.manager.gfx_boost_active() || device.gfx_boost_gfxoff_held {
         let mut boost_held = device.gfx_boost_gfxoff_held;
         let _ = with_power(bridge, device, |hw, power, gfxoff| {
-            power.drop_gfx_boost(hw);
+            let _ = power.drop_gfx_boost(hw);
             sync_gfx_boost_gfxoff(hw, power, gfxoff, &mut boost_held);
         });
         device.gfx_boost_gfxoff_held = boost_held;

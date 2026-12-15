@@ -98,6 +98,7 @@ required|DRM_RENDER_ALLOW|include/drm/drm_ioctl.h|DRM_RENDER_ALLOW
 required|drmm_mode_config_init|include/drm/drm_mode_config.h|int (__must_check )?drmm_mode_config_init\(
 required|drm_atomic_helper_commit|include/drm/drm_atomic_helper.h|int drm_atomic_helper_commit\(
 required|drm_atomic_helper_shutdown|include/drm/drm_atomic_helper.h|void drm_atomic_helper_shutdown\(
+optional|SLATE_XTX_HAVE_FB_CREATE_INFO|include/drm/drm_gem_framebuffer_helper.h|drm_gem_fb_create\([^;]*const struct drm_format_info \*
 required|drm_gem_fb_create|include/drm/drm_gem_framebuffer_helper.h|drm_gem_fb_create\(
 required|dma_fence_init|include/linux/dma-fence.h|void dma_fence_init\(
 required|dma_fence_begin_signalling|include/linux/dma-fence.h|bool dma_fence_begin_signalling\(

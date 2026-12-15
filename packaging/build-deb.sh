@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-26"
+deb_version="$version~$target-31"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -62,7 +62,11 @@ install -D -m 0755 packaging/boot/activate "$root/usr/lib/$name/activate"
 install -D -m 0755 packaging/boot/detect "$root/usr/lib/$name/detect"
 install -D -m 0755 packaging/boot/kfd-view "$root/usr/lib/$name/kfd-view"
 install -D -m 0644 packaging/boot/72-slate-xtx-desktop.rules "$root/usr/lib/udev/rules.d/72-slate-xtx-desktop.rules"
+bash tools/slate-routing/build.sh "$root"
+mkdir -p "$root/usr/share/drirc.d"
+ln -s /run/slate-xtx-route/99-slate.conf "$root/usr/share/drirc.d/99-slate.conf"
 units="$root/usr/lib/systemd/system"
+install -D -m 0644 packaging/boot/slate-xtx-route.service "$units/slate-xtx-route.service"
 install -D -m 0755 packaging/boot/save-gpu-dump "$root/usr/lib/$name/save-gpu-dump"
 install -D -m 0644 packaging/boot/73-slate-xtx-dump.rules "$root/usr/lib/udev/rules.d/73-slate-xtx-dump.rules"
 install -D -m 0644 packaging/boot/slate-xtx-dump@.service "$units/slate-xtx-dump@.service"
@@ -70,6 +74,7 @@ install -D -m 0644 packaging/boot/slate-xtx.service "$units/slate-xtx.service"
 install -D -m 0644 packaging/boot/slate-xtx-kfd.service "$units/slate-xtx-kfd.service"
 mkdir -p "$units/multi-user.target.wants"
 ln -s ../slate-xtx.service "$units/multi-user.target.wants/slate-xtx.service"
+ln -s ../slate-xtx-route.service "$units/multi-user.target.wants/slate-xtx-route.service"
 doc="$root/usr/share/doc/$name"
 mkdir -p "$doc"
 sed "s/@TARGET@/$label/g" packaging/debian/README.Debian > "$doc/README.Debian"
@@ -78,6 +83,13 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Route new Mesa and Vulkan applications to integrated graphics under VRAM pressure.' \
+        'Use native HexTk GPU slider drawing and refresh the preview once per frame.' \
+        'Restore application GPU assignments, search and combined GPU and power changes.' \
+        'Adapt Slate Display pages to the window and round unmaximized corners.' \
+        'Recover the GFX11 scanout layout from GEM metadata for legacy Xorg framebuffers.' \
+        'Use board-specific GFX clock floors during sustained frame-paced play.' \
+        'Use the Slate Display launcher icon for X11 and Wayland windows.' \
         'Route games using available VRAM and their measured or specified memory needs.' \
         'Fill the Slate Display Memory page with compact rows and use the caption-free HexTk switch.' \
         'Roll back failed GPU page-table updates and retain the backing if rollback fails.' \

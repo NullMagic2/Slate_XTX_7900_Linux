@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -152,6 +153,27 @@ class TestRouting(unittest.TestCase):
         self.assertFalse(routing.running(self.apps, proc))
 
 
+
+    def test_file_assignment_preserves_other_gpu_and_power_settings(self):
+        routing.request(dict(op="route", app=APP, gpu=self.targets[0]["id"], power="gaming"))
+        custom = self.root / "custom.desktop"
+        custom.write_bytes(DATA.replace(b"/usr/bin/true", b"/usr/bin/false"))
+        key = routing.request(dict(op="apps", file=str(custom)))["apps"][0]["id"]
+        req = dict(op="route", file=str(custom), app=key, gpu=self.targets[1]["id"])
+        self.assertEqual([row["id"] for row in routing.request(req)["apps"]], [key])
+        index = self.root / "config/slate-display/gpu-assignments.json"
+        saved = json.loads(index.read_text())
+        self.assertEqual(saved["apps"], {APP: self.targets[0]["id"], key: self.targets[1]["id"]})
+        self.assertEqual(saved["app_power"], {APP: "gaming"})
+        self.assertEqual(saved["executables"][Path("/usr/bin/true").resolve().name], self.targets[0]["id"])
+        req["gpu"] = ""
+        routing.request(req)
+        self.assertEqual(json.loads(index.read_text())["apps"], {APP: self.targets[0]["id"]})
+
+    def test_index_write_failure_is_reported(self):
+        (self.root / "config").touch()
+        with self.assertRaises(OSError):
+            self.select(0)
 
     def test_file_executable(self):
         exe = self.root / 'Test "app" 100% $ok'

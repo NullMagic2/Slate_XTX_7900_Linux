@@ -29,6 +29,29 @@ use std::{
 };
 
 const CSS_PRIORITY: u32 = 600;
+const APP_ID: &str = "io.github.NullMagic2.SlateDisplay";
+
+// Use the launcher artwork even when running directly from the build directory.
+// Keep the X11 icon property small and provide a dedicated size for HexTk's title bar.
+fn set_window_icon(window: &Window, runtime: &ApplicationRuntime) -> Result<(), Failure> {
+    use hex_toolkit::{icon_theme::IconLookupFlags, image::ImagePixels, png::PngDecodeOptions};
+
+    let theme = runtime.window_environment().icon_theme();
+    if !theme.has_icon(APP_ID) {
+        let pixels = ImagePixels::from_png(
+            include_bytes!("../assets/slate-display.png"),
+            PngDecodeOptions::pixbuf(),
+        )?;
+        theme.add_builtin_icon(APP_ID, pixels.dimensions().width(), pixels.into())?;
+    }
+    let flags = IconLookupFlags { force_size: true, ..Default::default() };
+    let icons = [20, 16, 32, 48]
+        .into_iter()
+        .map(|size| theme.load_icon(APP_ID, size, flags))
+        .collect::<Result<Vec<_>, _>>()?;
+    runtime.context().wait_future(window.set_icon_list(&icons), std::time::Duration::from_secs(1))??;
+    Ok(())
+}
 
 fn hex(c: Color) -> String {
     format!("#{:06x}", c & 0x00ff_ffff)
@@ -239,6 +262,10 @@ scale {{
     min-height: 24px;
     padding: 4px 0;
 }}
+scale.compact {{
+    min-height: 20px;
+    padding: 0;
+}}
 scale trough {{
     background-color: {track};
     border-radius: 999px;
@@ -409,15 +436,22 @@ fn inner_card_hbox(spacing: i16) -> (ButtonBox, WidgetBox) {
     (outer, inner)
 }
 
-fn scrolled_list(min_h: i32) -> (ScrolledWindow, ListBox) {
+// Let the viewport set the minimum size, independently of the current
+// contents. Headers and action bars stay outside the scrolling area.
+fn content_view(min_h: i32, vertical: ScrolledWindowPolicy) -> ScrolledWindow {
     let sw = ScrolledWindow::new().expect("scrolled window");
     let _ = sw.set_policies(ScrolledWindowPolicies {
         horizontal: ScrolledWindowPolicy::Never,
-        vertical: ScrolledWindowPolicy::Automatic,
+        vertical,
     });
     let _ = sw.set_min_content_height(min_h);
     set_hexpand(&sw.widget(), true);
     set_vexpand(&sw.widget(), true);
+    sw
+}
+
+fn scrolled_list() -> (ScrolledWindow, ListBox) {
+    let sw = content_view(72, ScrolledWindowPolicy::Automatic);
     let lb = ListBox::new();
     let _ = lb.set_selection_mode(ListSelectionMode::None);
     let _ = lb.set_activate_on_single_click(false);
@@ -467,6 +501,8 @@ struct MainWidgets {
     preview_heading: Label,
     compare_btn: ToggleButton,
     preview_img: Image,
+    preview_slot: ScrolledWindow,
+    right_card: WidgetBox,
     split_row: WidgetBox,
     split_current_lbl: Label,
     split_scale: Scale,
@@ -514,10 +550,29 @@ struct MemoryWidgets {
     apply_btn: Button,
 }
 
+const APP_ROW_GAP: i16 = 4;
+
+// The scene has a 2:1 aspect ratio. Reserve 31 logical pixels for the
+// calibration ramp and bound the work done per frame while dragging sliders.
+fn preview_width(width: i32, height: i32) -> i32 {
+    width.min((height - 31) * 2).clamp(96, 908) & !1
+}
+
+fn app_page_capacity(height: i32, row_height: i32) -> usize {
+    let gap = i32::from(APP_ROW_GAP);
+    ((height + gap) / (row_height.max(1) + gap)).clamp(1, 64) as usize
+}
+
 struct AppsWidgets {
     filter_btns: Vec<ToggleButton>,
     search_entry: Entry,
-    list_box: ListBox,
+    list_box: WidgetBox,
+    list_view: ScrolledWindow,
+    row_height: Cell<i32>,
+    page_size: Cell<usize>,
+    previous: Button,
+    next: Button,
+    range: Label,
     status_lbl: Label,
 }
 
@@ -537,10 +592,12 @@ enum SubViewState {
 
 struct Controller {
     app: RefCell<App>,
-    scene: Vec<u32>,
+    scene: RefCell<Vec<u32>>,
+    scene_width: Cell<i32>,
     css: CssProvider,
     last_light: Cell<bool>,
     syncing: Cell<bool>,
+    preview_pending: Cell<bool>,
     color_dirty: Cell<bool>,
     last_color_edit: RefCell<Option<Instant>>,
     root: ButtonBox,
@@ -583,10 +640,12 @@ impl Controller {
         let last_light = Cell::new(app.ui.light);
         let ctrl = Rc::new(Self {
             app: RefCell::new(app),
-            scene,
+            scene: RefCell::new(scene),
+            scene_width: Cell::new(454),
             css,
             last_light,
             syncing: Cell::new(false),
+            preview_pending: Cell::new(false),
             color_dirty: Cell::new(false),
             last_color_edit: RefCell::new(None),
             root,
@@ -651,9 +710,52 @@ impl Controller {
         set_class(self.main.status_lbl.widget(), "note", !is_warn && !text.is_empty());
     }
 
+    // Coalesce a burst of pointer events into one preview at the next frame.
+    // The numeric feedback and slider itself still update on each change.
+    fn queue_preview(self: &Rc<Self>) {
+        if self.preview_pending.replace(true) {
+            return;
+        }
+        let controller = Rc::downgrade(self);
+        let result = self.main.preview_img.widget().add_tick_callback(move |_| {
+            if let Some(ctrl) = controller.upgrade() {
+                ctrl.preview_pending.set(false);
+                if ctrl.app.borrow().dialog == Dialog::Main {
+                    ctrl.sync_preview();
+                }
+            }
+            false
+        });
+        if result.is_err() {
+            self.preview_pending.set(false);
+            self.sync_preview();
+        }
+    }
+
+    fn resize_main(&self) {
+        let compact = self.root.widget().allocation().height < 600;
+        let spacing = if compact { 6 } else { 14 };
+        if self.main_root.spacing() != spacing {
+            let _ = self.main_root.set_spacing(spacing);
+            let _ = self.main.right_card.set_spacing(if compact { 2 } else { 8 });
+            for scale in &self.main.scales {
+                set_class(&scale.widget(), "compact", compact);
+            }
+        }
+        let slot = self.main.preview_slot.widget().allocation();
+        if slot.width < 100 || slot.height < 80 {
+            return;
+        }
+        let width = preview_width(slot.width, slot.height);
+        if self.scene_width.replace(width) != width {
+            *self.scene.borrow_mut() = landscape::draw(width, width / 2);
+            self.sync_preview();
+        }
+    }
+
     fn sync_preview(&self) {
         let app = self.app.borrow();
-        let surf = surfaces::preview_surface(&self.scene, &app);
+        let surf = surfaces::preview_surface(&self.scene.borrow(), self.scene_width.get(), &app);
         let _ = self.main.preview_img.set_from_surface(surf, RgbProfile::Srgb);
     }
 
@@ -680,6 +782,9 @@ impl Controller {
             self.sync_sub(dialog);
             let _ = self.sub_host.widget().set_visible(true);
         }
+        // Invalidate both the removed and newly exposed page, even if the
+        // pointer stays on the button and no further input arrives.
+        let _ = self.root.widget().queue_draw();
     }
 
     fn sync_main(&self) {
@@ -766,6 +871,7 @@ impl Controller {
         }
 
         let _ = self.main.memory_btn.set_label(t("Memory"));
+        let _ = self.main.memory_btn.widget().set_tooltip_text(Some(&format!("{} (Ctrl+M)", t("Memory"))));
         let _ = self.main.power_btn.set_label(t("Power"));
         let _ = self.main.reset_btn.set_label(t("Reset to defaults"));
         let _ = self.main.apply_btn.set_label(t("Apply changes"));
@@ -777,7 +883,7 @@ impl Controller {
         set_class(self.main.status_lbl.widget(), "warning", is_warn);
         set_class(self.main.status_lbl.widget(), "note", !is_warn && !text.is_empty());
 
-        let surf = surfaces::preview_surface(&self.scene, &app);
+        let surf = surfaces::preview_surface(&self.scene.borrow(), self.scene_width.get(), &app);
         let _ = self.main.preview_img.set_from_surface(surf, RgbProfile::Srgb);
 
         self.syncing.set(false);
@@ -889,7 +995,9 @@ impl Controller {
             let busy = m.pending.is_some();
             let _ = w.shared_switch.set_active(m.shared);
             let _ = w.shared_switch.widget().set_sensitive(m.available && !busy);
-            let detail = if !m.supported {
+            let detail = if m.loading() {
+                "…".to_string()
+            } else if !m.supported {
                 t("Memory controls unavailable").to_string()
             } else if !m.available {
                 t("Integrated GPU unavailable. Check the BIOS setting.").to_string()
@@ -907,7 +1015,8 @@ impl Controller {
                 t("Reserved on external GPU only").to_string()
             };
             let _ = w.detail_lbl.set_text(&detail);
-            let _ = w.reserve_val_lbl.set_text(&format_reserve_gb(m.steps));
+            let reserve = if m.supported { format_reserve_gb(m.steps) } else { "—".into() };
+            let _ = w.reserve_val_lbl.set_text(&reserve);
             let _ = w.reserve_scale.set_value(m.steps as f64);
             let _ = w.reserve_scale.widget().set_sensitive(m.supported && !busy);
             let _ = w.apps_btn.widget().set_sensitive(!busy);
@@ -926,10 +1035,50 @@ impl Controller {
         self.syncing.set(false);
     }
 
+    fn apps_page_size(&self) -> usize {
+        let state = self.sub_state.borrow();
+        let SubViewState::Apps(w) = &*state else { return 1 };
+        let height = w.list_view.widget().allocation().height;
+        if height <= 1 {
+            return w.page_size.get();
+        }
+        app_page_capacity(height, w.row_height.get())
+    }
+
+    fn turn_apps_page(self: &Rc<Self>, forward: bool) {
+        let enabled = match &*self.sub_state.borrow() {
+            SubViewState::Apps(w) => {
+                let button = if forward { &w.next } else { &w.previous };
+                button.widget().is_sensitive()
+            }
+            _ => false,
+        };
+        if enabled {
+            self.app.borrow_mut().activate(if forward { Action::Next } else { Action::Previous });
+            self.update_apps_view();
+        }
+    }
+
     fn update_apps_view(self: &Rc<Self>) {
+        // A native row owns several widgets. Bound the work done on each search or filter.
+        let per_page = self.apps_page_size();
         self.syncing.set(true);
         let list_box_opt = if let SubViewState::Apps(w) = &*self.sub_state.borrow() {
-            let app = self.app.borrow();
+            let mut app = self.app.borrow_mut();
+            let previous_size = w.page_size.replace(per_page);
+            app.page = (app.page * previous_size) / per_page;
+            let count = app.memory.rows(Dialog::Apps).len();
+            app.page = app.page.min(count.saturating_sub(1) / per_page);
+            let start = app.page * per_page;
+            let end = (start + per_page).min(count);
+            let _ = w.previous.widget().set_sensitive(start > 0);
+            let _ = w.next.widget().set_sensitive(end < count);
+            let range = if count == 0 {
+                String::new()
+            } else {
+                format!("{}–{} / {}", start + 1, end, count)
+            };
+            let _ = w.range.set_text(&range);
             let filter = app.memory.filter;
             for (i, btn) in w.filter_btns.iter().enumerate() {
                 let active = filter == i;
@@ -944,15 +1093,15 @@ impl Controller {
             let _ = w.status_lbl.set_text(&st);
             set_class(w.status_lbl.widget(), "warning", is_warn);
             set_class(w.status_lbl.widget(), "note", !is_warn && !st.is_empty());
-            Some(w.list_box.clone())
+            Some((w.list_box.clone(), start))
         } else {
             None
         };
         self.syncing.set(false);
 
-        if let Some(lb) = list_box_opt {
-            for row in lb.rows() {
-                let _ = lb.remove(&row);
+        if let Some((lb, start)) = list_box_opt {
+            for row in lb.snapshot().children {
+                let _ = lb.remove(row.id);
             }
             let row_data: Vec<(String, String, String, bool)> = {
                 let app = self.app.borrow();
@@ -961,6 +1110,8 @@ impl Controller {
                 app.memory
                     .rows(Dialog::Apps)
                     .into_iter()
+                    .skip(start)
+                    .take(per_page)
                     .map(|item| {
                         let name = memory::field(item, "name").to_string();
                         let id = memory::field(item, "id").to_string();
@@ -1004,13 +1155,16 @@ impl Controller {
                     .collect()
             };
 
-            if row_data.is_empty() {
+            let fill_page = per_page > 1 && row_data.len() == per_page;
+            let row_data_empty = row_data.is_empty();
+            if row_data_empty {
                 let empty_msg = self.app.borrow().ui.tr("No applications found").to_string();
                 let l = label(&empty_msg, Some("muted"), 0.5);
                 set_margins(l.widget(), 12, 12, 24, 24);
-                let _ = lb.insert(OwnedWidget::new(l), -1);
+                let _ = lb.add(OwnedWidget::new(l));
             } else {
                 for (i, (name, id, badge, assigned)) in row_data.into_iter().enumerate() {
+                    let i = start + i;
                     let row = hbox(8);
                     set_hexpand(&row.widget(), true);
 
@@ -1026,9 +1180,10 @@ impl Controller {
                     let id_lbl = ellipsized_label(&short(&id, 52), Some("muted"), 0.0);
                     let _ = left.add(OwnedWidget::new(title_lbl));
                     let _ = left.add(OwnedWidget::new(id_lbl));
+                    set_align(&inner.widget(), WidgetAlignment::Fill, WidgetAlignment::Center);
                     let _ = inner.pack_start(OwnedWidget::new(left), true, true, 0);
                     if !badge.is_empty() {
-                        let b_lbl = label(&short(&badge, 32), Some("badge"), 1.0);
+                        let b_lbl = ellipsized_label(&badge, Some("badge"), 1.0);
                         set_align(b_lbl.widget(), WidgetAlignment::End, WidgetAlignment::Center);
                         let _ = inner.pack_end(OwnedWidget::new(b_lbl), false, false, 0);
                     }
@@ -1053,10 +1208,20 @@ impl Controller {
                         let _ = row.pack_end(OwnedWidget::new(rm_btn), false, false, 0);
                     }
 
-                    let _ = lb.insert(OwnedWidget::new(row), -1);
+                    let _ = lb.pack_start(OwnedWidget::new(row), fill_page, true, 0);
                 }
             }
-            let _ = OwnedWidget::new(lb).show_all();
+            let _ = OwnedWidget::new(lb.clone()).show_all();
+            if let SubViewState::Apps(w) = &*self.sub_state.borrow() {
+                // Measure the styled row, independently of any distributed space.
+                if let Some(size) = lb.snapshot().children.first()
+                    .filter(|_| !row_data_empty)
+                    .and_then(|row| row.widget.get_preferred_height().ok())
+                    .filter(|size| size.natural > 1)
+                {
+                    w.row_height.set(size.natural);
+                }
+            }
         }
     }
 
@@ -1075,7 +1240,16 @@ impl Controller {
     }
 
     fn handle_key(self: &Rc<Self>, keyval: u32, state: u32) -> bool {
+        if matches!(keyval, 0xff55 | 0xff56) && self.app.borrow().dialog == Dialog::Apps {
+            self.turn_apps_page(keyval == 0xff56);
+            return true;
+        }
         let ctrl_mod = (state & 4) != 0;
+        if ctrl_mod && matches!(keyval, 0x6d | 0x4d) && self.app.borrow().dialog == Dialog::Main {
+            self.app.borrow_mut().activate(Action::Memory);
+            self.sync_all();
+            return true;
+        }
         if ctrl_mod && matches!(keyval, 0x71 | 0x51 | 0x77 | 0x57) {
             // Ctrl+Q / Ctrl+W
             self.app.borrow_mut().rollback_live();
@@ -1221,7 +1395,13 @@ fn build_main_view(app: &App) -> (WidgetBox, MainWidgets) {
     let _ = preview_top.pack_end(OwnedWidget::new(compare_btn.clone()), false, false, 0);
 
     let preview_img = Image::new();
-    let _ = preview_img.widget().set_size_request(454, 258);
+    let preview_slot = content_view(96, ScrolledWindowPolicy::External);
+    let _ = preview_slot.set_policies(ScrolledWindowPolicies {
+        horizontal: ScrolledWindowPolicy::External,
+        vertical: ScrolledWindowPolicy::External,
+    });
+    let _ = preview_slot.set_min_content_width(330);
+    let _ = preview_slot.set_child(Some(OwnedWidget::new(preview_img.clone())));
     set_align(&preview_img.widget(), WidgetAlignment::Center, WidgetAlignment::Center);
 
     let split_row = hbox(8);
@@ -1239,7 +1419,7 @@ fn build_main_view(app: &App) -> (WidgetBox, MainWidgets) {
     let _ = split_row.widget().set_visible(app.compare);
 
     let _ = preview_card.add(OwnedWidget::new(preview_top));
-    let _ = preview_card.add(OwnedWidget::new(preview_img.clone()));
+    let _ = preview_card.pack_start(OwnedWidget::new(preview_slot.clone()), true, true, 0);
     let _ = preview_card.add(OwnedWidget::new(split_row.clone()));
 
     // Preset & ICC card (aligned 3-column Grid so Preset and ICC dropdowns share exact width & centerline)
@@ -1300,7 +1480,8 @@ fn build_main_view(app: &App) -> (WidgetBox, MainWidgets) {
 
     let _ = preset_card.add(OwnedWidget::new(preset_grid));
 
-    let _ = left_col.add(OwnedWidget::new(preview_frame));
+    let _ = left_col.pack_start(OwnedWidget::new(preview_frame), true, true, 0);
+    set_vexpand(&preset_frame.widget(), false);
     let _ = left_col.add(OwnedWidget::new(preset_frame));
 
     // Right column: Tone & Color Balance card with 6 native Scales
@@ -1344,14 +1525,14 @@ fn build_main_view(app: &App) -> (WidgetBox, MainWidgets) {
 
         let _ = row.add(OwnedWidget::new(top));
         let _ = row.add(OwnedWidget::new(scale.clone()));
-        let _ = right_card.add(OwnedWidget::new(row));
+        let _ = right_card.pack_start(OwnedWidget::new(row), true, false, 0);
 
         slider_labels.push(name_lbl);
         slider_values.push(val_lbl);
         scales.push(scale);
     }
 
-    let _ = body.add(OwnedWidget::new(left_col));
+    let _ = body.pack_start(OwnedWidget::new(left_col), true, true, 0);
     let _ = body.pack_start(OwnedWidget::new(right_frame), true, true, 0);
 
     // ── Footer ───────────────────────────────────────────────────────────
@@ -1373,7 +1554,10 @@ fn build_main_view(app: &App) -> (WidgetBox, MainWidgets) {
 
     let _ = root.add(OwnedWidget::new(header));
     let _ = root.add(OwnedWidget::new(top_sep));
-    let _ = root.pack_start(OwnedWidget::new(body), true, true, 0);
+    let body_view = content_view(170, ScrolledWindowPolicy::Automatic);
+    let _ = body_view.set_overlay_scrolling(false);
+    let _ = body_view.set_child(Some(OwnedWidget::new(body)));
+    let _ = root.pack_start(OwnedWidget::new(body_view), true, true, 0);
     let _ = root.add(OwnedWidget::new(footer));
 
     let widgets = MainWidgets {
@@ -1391,6 +1575,8 @@ fn build_main_view(app: &App) -> (WidgetBox, MainWidgets) {
         preview_heading,
         compare_btn,
         preview_img,
+        preview_slot,
+        right_card,
         split_row,
         split_current_lbl,
         split_scale,
@@ -1467,7 +1653,7 @@ fn wire_main_signals(ctrl: &Rc<Controller>) {
                 return;
             }
             c.app.borrow_mut().set_split(val.round() as i32);
-            c.sync_preview();
+            c.queue_preview();
         });
     }
     {
@@ -1510,7 +1696,7 @@ fn wire_main_signals(ctrl: &Rc<Controller>) {
                     .preset_name_lbl
                     .set_text(&short(app.profile_label(), 22));
             }
-            c.sync_preview();
+            c.queue_preview();
             c.mark_color_dirty();
         });
     }
@@ -1546,26 +1732,17 @@ fn wire_main_signals(ctrl: &Rc<Controller>) {
     }
 }
 
-fn sub_shell(width: i32, standalone: bool) -> (WidgetBox, WidgetBox) {
-    page_shell((!standalone).then_some(width))
-}
-
-// A bounded dialog centers its card. A full page uses the complete content area.
-fn page_shell(dialog_width: Option<i32>) -> (WidgetBox, WidgetBox) {
+// All settings pages share the resizable toplevel. Keep the controls at
+// their natural heights and give spare space to the list or footer gap.
+fn page_shell() -> (WidgetBox, WidgetBox) {
     let outer = vbox(0);
     set_hexpand(&outer.widget(), true);
     set_vexpand(&outer.widget(), true);
+    set_margins(&outer.widget(), 16, 16, 16, 16);
     let (frame, card) = card_box(14);
-    if let Some(width) = dialog_width {
-        set_margins(&outer.widget(), 24, 24, 24, 24);
-        let _ = frame.widget().set_size_request(width, -1);
-        set_align(&frame.widget(), WidgetAlignment::Center, WidgetAlignment::Center);
-    } else {
-        set_margins(&outer.widget(), 16, 16, 16, 16);
-        set_hexpand(&frame.widget(), true);
-        set_vexpand(&frame.widget(), true);
-    }
-    let _ = outer.pack_start(OwnedWidget::new(frame), true, dialog_width.is_none(), 0);
+    set_hexpand(&frame.widget(), true);
+    set_vexpand(&frame.widget(), true);
+    let _ = outer.pack_start(OwnedWidget::new(frame), true, true, 0);
     (outer, card)
 }
 
@@ -1574,7 +1751,7 @@ fn build_power_view(ctrl: &Rc<Controller>) -> (WidgetBox, PowerWidgets) {
     let pw = &app.power;
     let t = |s: &'static str| app.ui.tr(s);
 
-    let (outer, card) = sub_shell(720, false);
+    let (outer, card) = page_shell();
 
     let head = hbox(10);
     let title = label(t("Power & Cooling"), Some("title"), 0.0);
@@ -1656,7 +1833,7 @@ fn build_power_view(ctrl: &Rc<Controller>) -> (WidgetBox, PowerWidgets) {
         let _ = grid.attach_object(OwnedWidget::new(btn.clone()), att);
         plan_btns.push(btn);
     }
-    let _ = card.add(OwnedWidget::new(grid));
+    let _ = card.pack_start(OwnedWidget::new(grid), true, true, 0);
 
     // Power limit native Scale
     let cap_box = vbox(4);
@@ -1699,7 +1876,7 @@ fn build_power_view(ctrl: &Rc<Controller>) -> (WidgetBox, PowerWidgets) {
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(reset_btn.clone()));
     let _ = footer.add(OwnedWidget::new(apply_btn.clone()));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
 
     {
         let c = Rc::clone(ctrl);
@@ -1741,7 +1918,7 @@ fn build_memory_view(ctrl: &Rc<Controller>) -> (WidgetBox, MemoryWidgets) {
     let app = ctrl.app.borrow();
     let t = |s: &'static str| app.ui.tr(s);
 
-    let (outer, card) = page_shell(None);
+    let (outer, card) = page_shell();
 
     let title = label(t("Memory"), Some("title"), 0.0);
     let desc = label(t(memory::DESCRIPTION), Some("muted"), 0.0);
@@ -1809,7 +1986,7 @@ fn build_memory_view(ctrl: &Rc<Controller>) -> (WidgetBox, MemoryWidgets) {
     let apps_text = vbox(2);
     set_hexpand(&apps_text.widget(), true);
     let apps_t = label(t("Application GPU assignments"), Some("section"), 0.0);
-    let apps_s = label(
+    let apps_s = ellipsized_label(
         t("Pin applications to the external or integrated GPU, or leave automatic."),
         Some("muted"),
         0.0,
@@ -1884,7 +2061,7 @@ fn build_apps_view(ctrl: &Rc<Controller>) -> (WidgetBox, AppsWidgets) {
     let app = ctrl.app.borrow();
     let t = |s: &'static str| app.ui.tr(s);
 
-    let (outer, card) = sub_shell(760, false);
+    let (outer, card) = page_shell();
 
     let head = hbox(10);
     let title = label(t("Application GPU assignments"), Some("title"), 0.0);
@@ -1926,21 +2103,29 @@ fn build_apps_view(ctrl: &Rc<Controller>) -> (WidgetBox, AppsWidgets) {
     set_hexpand(&search_entry.widget(), true);
     {
         let c = Rc::clone(ctrl);
-        let entry_ref = search_entry.clone();
-        let _ = search_entry.connect_buffer_changed(move |_| {
+        search_entry.editable().connect_text_changed(move |edit| {
             if c.syncing.get() {
                 return;
             }
-            let txt = entry_ref.get_text().unwrap_or_default();
-            c.app.borrow_mut().set_search_text(&txt);
+            c.app.borrow_mut().set_search_text(&edit.text);
             c.update_apps_view();
         });
     }
     let _ = controls.pack_start(OwnedWidget::new(search_entry.clone()), true, true, 0);
     let _ = card.add(OwnedWidget::new(controls));
 
-    let (sw, list_box) = scrolled_list(310);
-    let _ = card.pack_start(OwnedWidget::new(sw), true, true, 0);
+    let list_box = vbox(APP_ROW_GAP);
+    // Keep the populated rows out of the toplevel minimum size. Otherwise
+    // adding rows on expansion prevents the window from shrinking again.
+    let list_view = content_view(60, ScrolledWindowPolicy::External);
+    let _ = list_view.set_child(Some(OwnedWidget::new(list_box.clone())));
+    let _ = card.pack_start(OwnedWidget::new(list_view.clone()), true, true, 0);
+    let flags = hex_toolkit::ControllerScrollFlags::VERTICAL.union(hex_toolkit::ControllerScrollFlags::DISCRETE);
+    if let Ok(scroll) = hex_toolkit::EventControllerScroll::new(&card.widget(), flags) {
+        let _ = scroll.controller().set_propagation_phase(hex_toolkit::PropagationPhase::Capture);
+        let c = Rc::clone(ctrl);
+        scroll.connect_scroll(move |delta| c.turn_apps_page(delta.y > 0.0));
+    }
 
     let footer = hbox(10);
     let back_btn = Button::new_with_label(t("Back"));
@@ -1948,7 +2133,17 @@ fn build_apps_view(ctrl: &Rc<Controller>) -> (WidgetBox, AppsWidgets) {
     set_hexpand(status_lbl.widget(), true);
     let _ = footer.add(OwnedWidget::new(back_btn.clone()));
     let _ = footer.pack_start(OwnedWidget::new(status_lbl.clone()), true, true, 0);
-    let _ = card.add(OwnedWidget::new(footer));
+    let previous = Button::new_with_label("‹");
+    let next = Button::new_with_label("›");
+    let range = label("", Some("muted"), 0.5);
+    for (button, forward) in [(&previous, false), (&next, true)] {
+        let c = Rc::clone(ctrl);
+        let _ = button.connect_clicked(move |_| c.turn_apps_page(forward));
+    }
+    let _ = footer.add(OwnedWidget::new(previous.clone()));
+    let _ = footer.add(OwnedWidget::new(range.clone()));
+    let _ = footer.add(OwnedWidget::new(next.clone()));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
 
     {
         let c = Rc::clone(ctrl);
@@ -1962,21 +2157,27 @@ fn build_apps_view(ctrl: &Rc<Controller>) -> (WidgetBox, AppsWidgets) {
         filter_btns,
         search_entry,
         list_box,
+        list_view,
+        row_height: Cell::new(59),
+        page_size: Cell::new(1),
+        previous,
+        next,
+        range,
         status_lbl,
     };
     (outer, widgets)
 }
 
 fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
-    let (outer, card) = sub_shell(740, false);
-    let (app_name, app_id, current_gpu, current_power, gpu_rows, title_gpu, title_pwr, done_lbl, note_txt, is_warn) = {
+    let (outer, card) = page_shell();
+    let (app_name, app_id, current_gpu, current_power, gpu_rows, title_gpu, title_pwr, note_txt, is_warn) = {
         let app = ctrl.app.borrow();
         let t = |s: &'static str| app.ui.tr(s);
         let item = &app.memory.list["apps"][app_index];
         let name = memory::field(item, "name").to_string();
         let id = memory::field(item, "id").to_string();
-        let cur_gpu = memory::field(item, "gpu").to_string();
-        let cur_pwr = memory::field(item, "power").to_string();
+        let cur_gpu = app.memory.draft_gpu.clone();
+        let cur_pwr = app.memory.draft_power.clone();
         let rows: Vec<(String, String, String)> = app
             .memory
             .rows(Dialog::Gpus(app_index))
@@ -1996,7 +2197,7 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
                         memory::field(r, "name").to_string()
                     };
                     let gdet = if gid == "auto" {
-                        t("Start on integrated GPU and offload automatically if it does not fit")
+                        t("Use the primary GPU when the app fits in VRAM, otherwise use the integrated GPU.")
                             .to_string()
                     } else {
                         memory::field(r, "bus").to_string()
@@ -2014,7 +2215,6 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
             rows,
             t("Graphics processor").to_string(),
             t("Power profile").to_string(),
-            t("Done").to_string(),
             st,
             warn,
         )
@@ -2026,13 +2226,12 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
     let _ = card.add(OwnedWidget::new(sub));
 
     let _ = card.add(OwnedWidget::new(label(&title_gpu, Some("section"), 0.0)));
-    let (sw, lb) = scrolled_list(200);
+    let choices = vbox(6);
     for (i, (gid, gname, gdet)) in gpu_rows.into_iter().enumerate() {
         let active = current_gpu == gid || (current_gpu == "?" && gid.is_empty());
-        let btn = ToggleButton::new_empty();
+        let btn = Button::new_empty();
         add_class(btn.widget(), "card-btn");
-        let _ = btn.button().set_alignment(0.0, 0.5);
-        let _ = btn.set_active(active);
+        let _ = btn.set_alignment(0.0, 0.5);
         set_class(btn.widget(), "selected", active);
         set_hexpand(btn.widget(), true);
         let row = vbox(2);
@@ -2040,19 +2239,22 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
         set_align(&row.widget(), WidgetAlignment::Fill, WidgetAlignment::Center);
         let _ = row.add(OwnedWidget::new(label(&gname, Some("section"), 0.0)));
         if !gdet.is_empty() {
-            let _ = row.add(OwnedWidget::new(label(&gdet, Some("muted"), 0.0)));
+            let detail = label(&gdet, Some("muted"), 0.0);
+            let _ = detail.set_line_wrap(true);
+            let _ = row.add(OwnedWidget::new(detail));
         }
-        let _ = btn.button().set_child(Some(&OwnedWidget::new(row)));
+        let _ = btn.set_child(Some(&OwnedWidget::new(row)));
         let c = Rc::clone(ctrl);
-        let _ = btn.connect_toggled(move |on| {
-            if on.current {
-                c.app.borrow_mut().activate(Action::Choose(i));
-                c.sync_all();
-            }
+        let _ = btn.connect_clicked(move |_| {
+            c.app.borrow_mut().activate(Action::Choose(i));
+            c.sync_all();
         });
-        let _ = lb.insert(OwnedWidget::new(btn), -1);
+        let _ = choices.pack_start(OwnedWidget::new(btn), true, true, 0);
     }
-    let _ = card.pack_start(OwnedWidget::new(sw), true, true, 0);
+    let choices_view = content_view(96, ScrolledWindowPolicy::Automatic);
+    let _ = choices_view.set_overlay_scrolling(false);
+    let _ = choices_view.set_child(Some(OwnedWidget::new(choices)));
+    let _ = card.pack_start(OwnedWidget::new(choices_view), true, true, 0);
 
     let _ = card.add(OwnedWidget::new(Separator::new(BoxOrientation::Horizontal)));
     let _ = card.add(OwnedWidget::new(label(&title_pwr, Some("section"), 0.0)));
@@ -2060,42 +2262,45 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
     let pwr_row = hbox(8);
     for (i, (pid, plabel)) in APP_POWER_PLANS.iter().enumerate() {
         let text = ctrl.app.borrow().ui.tr(plabel).to_string();
-        let btn = ToggleButton::new_with_label(&text);
+        let btn = Button::new_with_label(&text);
         add_class(btn.widget(), "pill");
         let active = current_power == *pid;
-        let _ = btn.set_active(active);
         set_class(btn.widget(), "selected", active);
         let c = Rc::clone(ctrl);
-        let _ = btn.connect_toggled(move |on| {
-            if on.current {
-                c.app.borrow_mut().activate(Action::AppPower(i));
-                c.sync_all();
-            }
+        let _ = btn.connect_clicked(move |_| {
+            c.app.borrow_mut().activate(Action::AppPower(i));
+            c.sync_all();
         });
-        let _ = pwr_row.add(OwnedWidget::new(btn));
+        let _ = pwr_row.pack_start(OwnedWidget::new(btn), true, true, 0);
     }
     let _ = card.add(OwnedWidget::new(pwr_row));
 
     let footer = hbox(10);
     let st_lbl = ellipsized_label(&note_txt, Some(if is_warn { "warning" } else { "note" }), 0.0);
     set_hexpand(st_lbl.widget(), true);
-    let done_btn = Button::new_with_label(&done_lbl);
-    add_class(done_btn.widget(), "primary");
-    let c = Rc::clone(ctrl);
-    let _ = done_btn.connect_clicked(move |_| {
-        c.app.borrow_mut().activate(Action::Commit);
-        c.sync_all();
-    });
+    let ui = ctrl.app.borrow().ui;
+    let cancel = Button::new_with_label(ui.tr("Cancel"));
+    let reset = Button::new_with_label(ui.tr("Reset to defaults"));
+    let apply = Button::new_with_label(ui.tr("Apply changes"));
+    add_class(apply.widget(), "primary");
+    for (button, action) in [(&cancel, Action::Cancel), (&reset, Action::Reset), (&apply, Action::Apply)] {
+        let c = Rc::clone(ctrl);
+        let _ = button.connect_clicked(move |_| {
+            c.app.borrow_mut().activate(action);
+            c.sync_all();
+        });
+    }
+    let _ = footer.add(OwnedWidget::new(cancel));
     let _ = footer.pack_start(OwnedWidget::new(st_lbl), true, true, 0);
-    let _ = footer.add(OwnedWidget::new(done_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = footer.add(OwnedWidget::new(reset));
+    let _ = footer.add(OwnedWidget::new(apply));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
 
     outer
 }
 
 fn build_project_view(ctrl: &Rc<Controller>) -> WidgetBox {
-    let standalone = ctrl.app.borrow().standalone;
-    let (outer, card) = sub_shell(560, standalone);
+    let (outer, card) = page_shell();
 
     let (title_s, detect_s, cancel_s, status_s, is_warn, c_colors, items) = {
         let app = ctrl.app.borrow();
@@ -2141,7 +2346,7 @@ fn build_project_view(ctrl: &Rc<Controller>) -> WidgetBox {
 
     let _ = card.add(OwnedWidget::new(label(&title_s, Some("title"), 0.0)));
 
-    let (sw, lb) = scrolled_list(300);
+    let (sw, lb) = scrolled_list();
     for (i, (title, desc, avail, active, icon)) in items.into_iter().enumerate() {
         let btn = Button::new_empty();
         add_class(btn.widget(), "card-btn");
@@ -2202,14 +2407,13 @@ fn build_project_view(ctrl: &Rc<Controller>) -> WidgetBox {
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(detect_btn));
     let _ = footer.add(OwnedWidget::new(cancel_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
 
     outer
 }
 
 fn build_confirm_view(ctrl: &Rc<Controller>) -> (WidgetBox, ConfirmWidgets) {
-    let standalone = ctrl.app.borrow().standalone;
-    let (outer, card) = sub_shell(500, standalone);
+    let (outer, card) = page_shell();
     let (title_s, body_s, revert_s, keep_s) = {
         let app = ctrl.app.borrow();
         let t = |s: &'static str| app.ui.tr(s);
@@ -2259,7 +2463,7 @@ fn build_confirm_view(ctrl: &Rc<Controller>) -> (WidgetBox, ConfirmWidgets) {
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(revert_btn));
     let _ = footer.add(OwnedWidget::new(keep_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
 
     (
         outer,
@@ -2271,7 +2475,7 @@ fn build_confirm_view(ctrl: &Rc<Controller>) -> (WidgetBox, ConfirmWidgets) {
 }
 
 fn build_displays_view(ctrl: &Rc<Controller>) -> WidgetBox {
-    let (outer, card) = sub_shell(560, false);
+    let (outer, card) = page_shell();
     let (title_s, detect_s, cancel_s, items) = {
         let app = ctrl.app.borrow();
         let t = |s: &'static str| app.ui.tr(s);
@@ -2297,7 +2501,7 @@ fn build_displays_view(ctrl: &Rc<Controller>) -> WidgetBox {
     };
 
     let _ = card.add(OwnedWidget::new(label(&title_s, Some("title"), 0.0)));
-    let (sw, lb) = scrolled_list(260);
+    let (sw, lb) = scrolled_list();
     for (i, (name, det, active)) in items.into_iter().enumerate() {
         let btn = Button::new_empty();
         add_class(btn.widget(), "card-btn");
@@ -2347,12 +2551,12 @@ fn build_displays_view(ctrl: &Rc<Controller>) -> WidgetBox {
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(detect_btn));
     let _ = footer.add(OwnedWidget::new(cancel_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
     outer
 }
 
 fn build_profiles_view(ctrl: &Rc<Controller>) -> WidgetBox {
-    let (outer, card) = sub_shell(540, false);
+    let (outer, card) = page_shell();
     let (title_s, cancel_s, delete_s, items) = {
         let app = ctrl.app.borrow();
         let active_name = app.profile_name().to_string();
@@ -2379,7 +2583,7 @@ fn build_profiles_view(ctrl: &Rc<Controller>) -> WidgetBox {
     };
 
     let _ = card.add(OwnedWidget::new(label(&title_s, Some("title"), 0.0)));
-    let (sw, lb) = scrolled_list(280);
+    let (sw, lb) = scrolled_list();
     for (i, (name, active, custom)) in items.into_iter().enumerate() {
         let row = hbox(8);
         set_hexpand(&row.widget(), true);
@@ -2428,12 +2632,12 @@ fn build_profiles_view(ctrl: &Rc<Controller>) -> WidgetBox {
     });
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(cancel_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
     outer
 }
 
 fn build_icc_view(ctrl: &Rc<Controller>) -> WidgetBox {
-    let (outer, card) = sub_shell(560, false);
+    let (outer, card) = page_shell();
     let (title_s, cancel_s, items) = {
         let app = ctrl.app.borrow();
         let t = |s: &'static str| app.ui.tr(s);
@@ -2447,7 +2651,7 @@ fn build_icc_view(ctrl: &Rc<Controller>) -> WidgetBox {
     };
 
     let _ = card.add(OwnedWidget::new(label(&title_s, Some("title"), 0.0)));
-    let (sw, lb) = scrolled_list(280);
+    let (sw, lb) = scrolled_list();
     for (i, (title, active)) in items.into_iter().enumerate() {
         let btn = Button::new_empty();
         add_class(btn.widget(), "card-btn");
@@ -2487,12 +2691,12 @@ fn build_icc_view(ctrl: &Rc<Controller>) -> WidgetBox {
     });
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(cancel_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
     outer
 }
 
 fn build_save_view(ctrl: &Rc<Controller>) -> WidgetBox {
-    let (outer, card) = sub_shell(460, false);
+    let (outer, card) = page_shell();
     let (title_s, hint_s, cancel_s, save_s, initial, warn_s) = {
         let app = ctrl.app.borrow();
         let t = |s: &'static str| app.ui.tr(s);
@@ -2518,11 +2722,8 @@ fn build_save_view(ctrl: &Rc<Controller>) -> WidgetBox {
     set_hexpand(&entry.widget(), true);
     {
         let c = Rc::clone(ctrl);
-        let e = entry.clone();
-        let _ = entry.connect_buffer_changed(move |_| {
-            if let Ok(text) = e.get_text() {
-                c.app.borrow_mut().set_preset_name(&text);
-            }
+        entry.editable().connect_text_changed(move |edit| {
+            c.app.borrow_mut().set_preset_name(&edit.text);
         });
     }
     {
@@ -2559,12 +2760,12 @@ fn build_save_view(ctrl: &Rc<Controller>) -> WidgetBox {
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(cancel_btn));
     let _ = footer.add(OwnedWidget::new(save_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
     outer
 }
 
 fn build_delete_view(ctrl: &Rc<Controller>, index: usize) -> WidgetBox {
-    let (outer, card) = sub_shell(460, false);
+    let (outer, card) = page_shell();
     let (title_s, body_s, cancel_s, del_s) = {
         let app = ctrl.app.borrow();
         let t = |s: &'static str| app.ui.tr(s);
@@ -2605,12 +2806,12 @@ fn build_delete_view(ctrl: &Rc<Controller>, index: usize) -> WidgetBox {
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(cancel_btn));
     let _ = footer.add(OwnedWidget::new(del_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
     outer
 }
 
 fn build_languages_view(ctrl: &Rc<Controller>) -> WidgetBox {
-    let (outer, card) = sub_shell(420, false);
+    let (outer, card) = page_shell();
     let (title_s, cancel_s, active_lang) = {
         let app = ctrl.app.borrow();
         (
@@ -2649,7 +2850,7 @@ fn build_languages_view(ctrl: &Rc<Controller>) -> WidgetBox {
     });
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(cancel_btn));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
     outer
 }
 
@@ -2712,7 +2913,7 @@ pub fn run(app_model: App) -> Result<(), Failure> {
 
     let manager = GdkNativeDisplayManager::new();
     let runtime = ApplicationRuntime::with_display_manager(&manager);
-    let application = Application::new(None, &runtime)?;
+    let application = Application::new(Some(APP_ID), &runtime)?;
     application.set_flags(ApplicationFlags::NON_UNIQUE)?;
 
     let app_cell = Rc::new(RefCell::new(Some(app_model)));
@@ -2722,17 +2923,25 @@ pub fn run(app_model: App) -> Result<(), Failure> {
     let socket_for_activate = project_socket.clone();
 
     application.connect_activate(move |_| {
-        let Some(model) = app_for_activate.borrow_mut().take() else {
+        let Some(mut model) = app_for_activate.borrow_mut().take() else {
             return;
         };
         let env = runtime_for_activate.window_environment();
+        if let Some(name) = model.desktop_icon_theme() {
+            let _ = env.icon_theme().set_custom_theme(Some(&name));
+        }
         let Ok(window) = Window::with_environment(&env) else {
             return;
         };
+        // HexTk forwards the class to Wayland as the desktop file ID.
+        let _ = window.set_wmclass(Some("slate-display"), Some(APP_ID));
+        if let Err(error) = set_window_icon(&window, &runtime_for_activate) {
+            eprintln!("Unable to load the Slate Display icon: {error}");
+        }
         // Use the window manager frame, or HexTk's standard title bar on client-decorated desktops.
         let _ = window.request_decorated(true);
+        window.set_rounded_corners(true);
         let _ = window.set_title(Some("Slate Display"));
-        let _ = window.set_wmclass(Some("slate-display"), Some("SlateDisplay"));
         let [w, h] = if model.standalone {
             project::SIZE
         } else {
@@ -2811,7 +3020,12 @@ pub fn run(app_model: App) -> Result<(), Failure> {
                     }
                 }
 
-                if needs_sync {
+                if c.app.borrow().dialog == Dialog::Main {
+                    c.resize_main();
+                }
+                let resized = matches!(&*c.sub_state.borrow(), SubViewState::Apps(w)
+                    if w.page_size.get() != c.apps_page_size());
+                if needs_sync || resized {
                     c.sync_all();
                 }
                 true
@@ -2900,6 +3114,38 @@ pub fn render_offscreen(app_model: App, scale: u32) -> Result<hex_toolkit::CpuSu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_fits_both_axes_and_its_calibration_ramp() {
+        assert_eq!(preview_width(612, 258), 454);
+        assert_eq!(preview_width(351, 250), 350);
+        assert_eq!(preview_width(800, 446), 800);
+    }
+
+    #[test]
+    fn applications_reflow_on_growth_and_shrink() {
+        assert_eq!(app_page_capacity(437, 59), 7);
+        assert_eq!(app_page_capacity(436, 59), 6);
+        assert_eq!(app_page_capacity(630, 59), 10);
+        assert_eq!(app_page_capacity(298, 59), 4);
+        assert_eq!(app_page_capacity(298, 72), 3);
+    }
+
+    #[test]
+    fn window_uses_launcher_icon_at_native_sizes() {
+        let runtime = ApplicationRuntime::with_display_manager(&GdkNativeDisplayManager::new());
+        let window = Window::with_environment(&runtime.window_environment()).unwrap();
+        set_window_icon(&window, &runtime).unwrap();
+        let icons = window.get_icon_list();
+        for (icon, size) in icons.iter().zip([20, 16, 32, 48]) {
+            assert_eq!(icon.dimensions(), PixelDimensions::new(size, size).unwrap());
+            assert!(icon.surface().pixels().iter().any(|p| p.alpha > 0));
+        }
+        assert_eq!(icons.len(), 4);
+        // Each native icon has a width and height followed by one word per pixel.
+        let bytes: usize = icons.iter().map(|i| (2 + i.surface().pixels().len()) * 4).sum();
+        assert!(bytes <= hex_toolkit::x11::MAX_X11_PROPERTY_BYTES);
+    }
 
     #[test]
     fn theme_css_parses_in_dark_and_light_modes() {

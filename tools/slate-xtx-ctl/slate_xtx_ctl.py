@@ -22,6 +22,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 
 DRIVER_DIR = pathlib.Path("/sys/bus/pci/drivers/slate_xtx_7900")
 PCI_DIR = pathlib.Path("/sys/bus/pci/devices")
@@ -489,13 +490,16 @@ def vram_headroom(card):
     """Prefer the kernel's admission budget. Older drivers only report raw usage."""
     directory = DRIVER_DIR / card
     pressure = False
+    budget = None
     try:
         for line in (directory / "reserve/vram_moves").read_text().splitlines():
             key, _, value = line.partition(" ")
             if key == "launch_vram_bytes":
-                return max(0, int(value)), False
+                budget = max(0, int(value))
             if key == "under_pressure":
                 pressure = int(value) != 0
+        if budget is not None:
+            return budget, pressure
     except (OSError, ValueError):
         pass
     try:
@@ -678,13 +682,56 @@ def choose_render_gpu(card, mode, required_bytes, program=(), *, forced=None):
 
     if state["shared"] and igpu:
         free, pressure = vram_headroom(card)
+        if pressure:
+            return "igpu", igpu, "dGPU under memory pressure"
         if free is not None:
             reason = f"dGPU available {free >> 20} MiB, required {required_bytes >> 20} MiB"
             return ("dgpu", card, reason) if free >= required_bytes else ("igpu", igpu, reason)
-        if pressure:
-            return "igpu", igpu, "VRAM budget unavailable and dGPU under pressure"
 
     return "dgpu", card, "dGPU has headroom"
+
+
+def desktop_route(card, integrated):
+    """Resolve one machine-wide preference, independently of the parent process."""
+    if not integrated or int((DRIVER_DIR / card / "reserve/shared_gui_mb").read_text()) <= 0:
+        return None
+    free, pressure = vram_headroom(card)
+    if not pressure and (free is None or free >= size_bytes(DEFAULT_MIN_FREE)):
+        return None
+    return gpu_env(integrated)["DRI_PRIME"]
+
+
+def publish_route(directory, route):
+    # Mesa reads the device_id default at context startup. Do not edit user drirc.
+    data = "<driconf/>"
+    if route:
+        data = ('<driconf><device><application name="Slate coordinated graphics">'
+                f'<option name="device_id" value="{route}"/>'
+                '</application></device></driconf>')
+    with tempfile.NamedTemporaryFile(dir=directory, mode="w", delete=False) as out:
+        out.write(data + "\n")
+        os.fchmod(out.fileno(), 0o644)
+    os.replace(out.name, directory / "99-slate.conf")
+
+
+def watch_routing(_args):
+    """Publish changes only. Avoid opening a render node on each pressure poll."""
+    directory = pathlib.Path("/run/slate-xtx-route")
+    previous = object()
+    integrated = card = None
+    while True:
+        try:
+            if not card or not integrated or not (PCI_DIR / integrated / "driver").exists():
+                bound = cards()
+                card = bound[0] if len(bound) == 1 else None
+                integrated = integrated_gpu() if card else None
+            current = desktop_route(card, integrated) if card else None
+        except (OSError, ValueError):
+            current = card = integrated = None
+        if current != previous:
+            publish_route(directory, current)
+            previous = current
+        time.sleep(0.25 if card and integrated else 5)
 
 
 def command_run(arguments):
@@ -763,6 +810,7 @@ def main():
     parser.add_argument("--card", help="PCI address of the card, such as 0000:03:00.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    commands.add_parser("watch-routing", help="publish Mesa OpenGL desktop GPU preference").set_defaults(run=watch_routing)
     commands.add_parser("show", help="print every reserve sysfs file").set_defaults(run=command_show)
     commands.add_parser("gui-status", help="report GUI memory and hybrid availability").set_defaults(run=gui_status)
     commands.add_parser("init-gui", help="apply the boot default for the current hardware").set_defaults(run=init_gui)

@@ -52,9 +52,9 @@ pub const CUSTOM_CLOCK_COUNT: usize = 2;
 
 /// Activity-monitor coefficients for active 3D gaming boost (`PROFILE_CUSTOM`).
 /// Targets 30% GFXCLK busyness (vs 60% in 3D_FULL_SCREEN / 80% in WINDOW_3D) and
-/// 20% FCLK busyness with a 10x faster PD error gain (-0.5 vs -0.05), so light
-/// indie games (<25% load at 1200 MHz) stay cool and quiet while partial-load
-/// 4K / bloom-off / crowded 3D scenes ramp clocks immediately without stalling.
+/// 20% FCLK busyness. PowerManager separately requests a board-specific GFXCLK
+/// floor during sustained activity so the idle periods between frames do not
+/// determine the clock available to the next frame.
 const GAME_BOOST_GFX_COEFFS: [i64; CUSTOM_PARAMS_COUNT] = [
     1,         // enable GFXCLK override
     1,         // FPS

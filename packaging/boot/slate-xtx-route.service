@@ -1,0 +1,19 @@
+[Unit]
+Description=Select the integrated GPU for new Mesa OpenGL clients under Slate VRAM pressure
+After=slate-xtx.service
+ConditionPathIsDirectory=/sys/bus/pci/drivers/slate_xtx_7900
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=render
+RuntimeDirectory=slate-xtx-route
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/slate-xtx-ctl watch-routing
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+PrivateTmp=yes
