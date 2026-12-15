@@ -631,6 +631,7 @@ pub fn show(cookie: u64, attribute: u32, bytes: &mut [u8]) -> i64 {
             moves: manager.throttle().stats,
             memory: manager.memory_info(),
             under_pressure: manager.throttle().under_pressure(),
+            launch_vram_bytes: manager.launch_vram_bytes(),
             fences_reserved: FENCE_RESERVE_OBJECTS,
             // SAFETY: a plain read of the pool's free count.
             fences_available: unsafe { slate_xtx_bridge_fence_reserve_available() },

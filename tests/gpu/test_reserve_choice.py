@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real control command against temporary PCI and udev directories."""
 import errno
+import os
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -156,18 +157,32 @@ with tempfile.TemporaryDirectory() as tmp:
         # Explicit dgpu override still targets dGPU even when tight.
         target, picked, _ = ctl.choose_render_gpu(slot, "dgpu", 2 << 30)
         assert (target, picked) == ("dgpu", slot)
-        # Pressure flag alone offloads to iGPU even if instantaneous free looks higher.
-        (card_dir / "mem_info_vram_used").write_text(f"{12 << 30}\n")
+        # A historical pressure flag or high occupancy alone cannot reject a game that fits.
+        (card_dir / "mem_info_vram_used").write_text(f"{21 << 30}\n")
         (reserve / "vram_moves").write_text("evictions 1\nunder_pressure 1\n")
-        target, picked, _ = ctl.choose_render_gpu(slot, "auto", 2 << 30)
-        assert (target, picked) == ("igpu", igpu)
-        # High VRAM occupancy (>= 75%, e.g. 20.5/24 GiB model) offloads to iGPU even before
-        # under_pressure flips or free falls below an explicit 2 GiB request.
-        (reserve / "vram_moves").write_text("evictions 0\nunder_pressure 0\n")
-        (card_dir / "mem_info_vram_used").write_text(f"{(20 << 30) + (512 << 20)}\n")
-        target, picked, reason = ctl.choose_render_gpu(slot, "auto", 2 << 30)
-        assert (target, picked) == ("igpu", igpu)
-        assert "full" in reason
+        assert ctl.choose_render_gpu(slot, "auto", 2 << 30)[:2] == ("dgpu", slot)
+        assert ctl.choose_render_gpu(slot, "auto", 4 << 30)[:2] == ("igpu", igpu)
+        # The kernel's ordinary-client budget is authoritative, even if raw free is higher.
+        (reserve / "vram_moves").write_text(f"launch_vram_bytes {2 << 30}\nunder_pressure 1\n")
+        assert ctl.choose_render_gpu(slot, "auto", 2 << 30)[:2] == ("dgpu", slot)
+        assert ctl.choose_render_gpu(slot, "auto", (2 << 30) + 1)[:2] == ("igpu", igpu)
+        assert ctl.choose_render_gpu(slot, "auto", 4 << 30, forced=slot)[:2] == ("dgpu", slot)
+        assert ctl.choose_render_gpu(slot, "auto", 1 << 30, forced=igpu)[:2] == ("igpu", igpu)
+        with patch.object(ctl, "integrated_gpu", return_value=None):
+            assert ctl.choose_render_gpu(slot, "auto", 4 << 30)[:2] == ("dgpu", slot)
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(root), "SteamAppId": "123"}):
+            cache = ctl.game_cache(["proton"], False)
+            assert ctl.game_budget(cache, None, 0) == 4 << 30
+            cache.parent.mkdir(parents=True)
+            cache.write_text(str(1536 << 20))
+            assert ctl.game_budget(cache, None, 0) == 1536 << 20
+            assert ctl.game_budget(cache, "5G", 0) == 5 << 30
+            assert ctl.game_budget(cache, "1G", 2 << 30) == 2 << 30
+            os.environ["SteamAppId"] = "456"
+            assert ctl.game_cache(["proton"], False) != cache
+        clients = "header\n77 1 0 0 512 0 256 256\n78 1 0 0 768 0 0 0\n80 1 0 0 333 0 0 0\n"
+        assert ctl.game_usage(clients, {"77", "78"}) == 1536 << 20
+        (reserve / "vram_moves").write_text("under_pressure 0\n")
         # Moderate usage (16/24 GiB = 66%, 8 GiB free) keeps apps on the dGPU.
         (card_dir / "mem_info_vram_used").write_text(f"{16 << 30}\n")
         target, picked, _ = ctl.choose_render_gpu(slot, "auto", 4 << 30)

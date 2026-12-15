@@ -641,6 +641,12 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.ledger.unprotected_pages(free) << VRAM_PAGE_SHIFT
     }
 
+    /// VRAM a new ordinary client can use without evicting existing allocations.
+    /// Exclude scanout, page tables, unused grants and the allocation safety margin.
+    pub fn launch_vram_bytes(&self) -> u64 {
+        self.promotion_space().saturating_sub(self.vram_safety_pages() << VRAM_PAGE_SHIFT)
+    }
+
     /// Opens a validation: the bytes this submission may move (RS07).
     pub(crate) fn begin_validate<B: MemoryBridge>(&mut self, bridge: &mut B) -> u64 {
         let now = bridge.now_ns();

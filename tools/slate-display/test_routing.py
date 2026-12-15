@@ -115,6 +115,12 @@ class TestRouting(unittest.TestCase):
         self.assertEqual((res["gpu"], res["power"]), ("", ""))
         self.assertFalse(self.local.exists())
 
+    def test_game_category_enables_peak_measurement_in_auto_mode(self):
+        data = DATA + b"Categories=ArcadeGame;Game;\n"
+        entry = routing.override(data, dict(id="auto"), False)
+        self.assertIn(b"run --offload auto --game -- /usr/bin/true", entry)
+        self.assertNotIn(b"--game", routing.override(DATA, dict(id="auto"), False))
+
     def test_coordinated_auto_offload(self):
         res = routing.request(dict(op="route", app=APP, gpu="auto", power=""))["apps"][0]
         self.assertEqual((res["gpu"], res["power"]), ("auto", ""))

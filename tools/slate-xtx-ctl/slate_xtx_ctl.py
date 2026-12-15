@@ -11,11 +11,14 @@ to slate_xtx_7900; amdgpu cards never have the directory.
 
 import argparse
 import ctypes
+import hashlib
 import json
 import re
 import fcntl
 import os
 import pathlib
+import select
+import shutil
 import struct
 import sys
 import tempfile
@@ -28,7 +31,6 @@ MODULE_RESERVE = pathlib.Path("/sys/module/slate_xtx_7900/parameters/reserved_vr
 MIN_MIB = 512
 MAX_GUI_MIB = 8192
 DEFAULT_MIN_FREE = "4G"
-HIGH_VRAM_OCCUPANCY_PCT = 75
 DRM_DIR = pathlib.Path("/sys/class/drm")
 DRI_DIR = pathlib.Path("/dev/dri")
 
@@ -483,36 +485,114 @@ def pci_device_ids(pci_slot):
         return None
 
 
-def vram_usage(card):
-    """Returns (free_bytes_or_None, total_bytes_or_None, under_pressure) for a Slate card."""
-    card_dir = DRIVER_DIR / card
-    free_bytes = None
-    total_bytes = None
-    try:
-        total = int((card_dir / "mem_info_vram_total").read_text().strip())
-        used = int((card_dir / "mem_info_vram_used").read_text().strip())
-        total_bytes = max(0, total)
-        free_bytes = max(0, total - used)
-    except (OSError, ValueError):
-        pass
-
-    under_pressure = False
-    try:
-        for line in (card_dir / "reserve" / "vram_moves").read_text().splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0] == "under_pressure":
-                under_pressure = int(parts[1]) != 0
-                break
-    except (OSError, ValueError):
-        pass
-
-    return free_bytes, total_bytes, under_pressure
-
-
 def vram_headroom(card):
-    """Returns (free_bytes_or_None, under_pressure) for a Slate card."""
-    free_bytes, _, under_pressure = vram_usage(card)
-    return free_bytes, under_pressure
+    """Prefer the kernel's admission budget. Older drivers only report raw usage."""
+    directory = DRIVER_DIR / card
+    pressure = False
+    try:
+        for line in (directory / "reserve/vram_moves").read_text().splitlines():
+            key, _, value = line.partition(" ")
+            if key == "launch_vram_bytes":
+                return max(0, int(value)), False
+            if key == "under_pressure":
+                pressure = int(value) != 0
+    except (OSError, ValueError):
+        pass
+    try:
+        total = int((directory / "mem_info_vram_total").read_text())
+        used = int((directory / "mem_info_vram_used").read_text())
+        if total > 0 and used >= 0:
+            return max(0, total - used), pressure
+    except (OSError, ValueError):
+        pass
+    return None, pressure
+
+
+def game_cache(program, game):
+    """Only track identified games. Store a byte count, never launch arguments."""
+    steam = os.environ.get("SteamAppId") or os.environ.get("SteamGameId", "")
+    if steam.isdecimal() and steam != "0":
+        identity = "steam:" + steam
+    elif game:
+        # Different desktop entries may use the same runner (Flatpak, Wine, etc.).
+        identity = (os.environ.get("GIO_LAUNCHED_DESKTOP_FILE")
+                    or shutil.which(program[0]) or str(pathlib.Path(program[0]).absolute()))
+    else:
+        return None
+    cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache")
+    return cache / "slate-display" / "game-vram" / hashlib.sha256(identity.encode()).hexdigest()
+
+
+def game_budget(cache, minimum, reservation):
+    if minimum:
+        return max(size_bytes(minimum), reservation)
+    if cache:
+        try:
+            peak = int(cache.read_text())
+            if peak > 0:
+                return max(peak, reservation)
+        except (OSError, ValueError):
+            pass
+    return reservation or size_bytes(DEFAULT_MIN_FREE)
+
+
+def game_usage(rows, pids):
+    # Count VRAM-preferring allocations even when Slate has moved them to RAM.
+    total = 0
+    for line in rows.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) == 8 and fields[0] in pids:
+            total += int(fields[4]) + int(fields[6])
+    return total << 20
+
+
+def learn_game_peak(card, cache):
+    """Observe this launch while exec preserves the game's PID and exit status."""
+    pid = os.getpid()
+    try:
+        handle = os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        return
+    try:
+        child = os.fork()
+    except OSError:
+        os.close(handle)
+        return
+    if child:
+        os.close(handle)
+        return
+    try:
+        os.setsid()
+        os.closerange(0, handle)
+        os.closerange(handle + 1, os.sysconf("SC_OPEN_MAX"))
+        poll = select.poll()
+        poll.register(handle, select.POLLIN)
+        clients = DRIVER_DIR / card / "reserve/reserve_clients"
+        peak = samples = 0
+        while not poll.poll(2000):
+            # Include a launcher's children (e.g. Proton), but never other games.
+            pending = [str(pid)]
+            pids = set()
+            while pending:
+                proc = pending.pop()
+                if proc in pids or proc == str(os.getpid()):
+                    continue
+                pids.add(proc)
+                try:
+                    pending.extend(pathlib.Path(f"/proc/{proc}/task/{proc}/children").read_text().split())
+                except OSError:
+                    pass
+            usage = game_usage(clients.read_text(), pids)
+            if usage:
+                peak = max(peak, usage)
+                samples += 1
+        if samples >= 3:
+            cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=cache.parent, mode="w", delete=False) as tmp:
+                tmp.write(f"{peak}\n")
+            os.replace(tmp.name, cache)
+    finally:
+        os._exit(0)
 
 
 def gpu_env(pci_slot):
@@ -578,12 +658,13 @@ def raise_oom_score_for_app(score=500):
         pass
 
 
-def choose_render_gpu(card, mode, required_bytes, program=()):
+def choose_render_gpu(card, mode, required_bytes, program=(), *, forced=None):
     """Selects ('dgpu'|'igpu', pci_slot, reason) dynamically under coordinated mode."""
     state = gui_state(card)
     igpu = state["integrated_card"]
     if mode == "auto":
-        forced = assigned_gpu_for_program(program)
+        if forced is None:
+            forced = assigned_gpu_for_program(program)
         if forced == card:
             return "dgpu", card, "pinned to eGPU"
         if igpu and forced == igpu:
@@ -596,15 +677,12 @@ def choose_render_gpu(card, mode, required_bytes, program=()):
         return "dgpu", card, "requested"
 
     if state["shared"] and igpu:
-        free_bytes, total_bytes, under_pressure = vram_usage(card)
-        if under_pressure:
-            return "igpu", igpu, "dGPU VRAM under pressure"
-        if free_bytes is not None and free_bytes < required_bytes:
-            return "igpu", igpu, f"dGPU free VRAM {free_bytes >> 20} MiB < {required_bytes >> 20} MiB"
-        if total_bytes and free_bytes is not None:
-            used_pct = ((total_bytes - free_bytes) * 100) // total_bytes
-            if used_pct >= HIGH_VRAM_OCCUPANCY_PCT:
-                return "igpu", igpu, f"dGPU VRAM {used_pct}% full ({free_bytes >> 20} MiB free)"
+        free, pressure = vram_headroom(card)
+        if free is not None:
+            reason = f"dGPU available {free >> 20} MiB, required {required_bytes >> 20} MiB"
+            return ("dgpu", card, reason) if free >= required_bytes else ("igpu", igpu, reason)
+        if pressure:
+            return "igpu", igpu, "VRAM budget unavailable and dGPU under pressure"
 
     return "dgpu", card, "dGPU has headroom"
 
@@ -616,8 +694,12 @@ def command_run(arguments):
         sys.exit("error: give a program after --")
 
     card = pick_card(arguments.card)
-    reserve_req = size_bytes(arguments.reserve) if arguments.reserve else 0
-    min_free = size_bytes(arguments.min_free) if arguments.min_free else (reserve_req or size_bytes(DEFAULT_MIN_FREE))
+    try:
+        reserve_req = size_bytes(arguments.reserve) if arguments.reserve else 0
+        if reserve_req < 0 or (arguments.min_free is not None and size_bytes(arguments.min_free) <= 0):
+            raise ValueError
+    except ValueError:
+        sys.exit("error: use a positive VRAM size such as 512M or 4G")
     forced_slot, saved_power = assigned_policy_for_program(arguments.program)
     if arguments.offload != "auto" or forced_slot == "auto":
         forced_slot = ""
@@ -625,7 +707,9 @@ def command_run(arguments):
     if app_power == "auto":
         app_power = ""
     effective_mode = "egpu" if forced_slot == card else ("igpu" if forced_slot else arguments.offload)
-    target, target_slot, reason = choose_render_gpu(card, arguments.offload, min_free, arguments.program)
+    cache = game_cache(arguments.program, arguments.game or app_power == "gaming")
+    min_free = game_budget(cache, arguments.min_free, reserve_req)
+    target, target_slot, reason = choose_render_gpu(card, arguments.offload, min_free, forced=forced_slot)
 
     fd = None
     if target == "dgpu" and (reserve_req or arguments.desktop):
@@ -652,7 +736,7 @@ def command_run(arguments):
             else:
                 sys.exit(f"error: reservation refused: {error.strerror}")
 
-    if app_power in APP_POWER_CODES:
+    if target == "dgpu" and app_power in APP_POWER_CODES:
         try:
             if fd is None:
                 fd = os.open(render_node(card), os.O_RDWR)
@@ -663,9 +747,13 @@ def command_run(arguments):
 
     if not arguments.desktop:
         raise_oom_score_for_app()
+        if cache and target == "dgpu":
+            learn_game_peak(card, cache)
     os.environ.update(gpu_env(target_slot))
-    if app_power:
+    if target == "dgpu" and app_power:
         os.environ["SLATE_XTX_APP_POWER"] = app_power
+    elif target == "igpu":
+        os.environ.pop("SLATE_XTX_APP_POWER", None)
     print(f"slate-xtx-ctl: rendering on {target} {target_slot} ({reason})", file=sys.stderr)
     os.execvp(arguments.program[0], arguments.program)
 
@@ -710,7 +798,8 @@ def main():
                      help="GPU routing policy (auto offloads to iGPU when coordinated mode is on and eGPU VRAM is tight)")
     run.add_argument("--power", choices=("auto", "power-saver", "balanced", "gaming", "compute"), default="auto",
                      help="optional per-application power plan held while the application runs")
-    run.add_argument("--min-free", help=f"free dGPU VRAM required before auto-offloading (default: --reserve or {DEFAULT_MIN_FREE})")
+    run.add_argument("--game", action="store_true", help="learn VRAM demand for later launches (automatic for Steam games and Gaming plan)")
+    run.add_argument("--min-free", help=f"required VRAM (default: reservation, previous game peak or {DEFAULT_MIN_FREE})")
     run.add_argument("--desktop", action="store_true", help="also register as a desktop client (root or master)")
     run.add_argument("program", nargs=argparse.REMAINDER)
     run.set_defaults(run=command_run)

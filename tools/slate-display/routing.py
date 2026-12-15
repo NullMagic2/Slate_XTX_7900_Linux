@@ -130,6 +130,9 @@ def override(data, gpu, local, power=""):
     ctl_parts = []
     if is_auto:
         ctl_parts.extend(["--offload", "auto"])
+        if any(b"Game" in line.split(b"=", 1)[1].split(b";")
+               for line in data.splitlines() if line.startswith(b"Categories=")):
+            ctl_parts.append("--game")
     if power:
         ctl_parts.extend(["--power", power])
     ctl_prefix = f"/usr/bin/slate-xtx-ctl run {' '.join(ctl_parts)} -- " if ctl_parts else ""

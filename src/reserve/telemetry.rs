@@ -105,6 +105,7 @@ pub struct Snapshot {
     /// amdgpu's memory figures, in bytes.
     pub memory: MemoryInfo,
     pub under_pressure: bool,
+    pub launch_vram_bytes: u64,
     /// Reserved fence objects and how many of them are free now.
     pub fences_reserved: u64,
     pub fences_available: u64,
@@ -181,6 +182,7 @@ pub fn write_attribute<W: Write + ?Sized>(out: &mut W, attribute: Attribute, sna
             writeln!(out, "throttled {}", moves.throttled)?;
             writeln!(out, "refused {}", moves.refused)?;
             writeln!(out, "pressure_events {}", moves.pressure_events)?;
+            writeln!(out, "launch_vram_bytes {}", snapshot.launch_vram_bytes)?;
             writeln!(out, "under_pressure {}", snapshot.under_pressure as u32)
         }
         Attribute::MemInfoVramTotal => writeln!(out, "{}", snapshot.memory.vram_total),

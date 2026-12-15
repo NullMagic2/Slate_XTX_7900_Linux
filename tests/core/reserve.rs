@@ -1274,6 +1274,9 @@ fn large_gpu_kfd_budget_deducts_safety_and_never_cannibalises_own_weights() {
     // On >=1 GiB GPUs, kfd_available_vram deducts 1/64 VRAM safety headroom (128 MiB on 8 GiB, capped at 256 MiB)
     // so the full reported budget actually passes admit_vram.
     let budget = manager.kfd_available_vram(model);
+    assert_eq!(manager.launch_vram_bytes(), budget);
+    let snapshot = Snapshot { launch_vram_bytes: budget, ..Snapshot::default() };
+    assert!(text(Attribute::VramMoves, &snapshot).lines().any(|line| line == format!("launch_vram_bytes {budget}")));
     let free_bytes = manager.ordinary_free_pages() * PAGE;
     assert_eq!(budget, free_bytes - 512 * MIB - 128 * MIB - slate_xtx::memory::vram::VM_RESERVED_VRAM);
 
@@ -1281,6 +1284,7 @@ fn large_gpu_kfd_budget_deducts_safety_and_never_cannibalises_own_weights() {
     pending.publish(&mut bridge).unwrap();
     assert_eq!(domain(&manager, weights), Domain::Vram);
     assert_eq!(manager.kfd_available_vram(model), 0);
+    assert_eq!(manager.launch_vram_bytes(), 0);
 
     // Over-allocating beyond the budget returns OutOfMemory instead of spilling to GTT or evicting own weights.
     assert!(matches!(

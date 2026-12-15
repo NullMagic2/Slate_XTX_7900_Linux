@@ -1,6 +1,6 @@
 # Slate Display
 
-Slate Display is the HexTk control panel included in the Slate XTX 7900 driver package. The panel uses the active session's Mutter display service, so it works independently of the Slate kernel package and needs no root access to adjust a monitor. It uses software rendering for the preview and an X11 window through Xwayland on GNOME Wayland. Opening the panel leaves the boot menu and login settings unchanged.
+Slate Display is the HexTk control panel included in the Slate XTX 7900 driver package. The panel uses the active session's Mutter display service, so it works independently of the Slate kernel package and needs no root access to adjust a monitor. It uses HexTk windows on X11 and Wayland and leaves the window decorations to the desktop or HexTk. Opening the panel leaves the boot menu and login settings unchanged.
 
 ## Choose a GPU for an application
 
@@ -31,6 +31,34 @@ Mesa uses DRI_PRIME with the chosen PCI address. Slate also requests PRIME offlo
 when a single proprietary NVIDIA target is available. Direct terminal launches,
 activation by another service, app-specific GPU choices and sandbox restrictions
 can bypass the request. Recheck assignments after moving PCI devices.
+
+## Automatic game routing
+
+With shared memory enabled and both GPUs available, a coordinated launch uses
+the XTX if the game fits its available VRAM. Otherwise it selects the integrated
+GPU. Explicit GPU assignments take priority. The choice is made at launch and
+does not migrate a running game. Use `slate-xtx-ctl run --game -- %command%`
+in Steam launch options, or run a game from a terminal with
+
+```sh
+slate-xtx-ctl run --game -- /path/to/game
+slate-xtx-ctl run --game --min-free 6G -- /path/to/game
+```
+
+An explicit size overrides the estimate. A VRAM reservation sets a lower bound.
+With no measurement or request, the launcher estimates 4 GiB. The kernel reports
+available VRAM after display, kernel and client reservations. Older drivers
+use the raw free VRAM reading.
+
+Steam game IDs, the Gaming power plan, newly assigned coordinated Game menu
+entries and `--game` enable peak sampling on the XTX. A helper samples Slate's
+memory counters every two seconds until the game exits. It counts VRAM and
+allocations that prefer VRAM but spilled into system RAM. It saves the peak
+byte count after at least three nonempty samples under
+`$XDG_CACHE_HOME/slate-display/game-vram` (normally in `~/.cache`), keyed
+by a hash of the game ID, desktop launcher or executable. Short runs, detached
+launchers and changes to graphics settings can make the estimate incomplete.
+Integrated GPU runs leave the previous estimate intact.
 
 ## Video RAM Coordination
 
