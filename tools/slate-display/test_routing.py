@@ -115,6 +115,22 @@ class TestRouting(unittest.TestCase):
         self.assertEqual((res["gpu"], res["power"]), ("", ""))
         self.assertFalse(self.local.exists())
 
+    def test_coordinated_auto_offload(self):
+        res = routing.request(dict(op="route", app=APP, gpu="auto", power=""))["apps"][0]
+        self.assertEqual((res["gpu"], res["power"]), ("auto", ""))
+        text = self.local.read_text()
+        self.assertIn("/usr/bin/slate-xtx-ctl run --offload auto -- /usr/bin/true", text)
+        self.assertNotIn("DRI_PRIME=", text)
+
+        res = routing.request(dict(op="route", app=APP, gpu="auto", power="balanced"))["apps"][0]
+        self.assertEqual((res["gpu"], res["power"]), ("auto", "balanced"))
+        text = self.local.read_text()
+        self.assertIn("/usr/bin/slate-xtx-ctl run --offload auto --power balanced -- /usr/bin/true", text)
+
+        res = routing.request(dict(op="route", app=APP, gpu="", power=""))["apps"][0]
+        self.assertEqual((res["gpu"], res["power"]), ("", ""))
+        self.assertFalse(self.local.exists())
+
     def test_app_scope_and_executable(self):
         proc = self.root / "proc"
         pid = proc / "111"

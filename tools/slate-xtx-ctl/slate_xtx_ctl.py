@@ -27,7 +27,8 @@ RULES_DIR = pathlib.Path("/etc/udev/rules.d")
 MODULE_RESERVE = pathlib.Path("/sys/module/slate_xtx_7900/parameters/reserved_vram_mb")
 MIN_MIB = 512
 MAX_GUI_MIB = 8192
-DEFAULT_MIN_FREE = "2G"
+DEFAULT_MIN_FREE = "4G"
+HIGH_VRAM_OCCUPANCY_PCT = 75
 DRM_DIR = pathlib.Path("/sys/class/drm")
 DRI_DIR = pathlib.Path("/dev/dri")
 
@@ -482,13 +483,15 @@ def pci_device_ids(pci_slot):
         return None
 
 
-def vram_headroom(card):
-    """Returns (free_bytes_or_None, under_pressure) for a Slate card."""
+def vram_usage(card):
+    """Returns (free_bytes_or_None, total_bytes_or_None, under_pressure) for a Slate card."""
     card_dir = DRIVER_DIR / card
     free_bytes = None
+    total_bytes = None
     try:
         total = int((card_dir / "mem_info_vram_total").read_text().strip())
         used = int((card_dir / "mem_info_vram_used").read_text().strip())
+        total_bytes = max(0, total)
         free_bytes = max(0, total - used)
     except (OSError, ValueError):
         pass
@@ -503,6 +506,12 @@ def vram_headroom(card):
     except (OSError, ValueError):
         pass
 
+    return free_bytes, total_bytes, under_pressure
+
+
+def vram_headroom(card):
+    """Returns (free_bytes_or_None, under_pressure) for a Slate card."""
+    free_bytes, _, under_pressure = vram_usage(card)
     return free_bytes, under_pressure
 
 
@@ -587,11 +596,15 @@ def choose_render_gpu(card, mode, required_bytes, program=()):
         return "dgpu", card, "requested"
 
     if state["shared"] and igpu:
-        free_bytes, under_pressure = vram_headroom(card)
+        free_bytes, total_bytes, under_pressure = vram_usage(card)
         if under_pressure:
             return "igpu", igpu, "dGPU VRAM under pressure"
         if free_bytes is not None and free_bytes < required_bytes:
             return "igpu", igpu, f"dGPU free VRAM {free_bytes >> 20} MiB < {required_bytes >> 20} MiB"
+        if total_bytes and free_bytes is not None:
+            used_pct = ((total_bytes - free_bytes) * 100) // total_bytes
+            if used_pct >= HIGH_VRAM_OCCUPANCY_PCT:
+                return "igpu", igpu, f"dGPU VRAM {used_pct}% full ({free_bytes >> 20} MiB free)"
 
     return "dgpu", card, "dGPU has headroom"
 
@@ -606,7 +619,7 @@ def command_run(arguments):
     reserve_req = size_bytes(arguments.reserve) if arguments.reserve else 0
     min_free = size_bytes(arguments.min_free) if arguments.min_free else (reserve_req or size_bytes(DEFAULT_MIN_FREE))
     forced_slot, saved_power = assigned_policy_for_program(arguments.program)
-    if arguments.offload != "auto":
+    if arguments.offload != "auto" or forced_slot == "auto":
         forced_slot = ""
     app_power = saved_power if getattr(arguments, "power", "auto") == "auto" else arguments.power
     if app_power == "auto":

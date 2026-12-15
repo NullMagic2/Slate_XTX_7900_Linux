@@ -12,10 +12,10 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use slate_xtx::device::probe::{with_power, with_user_queues};
+use slate_xtx::device::probe::{sync_userq_power, with_user_queues};
 use slate_xtx::error::{Error, Result};
 use slate_xtx::ip::gfx11::{USERQ_CSA_SIZE, USERQ_EOP_SIZE, USERQ_SHADOW_SIZE};
-use slate_xtx::ip::{mqd_v11, sdma6};
+use slate_xtx::ip::{mes11, mqd_v11, sdma6};
 use slate_xtx::memory::bo::BoId;
 use slate_xtx::memory::fences::{FenceOps, Usage};
 use slate_xtx::memory::manager::FILE_CAPACITY;
@@ -226,15 +226,153 @@ pub fn detach(index: usize) {
         let _ = device.userq.fences.take_area();
     });
     SEQ64_PAGE.forget(index);
+    MES_PAGE_POOL.forget(index);
 }
 
-/// Gives a destroyed queue's or closed process's kernel pages back to memory.
-pub(crate) fn free_released(state: &mut MemoryState, released: &[Released]) {
-    for entry in released {
-        for page in entry.pages.iter().flatten() {
-            state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, page.bo);
+/// Kind of MES-referenced kernel page. Each kind lives in its own device-wide FIFO
+/// pool and is never returned to the user VRAM buddy allocator while the device is
+/// bound, preventing MES firmware from ever overwriting a live user command buffer
+/// or surface if it retains a cached context pointer after teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MesPageKind {
+    ProcCtx,
+    GangCtx,
+    Mqd,
+}
+
+const MES_MQD_POOL_BYTES: u64 =
+    ((mqd_v11::gfx::SIZE_DW as u64 * 4) + GPU_PAGE_BYTES).next_multiple_of(GPU_PAGE_BYTES);
+
+impl MesPageKind {
+    const fn bytes(self) -> u64 {
+        match self {
+            MesPageKind::ProcCtx => PROC_CTX_BYTES,
+            MesPageKind::GangCtx => GANG_CTX_BYTES,
+            MesPageKind::Mqd => MES_MQD_POOL_BYTES,
         }
     }
+}
+
+struct PageRing<const N: usize> {
+    entries: [Option<KernelPage>; N],
+    head: usize,
+    len: usize,
+}
+
+impl<const N: usize> PageRing<N> {
+    const fn new() -> Self {
+        Self { entries: [None; N], head: 0, len: 0 }
+    }
+
+    fn pop(&mut self) -> Option<KernelPage> {
+        if self.len == 0 {
+            return None;
+        }
+        let page = self.entries[self.head].take();
+        self.head = (self.head + 1) % N;
+        self.len -= 1;
+        page
+    }
+
+    fn push(&mut self, page: KernelPage) {
+        if self.len < N {
+            let tail = (self.head + self.len) % N;
+            self.entries[tail] = Some(page);
+            self.len += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        for slot in self.entries.iter_mut() {
+            *slot = None;
+        }
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+struct DeviceMesPool {
+    proc_ctx: PageRing<{ slate_xtx::userq::manager::MAX_USERQ_PROCESSES }>,
+    gang_ctx: PageRing<MAX_USER_QUEUES>,
+    mqd: PageRing<MAX_USER_QUEUES>,
+}
+
+impl DeviceMesPool {
+    const fn new() -> Self {
+        Self { proc_ctx: PageRing::new(), gang_ctx: PageRing::new(), mqd: PageRing::new() }
+    }
+
+    fn pop(&mut self, kind: MesPageKind) -> Option<KernelPage> {
+        match kind {
+            MesPageKind::ProcCtx => self.proc_ctx.pop(),
+            MesPageKind::GangCtx => self.gang_ctx.pop(),
+            MesPageKind::Mqd => self.mqd.pop(),
+        }
+    }
+
+    fn push(&mut self, kind: MesPageKind, page: KernelPage) {
+        match kind {
+            MesPageKind::ProcCtx => self.proc_ctx.push(page),
+            MesPageKind::GangCtx => self.gang_ctx.push(page),
+            MesPageKind::Mqd => self.mqd.push(page),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.proc_ctx.clear();
+        self.gang_ctx.clear();
+        self.mqd.clear();
+    }
+}
+
+struct MesPagePools {
+    pools: [UnsafeCell<DeviceMesPool>; MAX_DEVICES],
+}
+
+// SAFETY: each cell is accessed only under the memory lock of its index (or during
+// detach after every user has stopped).
+unsafe impl Sync for MesPagePools {}
+
+impl MesPagePools {
+    fn pop(&self, index: usize, kind: MesPageKind) -> Option<KernelPage> {
+        let cell = self.pools.get(index)?;
+        // SAFETY: the caller holds the memory lock of index.
+        unsafe { (*cell.get()).pop(kind) }
+    }
+
+    fn push(&self, index: usize, kind: MesPageKind, page: KernelPage) {
+        if let Some(cell) = self.pools.get(index) {
+            // SAFETY: the caller holds the memory lock of index.
+            unsafe { (*cell.get()).push(kind, page) };
+        }
+    }
+
+    fn forget(&self, index: usize) {
+        if let Some(cell) = self.pools.get(index) {
+            // SAFETY: detach runs after every user of the cell stopped, before memory::detach.
+            unsafe { (*cell.get()).clear() };
+        }
+    }
+}
+
+static MES_PAGE_POOL: MesPagePools =
+    MesPagePools { pools: [const { UnsafeCell::new(DeviceMesPool::new()) }; MAX_DEVICES] };
+
+/// Allocates or reuses a zeroed, device-owned MES page under the memory lock of index.
+pub(crate) fn mes_page(index: usize, state: &mut MemoryState, kind: MesPageKind) -> Result<KernelPage> {
+    let bytes = kind.bytes();
+    if let Some(page) = MES_PAGE_POOL.pop(index, kind) {
+        state.manager.zero_kernel_page(&mut state.bridge, page.vram_offset, bytes)?;
+        return Ok(page);
+    }
+    let (bo, vram_offset, gpu_addr) =
+        state.manager.create_device_kernel_page(&mut state.bridge, &mut state.fences, bytes)?;
+    Ok(KernelPage { bo, vram_offset, gpu_addr })
+}
+
+/// Returns a retired MES page to its isolated FIFO pool under the memory lock of index.
+pub(crate) fn recycle_mes_page(index: usize, kind: MesPageKind, page: KernelPage) {
+    MES_PAGE_POOL.push(index, kind, page);
 }
 
 /// Runs a user-queue ioctl; None when the number belongs to another subsystem. Kept
@@ -341,17 +479,6 @@ fn check_vas(state: &MemoryState, file: FileId, input: &UserqIn, mqd: &UserMqd) 
     Ok((vas, wptr_bo))
 }
 
-/// AMDGPU_MQD_SIZE_ALIGN of the engine's MQD.
-pub(crate) fn mqd_bytes(hw_ip: u32) -> u64 {
-    let dwords = match hw_ip {
-        HW_IP_GFX => mqd_v11::gfx::SIZE_DW,
-        HW_IP_COMPUTE => mqd_v11::compute::SIZE_DW,
-        _ => mqd_v11::sdma::SIZE_DW,
-    };
-
-    (dwords as u64 * 4 + GPU_PAGE_BYTES).next_multiple_of(GPU_PAGE_BYTES)
-}
-
 /// A kernel page of the memory manager for the user-queue manager.
 pub(crate) fn kernel_page(state: &mut MemoryState, owner: FileId, bytes: u64) -> Result<KernelPage> {
     let (bo, vram_offset, gpu_addr) =
@@ -394,7 +521,7 @@ fn create_locked(
 
     ensure_seq64(index, state, file, facts, max_pfn)?;
     if !facts.has_proc_ctx {
-        let page = kernel_page(state, file, PROC_CTX_BYTES)?;
+        let page = mes_page(index, state, MesPageKind::ProcCtx)?;
         let kept = with_device(index, |_, device| match device.userq.process_mut(file.0) {
             Some(process) if process.proc_ctx.is_none() => {
                 process.proc_ctx = Some(page);
@@ -403,15 +530,15 @@ fn create_locked(
             _ => false,
         });
         if kept != Some(true) {
-            state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, page.bo);
+            recycle_mes_page(index, MesPageKind::ProcCtx, page);
         }
     }
 
-    let mqd_page = kernel_page(state, file, mqd_bytes(input.ip_type))?;
-    let gang_ctx = match kernel_page(state, file, GANG_CTX_BYTES) {
+    let mqd_page = mes_page(index, state, MesPageKind::Mqd)?;
+    let gang_ctx = match mes_page(index, state, MesPageKind::GangCtx) {
         Ok(page) => page,
         Err(error) => {
-            state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, mqd_page.bo);
+            recycle_mes_page(index, MesPageKind::Mqd, mqd_page);
             return Err(error);
         }
     };
@@ -459,8 +586,8 @@ fn create_locked(
             Ok(queue_id)
         }
         Err(error) => {
-            state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, mqd_page.bo);
-            state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, gang_ctx.bo);
+            recycle_mes_page(index, MesPageKind::Mqd, mqd_page);
+            recycle_mes_page(index, MesPageKind::GangCtx, gang_ctx);
             Err(error)
         }
     }
@@ -603,14 +730,19 @@ pub(crate) fn destroy(index: usize, file: FileId, queue_id: u32) -> Result<()> {
         let _ = wait_user_fence(index, driver, seqno, LAST_FENCE_WAIT_MS);
     }
 
-    let released = with_memory(index, |state| {
+    let released = with_memory(index, |_state| {
         let released = with_device(index, |bridge, device| {
             let slot = device.userq.find(file.0, queue_id).ok_or(Error::NoEntry)?;
             with_user_queues(bridge, device, |hw, s, userq, _, objects| userq.destroy(hw, s, objects, slot))?
         })
         .ok_or(Error::NoDevice)??;
 
-        free_released(state, &[released]);
+        if let Some(mqd) = released.pages[0] {
+            recycle_mes_page(index, MesPageKind::Mqd, mqd);
+        }
+        if let Some(gang) = released.pages[1] {
+            recycle_mes_page(index, MesPageKind::GangCtx, gang);
+        }
         Ok::<Released, Error>(released)
     })
     .ok_or(Error::NoDevice)??;
@@ -1196,9 +1328,16 @@ pub fn file_close(cookie: u64, file: u32) {
         let _ = destroy(index, FileId(file), *queue_id);
     }
 
-    let _ = with_memory(index, |state| {
-        if let Some(released) = with_device(index, |_, device| device.userq.close_process(file)).flatten() {
-            free_released(state, &[released]);
+    let _ = with_memory(index, |_state| {
+        let released = with_device(index, |bridge, device| {
+            if let Some(addr) = device.userq.proc_ctx_addr(file) {
+                let _ = with_user_queues(bridge, device, |hw, s, _, _, _| mes11::flush_process_ctx(hw, s, addr));
+            }
+            device.userq.close_process(file)
+        })
+        .flatten();
+        if let Some(proc_ctx) = released.and_then(|entry| entry.pages[0]) {
+            recycle_mes_page(index, MesPageKind::ProcCtx, proc_ctx);
         }
     });
 }
@@ -1207,11 +1346,13 @@ pub fn file_close(cookie: u64, file: u32) {
 /// readers hear their queues leave (kgd2kfd_suspend).
 pub fn suspend(index: usize, s0ix: bool) -> Result<()> {
     crate::kfd::note_suspend(index, true);
-    with_device(index, |bridge, device| {
+    let suspended = with_device(index, |bridge, device| {
         with_user_queues(bridge, device, |hw, s, userq, _, _| userq.suspend(hw, s, s0ix))
     })
     .map(|result| result.and_then(|inner| inner))
-    .unwrap_or(Ok(()))
+    .unwrap_or(Ok(()));
+    report_runtime(index);
+    suspended
 }
 
 /// amdgpu_userq_resume, from the power code after the blocks resumed (kgd2kfd_resume).
@@ -1221,19 +1362,30 @@ pub fn resume(index: usize, s0ix: bool) -> Result<()> {
     })
     .map(|result| result.and_then(|inner| inner))
     .unwrap_or(Ok(()));
+    report_runtime(index);
     crate::kfd::note_suspend(index, false);
     resumed
 }
 
-/// Runtime PM stays awake while a user queue is mapped (power::report_user_queues).
+/// Runtime PM, GFXOFF and SMU compute profile stay synchronised with mapped user queues.
 pub(crate) fn report_runtime(index: usize) {
     let _ = with_device(index, |bridge, device| {
         crate::power::report_user_queues(index, device.userq.any_mapped());
-        let active = device.userq.has_kfd_queues();
-        // Keep the queue snapshot and the transition under the same device lock.
-        // Like amdgpu, a power profile failure must not invalidate a live queue.
-        if let Ok(Err(error)) = with_power(bridge, device, |hw, power, _| power.set_kfd_compute_active(hw, active)) {
-            crate::log(crate::LOG_WARNING, format_args!("KFD compute profile active={}: {:?}", active, error));
+        // Keep the queue snapshot, GFXOFF hold and SMU transition under the same device
+        // lock. Like amdgpu, a power profile failure must not invalidate a live queue.
+        if let Err(error) = sync_userq_power(bridge, device) {
+            crate::log(
+                crate::LOG_WARNING,
+                format_args!(
+                    "userq power sync (mapped={}, kfd={}): {:?}",
+                    device.userq.any_mapped(),
+                    device.userq.has_kfd_queues(),
+                    error
+                ),
+            );
         }
+        // SAFETY: reads the monotonic millisecond clock.
+        let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
+        crate::power::arm_power_work_locked(index, device, now_ms);
     });
 }

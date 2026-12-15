@@ -541,6 +541,15 @@ fn poll<H: Hardware>(hw: &mut H, dword: u32, mask: u32) -> Result<()> {
     Err(Error::TimedOut)
 }
 
+/// Invalidates the MMHUB's private L2 cache (CID2) and reads back to complete it
+/// (gmc_v11_0_flush_gpu_tlb / mmhub_v3_0).
+pub fn invalidate_mmhub_private_l2<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
+    let private = hw.read(MMHUB_REGS.bank_select_reserved_cid2)? | RESERVED_CACHE_PRIVATE_INVALIDATION;
+    hw.write(MMHUB_REGS.bank_select_reserved_cid2, private)?;
+    hw.read(MMHUB_REGS.bank_select_reserved_cid2)?;
+    Ok(())
+}
+
 /// Flushes the TLB of one VMID through engine 17 with register writes, the path upstream
 /// uses before KIQ or MES run. The MMHUB brackets it with the engine semaphore.
 pub fn flush_tlb<H: Hardware>(hw: &mut H, hub: &HubRegs, vmid: u32, flush_type: u32) -> Result<()> {
@@ -563,9 +572,7 @@ pub fn flush_tlb<H: Hardware>(hw: &mut H, hub: &HubRegs, vmid: u32, flush_type: 
 
     // The MMHUB also needs a private L2 invalidation, read back to complete it.
     if hub.kind == HubKind::Mmhub {
-        let private = hw.read(hub.bank_select_reserved_cid2)? | RESERVED_CACHE_PRIVATE_INVALIDATION;
-        hw.write(hub.bank_select_reserved_cid2, private)?;
-        hw.read(hub.bank_select_reserved_cid2)?;
+        invalidate_mmhub_private_l2(hw)?;
     }
 
     acked

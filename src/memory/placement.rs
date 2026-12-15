@@ -435,6 +435,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
             } else {
                 false
             };
+            if domain == Domain::Vram
+                && error == Error::OutOfMemory
+                && self.reap_pending
+                && self.drain_pending_vram_reap(bridge, fences)
+            {
+                continue;
+            }
             if domain == Domain::Vram && error == Error::OutOfMemory && !self.fits_after_eviction(id, mode) {
                 self.note_refused();
                 return Err(error);
@@ -504,13 +511,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 self.vram_attached(id, charge);
 
                 // On real GPUs (>= 1 GiB VRAM), proactively enter pressure once
-                // unprotected free VRAM drops below the low watermark so subsequent
-                // allocations spill to GTT before VRAM hits exhaustion.
-                if self.vram_safety_pages() != 0 {
-                    let total = self.vram.total_pages() << VRAM_PAGE_SHIFT;
-                    if self.promotion_space() < crate::reserve::pressure::low_watermark(total) {
-                        self.note_vram_pressure(bridge);
-                    }
+                // unprotected free VRAM drops below the effective low watermark so
+                // subsequent ordinary allocations spill to GTT before VRAM hits exhaustion.
+                if self.vram_safety_pages() != 0 && self.promotion_space() < self.pressure_low_watermark() {
+                    self.note_vram_pressure(bridge);
                 }
             }
             Domain::Gtt | Domain::Cpu => {
@@ -580,7 +584,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Writes value over every page of a VRAM placement: on the copy engine when it is
     /// ready (returning its fence), else through BAR 0. value repeats a 32-bit pattern.
-    fn fill_vram<B: MemoryBridge>(&self, bridge: &mut B, chain: &Chain, value: u64) -> Result<Option<FenceRef>> {
+    pub(crate) fn fill_vram<B: MemoryBridge>(&self, bridge: &mut B, chain: &Chain, value: u64) -> Result<Option<FenceRef>> {
         if bridge.copy_engine_ready() {
             let mut last = None;
             let base = self.vram_start;
@@ -598,6 +602,31 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.fill_vram_cpu(bridge, chain, value)?;
 
         Ok(None)
+    }
+
+    /// Waits for in-flight kernel fences (such as async VRAM wipes) on released VRAM
+    /// buffers and reaps them before evicting live buffers or failing OutOfMemory.
+    fn drain_pending_vram_reap<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F) -> bool {
+        let mut freed = 0u32;
+        // Two passes handle a released buffer whose initial clear fence finishes on pass 1
+        // and starts an async VRAM_WIPE_ON_RELEASE wipe fence that completes on pass 2.
+        for _ in 0..2 {
+            for slot in 0..self.bos.len() {
+                let record = &self.bos[slot];
+                if record.state == BoState::Released && !record.vram.is_empty() {
+                    if let Some(fence) = record.kernel_fence {
+                        if !fences.is_signaled(&fence) {
+                            let _ = fences.wait(&fence, MOVE_IDLE_WAIT_MS);
+                        }
+                    }
+                }
+            }
+            freed += self.reap(bridge, fences);
+            if freed > 0 || !self.reap_pending {
+                break;
+            }
+        }
+        freed > 0
     }
 
     /// Frees the backing of a record: wipes VRAM_WIPE_ON_RELEASE VRAM, unbinds GART,
@@ -621,16 +650,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let mut chain = core::mem::take(&mut self.bos[slot].vram);
 
         if !chain.is_empty() {
-            // Clear new allocations on allocation. A queued clear on free
-            // could write into pages already reused by a CPU access or another ring.
+            // Asynchronous wipes run in try_destroy and hold the VRAM until the copy
+            // engine fence signals; only fall back to synchronous CPU wipe here when
+            // no copy engine wiped the buffer first.
             let flags = self.bos[slot].flags;
 
-            if flags & create::VRAM_WIPE_ON_RELEASE != 0 {
-                if self.vram.is_visible(&chain) {
-                    let _ = self.fill_vram_cpu(bridge, &chain, POISON);
-                } else {
-                    let _ = self.fill_vram(bridge, &chain, POISON);
-                }
+            if flags & create::VRAM_WIPE_ON_RELEASE != 0 && self.vram.is_visible(&chain) {
+                let _ = self.fill_vram_cpu(bridge, &chain, POISON);
             }
 
             self.vram_detached(id, &chain);

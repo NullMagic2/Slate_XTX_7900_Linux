@@ -12,7 +12,7 @@
 use core::ops::DerefMut;
 
 use crate::error::{Error, Result};
-use crate::memory::bo::{BoId, BoRecord, BoRef, BoState, Domain, Metadata, Placement};
+use crate::memory::bo::{create, BoId, BoRecord, BoRef, BoState, Domain, Metadata, Placement};
 use crate::memory::bridge::MemoryBridge;
 use crate::memory::extents::Extent;
 use crate::memory::fences::{FenceOps, FenceSet, Usage};
@@ -179,7 +179,7 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) max_pfn: u64,
     pub(crate) job_pins: u64,
     /// Released buffers and closed VMs waiting for their last GPU users.
-    reap_pending: bool,
+    pub(crate) reap_pending: bool,
     /// Advances on every use; BoRecord::last_use samples it.
     pub(crate) use_clock: u64,
     /// The current CS reservation, 0 when none is active.
@@ -649,10 +649,39 @@ impl<S: MemoryStorage> MemoryManager<S> {
             }
         }
 
+        // Wipe VRAM_WIPE_ON_RELEASE allocations asynchronously on the copy engine so
+        // releasing multi-GiB KFD buffers never stalls the global memory lock on CPU
+        // BAR 0 writes, and keep the extents owned until the wipe fence signals.
+        let slot = id.slot as usize;
+        if self.bos[slot].flags & create::VRAM_WIPE_ON_RELEASE != 0
+            && !self.bos[slot].vram.is_empty()
+            && bridge.copy_engine_ready()
+        {
+            let chain = self.bos[slot].vram;
+            match self.fill_vram(bridge, &chain, crate::memory::placement::POISON) {
+                Ok(Some(fence)) => {
+                    let record = &mut self.bos[slot];
+                    record.flags &= !create::VRAM_WIPE_ON_RELEASE;
+                    record.kernel_fence = Some(fence);
+                    return false;
+                }
+                Ok(None) => {
+                    self.bos[slot].flags &= !create::VRAM_WIPE_ON_RELEASE;
+                }
+                Err(_) => {}
+            }
+        }
+
         self.free_backing(bridge, id);
         self.clear_slot(id);
 
         true
+    }
+
+    /// True when at least one released buffer (including async VRAM wipes) or closing VM
+    /// is waiting for `reap` once its fences signal.
+    pub fn has_reap_pending(&self) -> bool {
+        self.reap_pending
     }
 
     /// Frees released buffers whose jobs have finished; called before each locked
@@ -714,7 +743,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             self.job_pins = self.job_pins.saturating_sub(1);
         }
 
-        self.try_destroy(bridge, fences, pin.id);
+        self.reap_or_defer(bridge, fences, pin.id);
     }
 
     /// Checks that every listed buffer is still live (amdgpu_cs_parser_bos) and marks

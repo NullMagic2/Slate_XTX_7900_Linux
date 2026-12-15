@@ -134,8 +134,6 @@ pub struct KfdCpu {
 
 /// The TBA/TMA and MQD pages are GPU pages; a gang context is one page.
 const GPU_PAGE_BYTES: u64 = 4096;
-const GANG_CTX_BYTES: u64 = 4096;
-const PROC_CTX_BYTES: u64 = 4096;
 /// The topology generation (generation_count): one GPU, added once.
 const TOPOLOGY_GENERATION: u32 = 1;
 /// SET_CU_MASK takes whole 32-bit words, at most the node's CUs (four words cover 96).
@@ -1115,7 +1113,7 @@ fn ensure_proc_ctx(index: usize, state: &mut MemoryState, file: FileId) -> Resul
         return Ok(());
     }
 
-    let page = crate::userq::kernel_page(state, file, PROC_CTX_BYTES)?;
+    let page = crate::userq::mes_page(index, state, crate::userq::MesPageKind::ProcCtx)?;
     let pd_addr = state.manager.vm(file)?.pd_address();
     let kept = with_device(index, |_, device| match device.userq.process_mut(file.0) {
         Some(process) if process.proc_ctx.is_none() => {
@@ -1127,7 +1125,7 @@ fn ensure_proc_ctx(index: usize, state: &mut MemoryState, file: FileId) -> Resul
     });
 
     if kept != Some(true) {
-        state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, page.bo);
+        crate::userq::recycle_mes_page(index, crate::userq::MesPageKind::ProcCtx, page);
     }
     Ok(())
 }
@@ -1591,7 +1589,7 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
     let bytes = args.n_devices as usize * 4;
     KernelUser.copy_from_user(args.device_ids, &mut ids[..bytes])?;
 
-    let (done, flush_device) = with_kfd(|kfd| -> Result<(u32, Option<usize>)> {
+    let (done, flush_device) = with_kfd(|kfd| -> Result<(u32, Option<(usize, u32)>)> {
         let gpu_id = handle_gpu_id(args.handle);
         for id in 0..args.n_devices as usize {
             if read_u32(&ids, id * 4)? != gpu_id {
@@ -1606,23 +1604,26 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
             .filter(|entry| entry.used)
             .ok_or(Error::InvalidArgument)?;
 
-        let mut flush_device = None;
+        let mut flush = None;
         if entry.mapped != map {
             let held = *entry;
             with_memory(bound.index, |state| map_allocation(state, bound.file, &held, map))
                 .ok_or(Error::NoDevice)??;
             entry.mapped = map;
 
-            if !map {
-                flush_device = Some(bound.index);
-            }
+            let flush_type = if map {
+                slate_xtx::ip::gmc11::FLUSH_TYPE_LEGACY
+            } else {
+                TLB_FLUSH_HEAVYWEIGHT
+            };
+            flush = Some((bound.index, flush_type));
         }
 
-        Ok((args.n_devices, flush_device))
+        Ok((args.n_devices, flush))
     })?;
 
-    if let Some(index) = flush_device {
-        flush_user_tlbs(index);
+    if let Some((index, flush_type)) = flush_device {
+        flush_user_tlbs_with(index, flush_type);
     }
 
     uapi::write_n_success(arg, done)
@@ -1634,6 +1635,11 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
 /// teardown unmaps never starve the desktop on the device lock.
 #[inline(never)]
 fn flush_user_tlbs(index: usize) {
+    flush_user_tlbs_with(index, TLB_FLUSH_HEAVYWEIGHT);
+}
+
+#[inline(never)]
+fn flush_user_tlbs_with(index: usize, flush_type: u32) {
     if crate::recovery::mes_backoff_active(index) {
         return;
     }
@@ -1645,7 +1651,7 @@ fn flush_user_tlbs(index: usize) {
             let mut pending = VMID_UQ_MASK;
             while pending != 0 {
                 let vmid = pending.trailing_zeros();
-                slate_xtx::ip::mes11::flush_tlb(hw, s, vmid, TLB_FLUSH_HEAVYWEIGHT)?;
+                slate_xtx::ip::mes11::flush_tlb(hw, s, vmid, flush_type)?;
                 pending &= pending - 1;
             }
             Ok(())
@@ -1869,12 +1875,12 @@ fn create_queue_hw(
         let max_pfn = state.manager.max_pfn();
         ensure_proc_ctx(index, state, file)?;
 
-        let mqd_bytes = if compute { crate::userq::mqd_bytes(HW_IP_COMPUTE) } else { GPU_PAGE_BYTES };
-        let mqd_page = crate::userq::kernel_page(state, file, mqd_bytes).inspect_err(fail("MQD page"))?;
-        let gang_ctx = match crate::userq::kernel_page(state, file, GANG_CTX_BYTES) {
+        let mqd_page =
+            crate::userq::mes_page(index, state, crate::userq::MesPageKind::Mqd).inspect_err(fail("MQD page"))?;
+        let gang_ctx = match crate::userq::mes_page(index, state, crate::userq::MesPageKind::GangCtx) {
             Ok(page) => page,
             Err(error) => {
-                state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, mqd_page.bo);
+                crate::userq::recycle_mes_page(index, crate::userq::MesPageKind::Mqd, mqd_page);
                 return Err(error);
             }
         };
@@ -1961,8 +1967,8 @@ fn create_queue_hw(
         match inserted {
             Ok((_, queue_id)) => Ok(queue_id),
             Err(error) => {
-                state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, mqd_page.bo);
-                state.manager.free_kernel_page(&mut state.bridge, &mut state.fences, gang_ctx.bo);
+                crate::userq::recycle_mes_page(index, crate::userq::MesPageKind::Mqd, mqd_page);
+                crate::userq::recycle_mes_page(index, crate::userq::MesPageKind::GangCtx, gang_ctx);
                 Err(error)
             }
         }

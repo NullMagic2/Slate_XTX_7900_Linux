@@ -347,7 +347,9 @@ pub fn kick(index: usize, state: &MemoryState) {
 
     slot.owner_pending.store(state.manager.owner_restore_pending(), Ordering::Release);
 
-    if !state.manager.restore_wanted() || slot.timer_armed.swap(true, Ordering::AcqRel) {
+    if (!state.manager.restore_wanted() && !state.manager.has_reap_pending())
+        || slot.timer_armed.swap(true, Ordering::AcqRel)
+    {
         return;
     }
 

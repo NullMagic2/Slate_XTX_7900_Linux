@@ -194,7 +194,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 }
             };
 
-            if let Err(error) = self.write_pde(bridge, directory_page, index, table_page) {
+            // Flush the zeroed table out of WC/HDP before writing the parent PDE so a
+            // live GPU/KFD page-table walker never sees stale VRAM behind the new entry.
+            if let Err(error) = self.pt_commit(bridge).and_then(|()| self.write_pde(bridge, directory_page, index, table_page)) {
                 self.directories.free(child);
                 self.vram.free_page(table_page);
                 return Err(error);
@@ -241,7 +243,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let table_page = self.new_table(bridge)?;
         let directory_page = self.directories.get(directory).vram_page as u64;
 
-        if let Err(error) = self.write_pde(bridge, directory_page, index, table_page) {
+        if let Err(error) = self.pt_commit(bridge).and_then(|()| self.write_pde(bridge, directory_page, index, table_page)) {
             self.vram.free_page(table_page);
             return Err(error);
         }
@@ -355,7 +357,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         let directory_page = self.directories.get(directory).vram_page as u64;
-        if let Err(error) = self.write_pde(bridge, directory_page, index, table_page) {
+        if let Err(error) = self.pt_commit(bridge).and_then(|()| self.write_pde(bridge, directory_page, index, table_page)) {
             self.vram.free_page(table_page);
             return Err(error);
         }

@@ -185,6 +185,9 @@ pub struct Process {
     /// A KFD process CRIU paused (queues_paused) or is restoring: its KFD queues stay
     /// off MES, through eviction and restore too, until UNPAUSE or RESUME.
     pub kfd_paused: bool,
+    /// True once a queue unmap failed; keep proc_ctx pinned so live MES cannot DMA
+    /// into a recycled VRAM page before a full GPU reset.
+    pub ctx_pinned: bool,
 }
 
 /// What the hang work found for one queue.
@@ -286,6 +289,7 @@ const EMPTY_PROCESS: Process = Process {
     queues: 0,
     kfd_skip_ctx_clear: false,
     kfd_paused: false,
+    ctx_pinned: false,
 };
 
 /// amdgpu_userq_start_hang_detect_work's timeout for a queue type: the gfx, compute
@@ -1300,10 +1304,22 @@ impl UserQueues {
 
         if let Some(process) = self.process_mut(queue.desc.file) {
             process.queues = process.queues.saturating_sub(1);
+            if reset_needed {
+                process.ctx_pinned = true;
+            }
         }
 
+        // If MES did not confirm queue removal, retain the MQD and gang context
+        // pages so the buddy allocator cannot hand them to a new user BO while
+        // MES still holds their GPU addresses.
+        let pages = if reset_needed {
+            [None, None, None]
+        } else {
+            [Some(queue.desc.mqd), Some(queue.desc.gang_ctx), None]
+        };
+
         Released {
-            pages: [Some(queue.desc.mqd), Some(queue.desc.gang_ctx), None],
+            pages,
             doorbell_bo: Some(queue.desc.doorbell_bo),
             wptr_bo: Some(queue.desc.wptr_bo),
             reset_needed,
@@ -1321,7 +1337,8 @@ impl UserQueues {
         let process = self.processes[index];
         self.processes[index] = EMPTY_PROCESS;
 
-        Some(Released { pages: [process.proc_ctx, None, None], ..Released::default() })
+        let proc_ctx = if process.ctx_pinned { None } else { process.proc_ctx };
+        Some(Released { pages: [proc_ctx, None, None], ..Released::default() })
     }
 
     // ---- eviction (UQ03)

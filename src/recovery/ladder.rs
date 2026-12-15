@@ -816,6 +816,9 @@ where
     let user_guilty = guilty_entity.filter(|&e| e >= FIRST_CONTEXT_ENTITY);
     let guilty_pid = user_guilty.map(|e| contexts.entity_pid(e)).unwrap_or(0);
     contexts.record_reset(user_guilty, false, false);
+    if ring_id == RING_GFX0 {
+        contexts.invalidate_cp_preambles();
+    }
     sched.resume_ring(ring_id);
 
     recovery.total_queue_resets += 1;

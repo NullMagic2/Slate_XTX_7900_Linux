@@ -1710,3 +1710,51 @@ fn real_gpu_pressure_activates_proactively_and_spills_before_exhaustion() {
     assert_eq!(manager.throttle().stats.evictions, 0);
     manager.file_close(&mut bridge, &mut fences, app);
 }
+
+#[test]
+fn coordinated_24g_enters_pressure_early_and_spills_to_gtt() {
+    use slate_xtx::memory::buddy::Buddy;
+
+    let _guard = serial();
+    let vram_bytes = 24 * GIB;
+    let vram_pages = vram_bytes >> 12;
+    let mut cfg = config(&RESERVED);
+    cfg.vram_bytes = vram_bytes;
+    cfg.visible_bytes = vram_bytes;
+    cfg.gtt_limit_bytes = 48 * GIB;
+    cfg.reserved_vram = 0;
+
+    let mut storage = parts(256, 4096);
+    storage.vram_words = vec![0u64; Buddy::<Vec<u64>>::storage_words(vram_pages)];
+    let mut manager = MemoryManager::new(storage, &cfg).unwrap();
+    manager.set_shared_gui(4 * GIB).unwrap();
+    let mut bridge = ModelBridge { now_ns: START_NS, virtual_vram: true, ..ModelBridge::new() };
+    let mut fences = ModelFences::default();
+    let compute = open(&mut manager, &mut bridge, 1);
+    let vm_app = open(&mut manager, &mut bridge, 2);
+
+    // Loading a 20.5 GiB model on a 24 GiB coordinated card drops free VRAM below
+    // 1/6 (4 GiB), engaging pressure immediately with 0 evictions.
+    let (model, _) = manager.create(&mut bridge, &mut fences, compute, &request(20 * GIB + 512 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, model), Domain::Vram);
+    assert!(manager.throttle().under_pressure());
+    assert_eq!(manager.throttle().stats.evictions, 0);
+
+    // New graphics app buffers proactively land in GTT instead of fragmenting the last 3.5 GiB.
+    let (spilled, _) = manager.create(&mut bridge, &mut fences, vm_app, &request(64 * MIB, DOMAIN_VRAM)).unwrap();
+    assert_eq!(domain(&manager, spilled), Domain::Gtt);
+    assert_eq!(manager.throttle().stats.evictions, 0);
+
+    // Once the model unloads (>= 6 GiB free) and calm elapses, pressure clears and restores run.
+    manager.gem_released(&mut bridge, &mut fences, model);
+    manager.reap(&mut bridge, &mut fences);
+    bridge.now_ns += CALM_NS;
+    let outcome = manager.restore_tick(&mut bridge, &mut fences);
+    assert!(!manager.throttle().under_pressure());
+    assert_eq!(outcome.moved_buffers, 1);
+    assert_eq!(domain(&manager, spilled), Domain::Vram);
+
+    for file in [compute, vm_app] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}

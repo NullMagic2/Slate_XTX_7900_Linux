@@ -357,6 +357,8 @@ pub struct ProbedDevice {
     /// The SMU block with the device's power state, and the GFXOFF control (M09).
     pub smu: Smu13Block,
     pub gfxoff: GfxoffControl,
+    /// True while mapped user/KFD queues hold a GFXOFF disallow reference.
+    pub userq_gfxoff_held: bool,
     pub gfx: Gfx11,
     pub sdma: Sdma6,
     pub vcn: Vcn4,
@@ -420,6 +422,7 @@ impl ProbedDevice {
             psp: Psp13::new(),
             smu: Smu13Block::INITIAL,
             gfxoff: GfxoffControl::INITIAL,
+            userq_gfxoff_held: false,
             gfx: Gfx11::EMPTY,
             sdma: Sdma6 { burst_nop: false },
             vcn: Vcn4::EMPTY,
@@ -460,6 +463,7 @@ impl ProbedDevice {
         self.psp.reset();
         self.smu.manager.reset();
         self.gfxoff = GfxoffControl::INITIAL;
+        self.userq_gfxoff_held = false;
         self.objects.teardown();
         self.ih = Ih6::EMPTY;
         self.gfx = Gfx11::EMPTY;
@@ -2370,7 +2374,7 @@ pub fn service_power_work<B: ProbeBridge>(
 ) -> (Result<bool, Error>, Option<u64>) {
     let mut gfxoff_res = Ok(false);
     let mut next_boost = None;
-    let gfx_busy = device.sched.has_inflight_gfx(&device.submit);
+    let gfx_busy = device.sched.has_inflight_gfx(&device.submit) || device.userq.any_mapped();
     let res = with_power(bridge, device, |hw, power, gfxoff| {
         if power.gfx_boost_transition_due(now_ms) {
             // Keep GFX awake across SMU workload-mask transitions so PMFW/RLC never
@@ -2404,6 +2408,40 @@ pub fn service_power_work<B: ProbeBridge>(
         (None, other) => other,
     };
     (gfxoff_res, next)
+}
+
+/// Synchronises GFXOFF and the SMU KFD compute workload profile with live mapped
+/// user/KFD queues. Disallows GFXOFF for as long as any user/KFD queue is mapped so
+/// PMFW/RLC never power-gates GC/MES under running compute queues or during a
+/// `SetWorkloadMask` transition, and releases GFXOFF once all user queues unmap.
+pub fn sync_userq_power<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) -> Result<(), Error> {
+    let mapped = device.userq.any_mapped();
+    let kfd_active = device.userq.has_kfd_queues();
+    let mut held = device.userq_gfxoff_held;
+    let res = with_power(bridge, device, |hw, power, gfxoff| -> Result<(), Error> {
+        gfxoff.supported = power.supported & crate::ip::smu13::features::GFXOFF != 0;
+        if mapped && !held {
+            gfxoff.request(hw, &mut power.mailbox)?;
+            held = true;
+        }
+        let profile_res = if held {
+            power.set_kfd_compute_active(hw, kfd_active)
+        } else if power.kfd_compute_active() != kfd_active {
+            gfxoff.request(hw, &mut power.mailbox)?;
+            let res = power.set_kfd_compute_active(hw, kfd_active);
+            let _ = gfxoff.release();
+            res
+        } else {
+            Ok(())
+        };
+        if !mapped && held {
+            let _ = gfxoff.release();
+            held = false;
+        }
+        profile_res
+    });
+    device.userq_gfxoff_held = held;
+    res?
 }
 
 /// Sets or clears (`plan == 0`) a per-application power plan while holding GFX awake

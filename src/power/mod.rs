@@ -425,6 +425,10 @@ impl PowerManager {
         self.profiles.switch_profile(hw, &mut self.mailbox, table, profile, enable)
     }
 
+    pub fn kfd_compute_active(&self) -> bool {
+        self.kfd_compute_active
+    }
+
     /// amdgpu_amdkfd_set_compute_idle: request the compute workload from the
     /// first live KFD queue through the last close. Only record accepted changes
     /// so a failed mailbox transaction can be retried on the next update.

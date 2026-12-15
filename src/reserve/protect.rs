@@ -567,10 +567,37 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
     }
 
+    /// Effective VRAM low watermark: in coordinated mode on large GPUs (>= 8 GiB),
+    /// proactively engage pressure once free unprotected VRAM falls below 1/6 of VRAM
+    /// (~4 GiB on 24 GiB) so ordinary graphics allocations spill to GTT and userspace
+    /// offloads new apps to the iGPU before VRAM fragments under large compute models.
+    pub(crate) fn pressure_low_watermark(&self) -> u64 {
+        const COORDINATED_MIN_VRAM_BYTES: u64 = 8 << 30;
+        let total = self.vram.total_pages() << VRAM_PAGE_SHIFT;
+        let base = low_watermark(total);
+        if self.gtt.shared_gui_pages() != 0 && total >= COORDINATED_MIN_VRAM_BYTES {
+            base.max(total / 6)
+        } else {
+            base
+        }
+    }
+
+    /// Matching high watermark before coordinated pressure clears (~6 GiB on 24 GiB).
+    pub(crate) fn pressure_high_watermark(&self) -> u64 {
+        const COORDINATED_MIN_VRAM_BYTES: u64 = 8 << 30;
+        let total = self.vram.total_pages() << VRAM_PAGE_SHIFT;
+        let base = crate::reserve::pressure::high_watermark(total);
+        if self.gtt.shared_gui_pages() != 0 && total >= COORDINATED_MIN_VRAM_BYTES {
+            base.max(total / 4)
+        } else {
+            base
+        }
+    }
+
     /// Check usable space after placement. A large request can miss VRAM
     /// even when there is plenty of room for other clients.
     pub(crate) fn note_vram_pressure<B: MemoryBridge>(&mut self, bridge: &mut B) -> bool {
-        if self.promotion_space() > low_watermark(self.vram.total_pages() << VRAM_PAGE_SHIFT) {
+        if self.promotion_space() > self.pressure_low_watermark() {
             return false;
         }
         self.throttle.note_pressure(bridge.now_ns());
@@ -633,7 +660,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         // Avoid swapping an unprotected GTT buffer back while unprotected VRAM is
         // below the low watermark or cannot fit it without evicting live buffers.
         let free = self.promotion_space();
-        let low = low_watermark(self.vram.total_pages() << VRAM_PAGE_SHIFT);
+        let low = self.pressure_low_watermark();
         let unprotected_evicted = record.domain == Domain::Gtt && record.evicted && !self.vram_protected(id);
         let held = record.is_pinned()
             || (record.domain == Domain::Gtt && self.prefer_shared(id))

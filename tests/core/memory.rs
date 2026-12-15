@@ -175,6 +175,30 @@ fn buddy_claim_range_refuses_taken_pages() {
     assert_eq!(buddy.free_pages(), 59);
 }
 
+#[test]
+fn buddy_double_free_does_not_create_overlapping_allocations() {
+    let pages = 16;
+    let mut buddy = Buddy::new(vec![0u64; Buddy::<Vec<u64>>::storage_words(pages)], pages).unwrap();
+
+    let first = buddy.alloc_contiguous(1, 0, 0, pages, Direction::BottomUp).unwrap();
+    let second = buddy.alloc_contiguous(1, 0, 0, pages, Direction::BottomUp).unwrap();
+    assert_ne!(first, second);
+
+    // Freeing the same page twice must be a no-op on the second call and never
+    // corrupt the buddy tree into handing out `second` to a future allocation.
+    buddy.free_range(first, 1);
+    buddy.free_range(first, 1);
+    assert_eq!(buddy.free_pages(), pages - 1);
+
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(second);
+    for _ in 0..(pages - 1) {
+        let p = buddy.alloc_contiguous(1, 0, 0, pages, Direction::BottomUp).unwrap();
+        assert!(seen.insert(p), "duplicate page {p} allocated after double-free");
+    }
+    assert!(buddy.alloc_contiguous(1, 0, 0, pages, Direction::BottomUp).is_none());
+}
+
 // ---- extents
 
 #[test]
@@ -2535,4 +2559,95 @@ fn last_resort_oom_victim_spares_desktop_and_probes_but_selects_ram_hog() {
     assert_eq!(manager.last_resort_oom_victim(desktop, 16 * MIB, 32 * MIB), None);
 
     manager.file_close(&mut bridge, &mut fences, desktop);
+}
+
+#[test]
+fn wipe_on_release_uses_copy_engine_holds_vram_until_signaled_and_drains_before_evict() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    bridge.engine = true;
+
+    let free_before = manager.vram().free_pages();
+    let wipe_req = CreateRequest { size: 4 * MIB, alignment: 0, domains: DOMAIN_VRAM, flags: create::VRAM_WIPE_ON_RELEASE };
+    let (id, handle) = manager.create(&mut bridge, &mut fences, file, &wipe_req).unwrap();
+    let offset = manager.bo_ref(id).unwrap().placement().offset;
+    let raw = bridge.drop_handle(DRM_FILE, handle).unwrap();
+    let bo_id = BoId::from_raw(raw).unwrap();
+
+    // Releasing must queue an async SDMA fill (not a CPU BAR 0 wipe) and keep the VRAM
+    // owned until the wipe fence signals so no allocator reuses pages mid-wipe.
+    let fills_before = bridge.engine_fills;
+    manager.gem_released(&mut bridge, &mut fences, bo_id);
+    assert!(bridge.engine_fills > fills_before, "VRAM_WIPE_ON_RELEASE must wipe via copy engine when ready");
+    assert!(manager.has_reap_pending());
+    assert_eq!(bridge.read64(offset), POISON);
+    assert!(
+        manager.vram().free_pages() < free_before,
+        "VRAM must stay owned until the async wipe fence signals"
+    );
+
+    // Reap while the wipe fence is still unsignaled must keep the extents reserved.
+    let wipe_fence = FenceRef::new(ENGINE_RING, bridge.engine_jobs);
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0);
+    assert!(manager.has_reap_pending());
+    assert!(manager.vram().free_pages() < free_before);
+
+    // Signaling the wipe fence allows reap to return all VRAM cleanly.
+    fences.completed.insert(wipe_fence.ring(), wipe_fence.seqno());
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert!(!manager.has_reap_pending());
+    assert_eq!(manager.vram().free_pages(), free_before);
+
+    // When VRAM is full of pending wipes (including buffers still finishing their initial
+    // VRAM_CLEARED fence), a new VRAM allocation drains and reaps them instead of failing
+    // OutOfMemory or evicting live buffers.
+    let mut big = Vec::new();
+    for _ in 0..10 {
+        if let Ok((b, h)) =
+            manager.create(&mut bridge, &mut fences, file, &request(4 * MIB, DOMAIN_VRAM, create::VRAM_WIPE_ON_RELEASE))
+        {
+            big.push((b, h));
+        }
+    }
+    assert!(!big.is_empty());
+    let (keep_live, _) = big.remove(0);
+    for (_, h) in big {
+        let raw = bridge.drop_handle(DRM_FILE, h).unwrap();
+        manager.gem_released(&mut bridge, &mut fences, BoId::from_raw(raw).unwrap());
+    }
+    assert!(manager.has_reap_pending());
+    let (_fresh, _) = manager.create(&mut bridge, &mut fences, file, &request(8 * MIB, DOMAIN_VRAM, 0)).unwrap();
+    assert_eq!(manager.bo_ref(keep_live).unwrap().placement().domain, Domain::Vram);
+
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn split_huge_flushes_hdp_before_exposing_page_table_pde() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (bo, _) = manager.create(&mut bridge, &mut fences, file, &request(4 * MIB, DOMAIN_VRAM, 0)).unwrap();
+    map(&mut manager, &mut bridge, &mut fences, file, bo, (2 * MIB, 0, 4 * MIB)).unwrap();
+    assert_eq!(manager.vm(file).unwrap().page_tables, 0, "4 MiB aligned VRAM map must use 2 MiB huge PDEs");
+
+    // Clearing one 4 KiB page inside a 2 MiB huge entry splits it: the new page table
+    // must be flushed out of HDP before the parent PDE is rewritten, and again at commit.
+    let flushes_before = bridge.hdp_flushes;
+    let clear = VaRequest {
+        operation: VaOperation::Clear,
+        bo: None,
+        va: 2 * MIB,
+        offset: 0,
+        size: PAGE,
+        flags: 0,
+    };
+    manager.gem_va(&mut bridge, &mut fences, file, &clear).unwrap();
+    assert_eq!(manager.vm(file).unwrap().page_tables, 1, "partial clear must split the 2 MiB huge PDE");
+    assert!(
+        bridge.hdp_flushes >= flushes_before + 2,
+        "split_huge must flush HDP before writing the parent PDE and at commit (got {} flushes)",
+        bridge.hdp_flushes - flushes_before
+    );
+
+    manager.file_close(&mut bridge, &mut fences, file);
 }

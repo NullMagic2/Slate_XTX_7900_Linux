@@ -1855,6 +1855,8 @@ fn exercise_gfx_recovery(case: GfxCase) {
         bridge.gpu.stuck_direct = case == GfxCase::DirectFault;
     }
     let copy_seq = bound.submit.sdma[0].fence.next_seq();
+    let rs64_before = bridge.gpu.rs64_reloads;
+    let vmid_writes_before = bridge.gpu.vmid_reset_writes.len();
     let outcome = {
         let parts = recovery_parts(&mut bound).unwrap();
         ops.gfx = Some((parts.blocks.gfx, parts.userq));
@@ -1887,6 +1889,19 @@ fn exercise_gfx_recovery(case: GfxCase) {
         | sr::SOFT_RESET_CPG.mask;
     if matches!(case, GfxCase::Restart | GfxCase::DirectFault | GfxCase::WedgedPrimaryHqd | GfxCase::FailedTest) {
         assert_eq!(bridge.gpu.cp_reset_writes, vec![mask, 0]);
+        assert!(
+            bridge.gpu.vmid_reset_writes[vmid_writes_before..].contains(&0xffff_fffe),
+            "CP soft reset must write 0xffff_fffe (bit 0 clear), got {:x?}",
+            &bridge.gpu.vmid_reset_writes[vmid_writes_before..]
+        );
+        assert!(
+            !bridge.gpu.vmid_reset_writes[vmid_writes_before..].contains(&0xffff_ffff),
+            "CP soft reset must not set bit 0 (VMID 0) in CP_VMID_RESET"
+        );
+        assert!(
+            bridge.gpu.rs64_reloads > rs64_before,
+            "CP soft reset must reload RS64 program counters after GRBM_SOFT_RESET"
+        );
     } else {
         assert!(bridge.gpu.cp_reset_writes.is_empty());
     }
@@ -3301,6 +3316,99 @@ fn service_power_work_holds_gfxoff_across_game_boost_and_respects_100ms_delay() 
     service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
     assert!(!bound.sched.has_inflight_gfx(&bound.submit));
     let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, idle_ms + GFXOFF_DELAY_MS * 2);
+    assert_eq!(gfxoff_res, Ok(true));
+    assert!(bound.gfxoff.state);
+
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
+}
+
+#[test]
+fn sync_userq_power_holds_gfxoff_while_user_queues_mapped_and_guards_kfd_profile() {
+    use slate_xtx::device::probe::{service_power_work, sync_userq_power, with_user_queues};
+    use slate_xtx::power::gfxoff::GFXOFF_DELAY_MS;
+    use slate_xtx::submit::ctx::HW_IP_COMPUTE;
+    use slate_xtx::userq::manager::{KernelPage, KfdQueueDesc, QueueDesc, QueueVas};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+
+    // Allow GFXOFF first so we prove sync_userq_power wakes GFX before touching SMU.
+    let _ = slate_xtx::device::probe::next_power_work_delay_ms(&mut bound, 1_000);
+    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, 1_000 + GFXOFF_DELAY_MS);
+    assert_eq!(gfxoff_res, Ok(true));
+    assert!(bound.gfxoff.state);
+
+    // Map a KFD compute user queue.
+    let vram_base = bound.mc_layout.unwrap().vram_start;
+    let page = |slot: u32, offset: u64| KernelPage {
+        bo: slate_xtx::memory::bo::BoId { slot, generation: 1 },
+        vram_offset: offset,
+        gpu_addr: vram_base + offset,
+    };
+    with_user_queues(&mut bridge, &mut bound, |hw, s, userq, _, objects| {
+        let proc = userq.open_process(10).unwrap();
+        proc.proc_ctx = Some(page(1, 0x10_0000));
+        proc.pd_addr = 0x7_0000_0001;
+        let desc = QueueDesc {
+            file: 10,
+            hw_ip: HW_IP_COMPUTE,
+            priority: 0,
+            secure: false,
+            queue_va: 0x1_0000_0000,
+            queue_size: 4096,
+            rptr_va: 0x1_0001_0000,
+            wptr_va: 0x1_0002_0000,
+            doorbell_index: 0x400,
+            doorbell_offset: 0,
+            doorbell_bo: slate_xtx::memory::bo::BoId { slot: 2, generation: 1 },
+            mqd: page(3, 0x11_0000),
+            gang_ctx: page(4, 0x12_0000),
+            wptr_bo: slate_xtx::memory::bo::BoId { slot: 5, generation: 1 },
+            wptr_mc_addr: vram_base + 0x13_0000,
+            vas: QueueVas::default(),
+            eop_va: 0x1_0003_0000,
+            shadow_va: 0,
+            csa_va: 0,
+            owner_pid: 4242,
+            kfd: Some(KfdQueueDesc::default()),
+        };
+        let _ = userq.insert(hw, s, objects, desc).unwrap();
+    })
+    .unwrap();
+    assert!(bound.userq.any_mapped());
+    assert!(bound.userq.has_kfd_queues());
+
+    // sync_userq_power must disallow GFXOFF, keep userq_gfxoff_held, and enable COMPUTE profile.
+    sync_userq_power(&mut bridge, &mut bound).unwrap();
+    assert!(bound.userq_gfxoff_held);
+    assert!(!bound.gfxoff.state);
+    assert!(bound.smu.manager.kfd_compute_active());
+
+    // Even well past 100 ms idle, service_power_work must NOT allow GFXOFF while mapped.
+    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, 10_000);
+    assert_eq!(gfxoff_res, Ok(false));
+    assert!(!bound.gfxoff.state);
+
+    // Destroying the KFD queue drops the COMPUTE profile while GFX is still awake and
+    // releases userq_gfxoff_held so GFXOFF can re-engage after the 100 ms idle window.
+    with_user_queues(&mut bridge, &mut bound, |hw, s, userq, _, objects| {
+        let slots: Vec<_> = userq.slots_of(10).collect();
+        for slot in slots {
+            let _ = userq.destroy(hw, s, objects, slot);
+        }
+    })
+    .unwrap();
+    assert!(!bound.userq.any_mapped());
+    sync_userq_power(&mut bridge, &mut bound).unwrap();
+    assert!(!bound.userq_gfxoff_held);
+    assert!(!bound.smu.manager.kfd_compute_active());
+    assert!(bound.gfxoff.delay_pending);
+
+    let _ = slate_xtx::device::probe::next_power_work_delay_ms(&mut bound, 10_100);
+    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, 10_100 + GFXOFF_DELAY_MS);
     assert_eq!(gfxoff_res, Ok(true));
     assert!(bound.gfxoff.state);
 

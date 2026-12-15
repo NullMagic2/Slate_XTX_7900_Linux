@@ -441,6 +441,11 @@ impl Gfx11 {
             gc::cgts_tcc_disable::TCC_DISABLE.get(tcc) | (gc::cgts_tcc_disable::HI_TCC_DISABLE.get(tcc) << 16);
         self.config.ta_cntl2_truncate_coord_mode = gc::ta_cntl2::TRUNCATE_COORD_MODE.get(hw.read(gc::TA_CNTL2)?);
 
+        self.restore_gfx_vmids(hw)
+    }
+
+    /// Programs GFX/compute VMID apertures and occlusion routing (reused after SOFT_RESET_GFX).
+    fn restore_gfx_vmids<H: Hardware + ?Sized>(&self, hw: &mut H) -> Result<()> {
         // One gfx pipe: all occlusion counters go to pipe 0.
         let counter = if NUM_PIPE_PER_ME > 1 { 0 } else { 1 };
         update(hw, gc::DB_RING_CONTROL, |v| gc::db_ring_control::COUNTER_CONTROL.set(v, counter))?;
@@ -896,7 +901,10 @@ impl Gfx11 {
         }
         ring.wptr = 0;
         grbm_select(hw, ring.place.me, ring.place.pipe, ring.place.queue, 0)?;
-        let result = Self::gfx_mqd_init(hw, &MqdProps::from_ring(ring));
+        // Prioritize the kernel graphics queue over background compute queues so
+        // desktop compositing stays responsive while heavy KFD compute runs.
+        let props = MqdProps { hqd_queue_priority: QUEUE_PRIORITY_MAXIMUM, ..MqdProps::from_ring(ring) };
+        let result = Self::gfx_mqd_init(hw, &props);
         grbm_select(hw, 0, 0, 0, 0)?;
         result
     }
@@ -1058,18 +1066,35 @@ impl Gfx11 {
         Ok(())
     }
 
-    fn reset_cp<H: Hardware + ?Sized>(
-        hw: &mut H,
-        trace: &mut impl FnMut(core::fmt::Arguments<'_>),
-    ) -> Result<()> {
-        use gc::grbm_soft_reset as sr;
-        Self::dequeue_cp(hw).and(grbm_select(hw, 0, 0, 0, 0))?;
+    fn halt_cp_for_reset<H: Hardware + ?Sized>(hw: &mut H) -> Result<()> {
+        use gc::cp_me_cntl as me;
+        let value = me::PFP_HALT.set(me::ME_HALT.set(hw.read(gc::CP_ME_CNTL)?, 1), 1);
+        hw.write(gc::CP_ME_CNTL, value)?;
+        Self::cp_compute_enable(hw, false)
+    }
+
+    fn pulse_grbm_soft_reset<H: Hardware + ?Sized>(hw: &mut H, mask: u32, hold_us: u32) -> Result<()> {
+        let saved = hw.read(gc::GRBM_SOFT_RESET)?;
+        if saved & mask != 0 {
+            return Err(Error::Busy);
+        }
+        hw.write(gc::GRBM_SOFT_RESET, saved | mask)?;
+        // Even a failed posting read must not leave the CP held in reset.
+        let read = hw.read(gc::GRBM_SOFT_RESET).map(|_| ());
+        hw.delay_us(hold_us);
+        let cleared = hw.write(gc::GRBM_SOFT_RESET, saved);
+        read.and(cleared)?;
+        let _ = hw.read(gc::GRBM_SOFT_RESET)?;
+        hw.delay_us(50);
+        Ok(())
+    }
+
+    fn write_vmid_reset<H: Hardware + ?Sized>(hw: &mut H, value: u32) -> Result<()> {
         mes11::gfx_index_mutex(hw, true)?;
         let requested = (|| {
             let saved_index = hw.read(gc::GRBM_GFX_INDEX)?;
             hw.write(gc::GRBM_GFX_INDEX, gc::grbm_gfx_index::SE_BROADCAST_WRITES.mask)?;
-            // Reset all VMIDs including VMID 0 (kernel scratch tests) and all GFX pipes.
-            let write = hw.write(gc::CP_VMID_RESET, 0xffff_ffff);
+            let write = hw.write(gc::CP_VMID_RESET, value);
             let reads = write.and_then(|()| {
                 // AMD requires three posted reads before polling HQD release.
                 for _ in 0..3 {
@@ -1079,7 +1104,20 @@ impl Gfx11 {
             });
             reads.and(hw.write(gc::GRBM_GFX_INDEX, saved_index))
         })();
-        requested.and(mes11::gfx_index_mutex(hw, false))?;
+        requested.and(mes11::gfx_index_mutex(hw, false))
+    }
+
+    fn reset_cp<H: Hardware + ?Sized>(
+        &self,
+        hw: &mut H,
+        trace: &mut impl FnMut(core::fmt::Arguments<'_>),
+    ) -> Result<()> {
+        use gc::grbm_soft_reset as sr;
+        Self::dequeue_cp(hw).and(grbm_select(hw, 0, 0, 0, 0))?;
+        // Upstream gfx_v11_0_soft_reset writes 0xffff_fffe (VMIDs 1..=15 and all GFX
+        // pipes). Bit 0 (VMID 0) is not cleared by GFX11 firmware and leaves
+        // CP_VMID_RESET stuck non-zero on Navi 31.
+        Self::write_vmid_reset(hw, 0xffff_fffe)?;
 
         let released = Self::wait_cp_release(hw, trace);
         let deselect = grbm_select(hw, 0, 0, 0, 0);
@@ -1089,23 +1127,47 @@ impl Gfx11 {
             | sr::SOFT_RESET_CPF.mask
             | sr::SOFT_RESET_CPC.mask
             | sr::SOFT_RESET_CPG.mask;
-        let saved = hw.read(gc::GRBM_SOFT_RESET)?;
-        if saved & mask != 0 {
-            return Err(Error::Busy);
-        }
-        hw.write(gc::GRBM_SOFT_RESET, saved | mask)?;
-        // Even a failed posting read must not leave the CP held in reset.
-        hw.read(gc::GRBM_SOFT_RESET).map(|_| ()).and(hw.write(gc::GRBM_SOFT_RESET, saved))?;
-        update(hw, gc::CP_SOFT_RESET_CNTL, |v| v | gc::cp_soft_reset_cntl::CMP_HQD_REG_RESET.mask)?;
-        hw.write(gc::CP_ME_CNTL, 0)?;
-        hw.write(gc::CP_MEC_RS64_CNTL, 0)?;
-        for _ in 0..USEC_TIMEOUT {
-            if hw.read(gc::CP_VMID_RESET)? == 0 {
-                return Ok(());
+        for (attempt, hold_us) in [(0u8, 50u32), (1u8, 100u32)] {
+            Self::halt_cp_for_reset(hw)?;
+            Self::pulse_grbm_soft_reset(hw, mask, hold_us)?;
+            update(hw, gc::CP_SOFT_RESET_CNTL, |v| v | gc::cp_soft_reset_cntl::CMP_HQD_REG_RESET.mask)?;
+            // GRBM_SOFT_RESET wipes PFP/ME/MEC RS64 program counters; reload them before
+            // unhalting so firmware boots and clears CP_VMID_RESET instead of spinning at PC=0.
+            self.config_gfx_rs64(hw)?;
+            Self::cp_compute_enable(hw, true)?;
+            Self::cp_gfx_enable(hw, true)?;
+            for _ in 0..USEC_TIMEOUT {
+                if hw.read(gc::CP_VMID_RESET)? == 0 {
+                    return Ok(());
+                }
+                hw.delay_us(1);
             }
-            hw.delay_us(1);
+            let pending = hw.read(gc::CP_VMID_RESET)?;
+            let cp_stat = hw.read(gc::CP_STAT).unwrap_or(0);
+            let grbm = hw.read(gc::GRBM_STATUS).unwrap_or(0);
+            // If PFP/ME booted cleanly (CP_STAT == 0) yet pre-reset bits remain latched in
+            // CP_VMID_RESET, reissue 0xffff_fffe with firmware running so PFP clears them.
+            if cp_stat == 0 {
+                let _ = Self::write_vmid_reset(hw, 0xffff_fffe);
+                for _ in 0..10_000 {
+                    if hw.read(gc::CP_VMID_RESET)? == 0 {
+                        return Ok(());
+                    }
+                    hw.delay_us(1);
+                }
+            }
+            if attempt == 0 {
+                trace(format_args!(
+                    "CP restart: VMID reset pending ({:#x}, CP_STAT={:#x}); retrying GRBM_SOFT_RESET",
+                    pending, cp_stat
+                ));
+            } else {
+                trace(format_args!(
+                    "CP restart: VMID reset did not complete (CP_VMID_RESET={:#x} GRBM_STATUS={:#x} CP_STAT={:#x})",
+                    pending, grbm, cp_stat
+                ));
+            }
         }
-        trace(format_args!("CP restart: VMID reset did not complete"));
         Err(Error::TimedOut)
     }
 
@@ -1129,12 +1191,16 @@ impl Gfx11 {
             hw.write(gc::CP_INT_CNTL, saved & !mask)?;
             s.mes.sched_ready = false;
             s.set_ready(crate::submit::state::RING_MES, false);
-            let reset = Self::reset_cp(hw, &mut trace).and_then(|()| mes11::halt_for_cp_restart(hw, s));
+            let reset = self.reset_cp(hw, &mut trace).and_then(|()| mes11::halt_for_cp_restart(hw, s));
             let restore = update(hw, gc::CP_INT_CNTL, |v| (v & !mask) | (saved & mask));
             reset.and(restore)
         })();
         reset.and(Self::unset_safe_mode(hw))?;
         let resumed = (|| {
+            golden(hw, gc::TCP_CNTL, TCP_CNTL_GOLDEN_MASK, TCP_CNTL_GOLDEN_VALUE)?;
+            self.restore_gfx_vmids(hw)?;
+            gc_doorbell_init(hw)?;
+            Self::init_spm_vmid(hw)?;
             let cp = self.cp_resume(hw, s, CpStart::EngineRestart);
             let deselect = grbm_select(hw, 0, 0, 0, 0);
             cp.inspect_err(|error| {
@@ -1195,7 +1261,7 @@ impl Gfx11 {
             }
         } else {
             match mes11::reset_legacy_queue(hw, s, RING_GFX0, vmid) {
-                Ok(()) => match ring_test(hw, &mut s.gfx[0]) {
+                Ok(()) => match Self::cp_gfx_start(hw, s).and_then(|()| ring_test(hw, &mut s.gfx[0])) {
                     Ok(()) => {
                         s.set_ready(RING_GFX0, true);
                         return Ok(QueueRecovery::Ready);
@@ -1243,6 +1309,7 @@ impl Gfx11 {
         }
         Self::init_gfx_queue(hw, &mut s.gfx[0], true)?;
         Self::enable_kgq(hw, s).inspect_err(|_| trace(format_args!("graphics reset: MES remap failed")))?;
+        Self::cp_gfx_start(hw, s)?;
         // A delayed write from the first test cannot pass this one.
         match ring_test_pattern(hw, &mut s.gfx[0], 0xBEEF_CAFE) {
             Err(Error::TimedOut) => {

@@ -46,7 +46,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let offset = match bridge.gem_mmap_offset(gem) {
             Ok(offset) => offset,
             Err(error) => {
-                bridge.gem_put(gem);
+                self.gem_released(bridge, fences, id);
                 return Err(error);
             }
         };

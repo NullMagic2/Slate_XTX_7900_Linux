@@ -309,6 +309,10 @@ impl<S: DerefMut<Target = [u64]>> Buddy<S> {
 
     /// Returns one block to the allocator, merging it with free buddies.
     fn free_block(&mut self, page: u64, order: u32) {
+        if self.free_ancestor(page, order).is_some() {
+            return;
+        }
+
         let mut level = order;
         let mut index = page >> order;
 

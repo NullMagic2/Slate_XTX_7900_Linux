@@ -2790,3 +2790,45 @@ fn quarantined_ring_fails_unrun_and_dependent_idle_entities_without_advancing_in
     let fresh_compute = rig.sched.push(&mut rig.objects, compute_waiter, &desc, None, &mut [], 0).unwrap();
     assert!(!rig.sched.is_signaled(&fresh_compute));
 }
+
+#[test]
+fn rc03_gfx_queue_reset_invalidates_innocent_preambles_and_emits_clear_state() {
+    use slate_xtx::ip::pm4::{packet3, CLEAR_STATE};
+
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (guilty_file, guilty_ctx, guilty_entity) = rig.alloc_user_context(60, HW_IP_GFX);
+    let (desktop_file, desktop_ctx, _desktop_entity) = rig.alloc_user_context(61, HW_IP_GFX);
+
+    // Mark both contexts as having already presented their initial preamble IB.
+    assert!(rig.contexts.first_preamble(guilty_file, guilty_ctx));
+    assert!(!rig.contexts.first_preamble(guilty_file, guilty_ctx));
+    assert!(rig.contexts.first_preamble(desktop_file, desktop_ctx));
+    assert!(!rig.contexts.first_preamble(desktop_file, desktop_ctx));
+
+    let (slot, hw_seq) = rig.submit_user_job(guilty_entity, RING_GFX0, rig.ops.clock_ms);
+    let wptr_before = rig.submit.gfx[0].wptr;
+    let source = ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity: guilty_entity, is_kernel: false };
+    reset_gfx(&mut rig, source);
+
+    // Innocent desktop context must be forced to re-emit its preamble IB after RING_GFX0 reset.
+    assert!(
+        rig.contexts.first_preamble(desktop_file, desktop_ctx),
+        "innocent GFX context must re-emit its preamble IB after RING_GFX0 queue reset"
+    );
+
+    // Verify CLEAR_STATE (cp_gfx_start) was emitted onto RING_GFX0 during the reset.
+    let ring = &rig.submit.gfx[0];
+    let wptr_after = ring.wptr;
+    assert!(wptr_after > wptr_before);
+    let clear_state_hdr = packet3(CLEAR_STATE, 0);
+    let mut saw_clear_state = false;
+    for dw in wptr_before..wptr_after {
+        let idx = (dw as u32 & ring.buf_mask) as u64;
+        if read_vram32(&mut rig.hw, ring.vram_offset + idx * 4).unwrap() == clear_state_hdr {
+            saw_clear_state = true;
+            break;
+        }
+    }
+    assert!(saw_clear_state, "RING_GFX0 queue reset must emit CLEAR_STATE before resuming submissions");
+}

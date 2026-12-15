@@ -110,6 +110,8 @@ pub struct GpuModel {
     pub nack_gfx_reset: bool,
     pub fail_cp_test: bool,
     pub cp_reset_writes: Vec<u32>,
+    pub vmid_reset_writes: Vec<u32>,
+    pub rs64_reloads: u32,
     pending: HashMap<u32, u64>,
     /// MES stops answering API frames (recovery tests).
     pub mes_frozen: bool,
@@ -134,8 +136,9 @@ fn at(map: &IpMap, reg: Reg) -> u32 {
 impl GpuModel {
     pub fn new(map: &IpMap, vram_start: u64) -> GpuModel {
         let mut dw = HashMap::new();
-        let regs: [(&'static str, Reg); 30] = [
+        let regs: [(&'static str, Reg); 31] = [
             ("vmid_reset", gc::CP_VMID_RESET),
+            ("pfp_pc", gc::CP_PFP_PRGRM_CNTR_START),
             ("safe_mode", gc::RLC_SAFE_MODE),
             ("soft_reset", gc::GRBM_SOFT_RESET),
             ("gfx_hqd_active", gc::CP_GFX_HQD_ACTIVE),
@@ -218,6 +221,8 @@ impl GpuModel {
             nack_gfx_reset: false,
             fail_cp_test: false,
             cp_reset_writes: Vec::new(),
+            vmid_reset_writes: Vec::new(),
+            rs64_reloads: 0,
             pending: HashMap::new(),
             mes_frozen: false,
             selected: (0, 0, 0),
@@ -275,8 +280,14 @@ impl GpuModel {
 
     /// Watches the writes that set up queues and the IH ring; also keeps the value.
     pub fn write(&mut self, dword: u32, value: u32) {
-        if self.is("vmid_reset", dword) && value & 0xffff_fffe == 0xffff_fffe {
-            self.stuck_direct = false;
+        if self.is("vmid_reset", dword) {
+            self.vmid_reset_writes.push(value);
+            if value & 0xffff_fffe == 0xffff_fffe {
+                self.stuck_direct = false;
+            }
+        }
+        if self.is("pfp_pc", dword) {
+            self.rs64_reloads += 1;
         }
         if self.is("soft_reset", dword) {
             self.cp_reset_writes.push(value);

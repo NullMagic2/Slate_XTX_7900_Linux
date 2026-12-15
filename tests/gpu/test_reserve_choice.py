@@ -157,11 +157,23 @@ with tempfile.TemporaryDirectory() as tmp:
         target, picked, _ = ctl.choose_render_gpu(slot, "dgpu", 2 << 30)
         assert (target, picked) == ("dgpu", slot)
         # Pressure flag alone offloads to iGPU even if instantaneous free looks higher.
-        (card_dir / "mem_info_vram_used").write_text(f"{18 << 30}\n")
+        (card_dir / "mem_info_vram_used").write_text(f"{12 << 30}\n")
         (reserve / "vram_moves").write_text("evictions 1\nunder_pressure 1\n")
         target, picked, _ = ctl.choose_render_gpu(slot, "auto", 2 << 30)
         assert (target, picked) == ("igpu", igpu)
+        # High VRAM occupancy (>= 75%, e.g. 20.5/24 GiB model) offloads to iGPU even before
+        # under_pressure flips or free falls below an explicit 2 GiB request.
+        (reserve / "vram_moves").write_text("evictions 0\nunder_pressure 0\n")
+        (card_dir / "mem_info_vram_used").write_text(f"{(20 << 30) + (512 << 20)}\n")
+        target, picked, reason = ctl.choose_render_gpu(slot, "auto", 2 << 30)
+        assert (target, picked) == ("igpu", igpu)
+        assert "full" in reason
+        # Moderate usage (16/24 GiB = 66%, 8 GiB free) keeps apps on the dGPU.
+        (card_dir / "mem_info_vram_used").write_text(f"{16 << 30}\n")
+        target, picked, _ = ctl.choose_render_gpu(slot, "auto", 4 << 30)
+        assert (target, picked) == ("dgpu", slot)
         # With coordinated mode off, auto stays on dGPU.
+        (card_dir / "mem_info_vram_used").write_text(f"{21 << 30}\n")
         shared.write_text("0\n")
         target, picked, _ = ctl.choose_render_gpu(slot, "auto", 2 << 30)
         assert (target, picked) == ("dgpu", slot)

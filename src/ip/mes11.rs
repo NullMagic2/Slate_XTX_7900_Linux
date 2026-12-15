@@ -821,7 +821,6 @@ pub fn set_hw_resources<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState
 pub fn set_hw_resources_1<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState) -> Result<()> {
     use api::set_hw_resources_1 as f;
     let mut dw = frame(OP_SET_HW_RSRC_1);
-    set_bit(&mut dw, f::ENABLE_MES_INFO_CTX, 1);
     put64(&mut dw, f::CLEANER_SHADER_FENCE_MC_ADDR, s.mes.resource_1_gpu);
 
     submit_and_poll(hw, s, &mut dw, f::API_STATUS)
@@ -1255,6 +1254,9 @@ pub fn flush_tlb<H: Hardware + GpuMemory>(hw: &mut H, s: &mut SubmitState, vmid:
         put32(&mut dw, f::WAIT_REG_MEM_REG_OFFSET1, hw.reg_offset(hub.eng0_req, engine)?);
         put32(&mut dw, f::WAIT_REG_MEM_REG_OFFSET2, hw.reg_offset(hub.eng0_ack, engine)?);
         submit_and_poll(hw, s, &mut dw, f::API_STATUS)?;
+        if hub.kind == super::vmhub::HubKind::Mmhub {
+            super::vmhub::invalidate_mmhub_private_l2(hw)?;
+        }
     }
     Ok(())
 }
@@ -1288,6 +1290,26 @@ pub fn set_shader_debugger<H: Hardware + GpuMemory>(
         put32(&mut dw, f::SET_SHADER_DEBUGGER_TRAP_EN, input.trap_en as u32);
     }
 
+    submit_and_poll(hw, s, &mut dw, f::API_STATUS)
+}
+
+/// amdgpu_mes_flush_shader_debugger: tells MES to drop its cached pointer to a
+/// closing process's context page before the page is retired or reused.
+pub fn flush_process_ctx<H: Hardware + GpuMemory>(
+    hw: &mut H,
+    s: &mut SubmitState,
+    process_context_addr: u64,
+) -> Result<()> {
+    use api::misc as f;
+
+    if !s.mes.sched_ready {
+        return Err(Error::NoDevice);
+    }
+
+    let mut dw = frame(OP_MISC);
+    put32(&mut dw, f::OPCODE, MISC_SET_SHADER_DEBUGGER);
+    put64(&mut dw, f::SET_SHADER_DEBUGGER_PROCESS_CONTEXT_ADDR, process_context_addr);
+    put32(&mut dw, f::SET_SHADER_DEBUGGER_FLAGS, SHADER_DEBUGGER_FLAG_PROCESS_CTX_FLUSH);
     submit_and_poll(hw, s, &mut dw, f::API_STATUS)
 }
 

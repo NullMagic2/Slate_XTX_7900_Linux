@@ -39,8 +39,36 @@ impl<S: MemoryStorage> MemoryManager<S> {
         file: FileId,
         size: u64,
     ) -> Result<(BoId, u64, u64)> {
-        let size = size.next_multiple_of(KERNEL_PAGE_ALIGN);
         let client = self.creating_client(file);
+        self.create_kernel_page_for_client(bridge, fences, client, size)
+    }
+
+    /// Device-owned pinned kernel page in CPU-visible VRAM (not charged to any user
+    /// file), used for isolated MES context/MQD pools that outlive individual files.
+    pub fn create_device_kernel_page<B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        size: u64,
+    ) -> Result<(BoId, u64, u64)> {
+        self.create_kernel_page_for_client(bridge, fences, 0, size)
+    }
+
+    /// Zeroes a retained kernel page in CPU-visible VRAM and flushes HDP before reuse.
+    pub fn zero_kernel_page<B: MemoryBridge>(&mut self, bridge: &mut B, vram_offset: u64, size: u64) -> Result<()> {
+        let size = size.next_multiple_of(KERNEL_PAGE_ALIGN);
+        bridge.vram_fill64(vram_offset, 0, size / 8)?;
+        bridge.flush_hdp()
+    }
+
+    fn create_kernel_page_for_client<B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        client: u16,
+        size: u64,
+    ) -> Result<(BoId, u64, u64)> {
+        let size = size.next_multiple_of(KERNEL_PAGE_ALIGN);
         let flags = create::CPU_ACCESS_REQUIRED | create::VRAM_CONTIGUOUS | create::VRAM_CLEARED;
         let id = self.create_object(bridge, fences, size, KERNEL_PAGE_ALIGN, DOMAIN_VRAM, flags, client)?;
         self.note_created(bridge, id);
@@ -59,6 +87,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         self.record_mut(id)?.pins += 1;
         bridge.vram_fill64(placement.offset, 0, size / 8)?;
+        bridge.flush_hdp()?;
 
         Ok((id, placement.offset, address))
     }

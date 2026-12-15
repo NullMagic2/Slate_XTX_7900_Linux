@@ -11,7 +11,6 @@ use crate::memory::bo::{BoId, BoState, Domain, DOMAIN_VRAM};
 use crate::memory::bridge::MemoryBridge;
 use crate::memory::fences::FenceOps;
 use crate::memory::manager::{MemoryManager, MemoryStorage, MoveMode};
-use crate::memory::vram::VRAM_PAGE_SHIFT;
 use crate::reserve::ledger::ClientId;
 
 /// Most microseconds of move credit that can pile up (per-IB throttling upstream).
@@ -151,9 +150,14 @@ impl Throttle {
     /// True when buffers may move back: no severe shortage for CALM_NS and free_bytes of
     /// ordinary VRAM at or above the high watermark. Clears pressure when both hold.
     pub fn calm(&mut self, now_ns: u64, free_bytes: u64, vram_bytes: u64) -> bool {
+        self.calm_with_high(now_ns, free_bytes, high_watermark(vram_bytes))
+    }
+
+    /// Same as `calm`, using an explicit high watermark (for coordinated mode on large GPUs).
+    pub(crate) fn calm_with_high(&mut self, now_ns: u64, free_bytes: u64, high_bytes: u64) -> bool {
         let quiet = now_ns.saturating_sub(self.last_pressure_ns) >= CALM_NS;
 
-        if quiet && free_bytes >= high_watermark(vram_bytes) {
+        if quiet && free_bytes >= high_bytes {
             self.under_pressure = false;
         }
 
@@ -320,9 +324,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         let now = bridge.now_ns();
-        let vram_bytes = self.vram.total_pages() << VRAM_PAGE_SHIFT;
+        let low = self.pressure_low_watermark();
+        let high = self.pressure_high_watermark();
 
-        if !self.throttle.calm(now, self.promotion_space(), vram_bytes) {
+        if !self.throttle.calm_with_high(now, self.promotion_space(), high) {
             outcome.pending = true;
             return outcome;
         }
@@ -342,7 +347,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             let free = self.promotion_space();
             let protected = self.ledger.is_protected(client);
 
-            if !protected && free < size.saturating_add(low_watermark(vram_bytes)) {
+            if !protected && free < size.saturating_add(low) {
                 continue;
             }
 

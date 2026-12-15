@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-18"
+deb_version="$version~$target-21"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -115,7 +115,10 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
         'Remove redundant pipeline stalls on GFX context switches and signaled dependencies, reclaim completed ring credits before queueing, pool per-CS scratch buffers, keep runtime PM active while displays are lit, and skip per-flip display power/VRR churn.' \
         'Enable SMU13 dynamic power save (GFXOFF re-arming, boot GPO and Auto DPM ranges) and add Power & Cooling plans and wattage limits to Slate Display and slate-xtx-ctl.' \
         'Render full rounded hover highlights across Slate Display controls and build strictly against system libhextk-dev.' \
-        'Allow pinning applications to the external RX 7900 XTX or integrated GPU across OpenGL and Vulkan, with last-resort RAM OOM termination across both cards.'
+        'Allow pinning applications to the external RX 7900 XTX or integrated GPU across OpenGL and Vulkan, with last-resort RAM OOM termination across both cards.' \
+        'Wipe VRAM_WIPE_ON_RELEASE allocations asynchronously on the SDMA copy engine while retaining ownership until completion, hold GFXOFF disallowed across mapped user/KFD queues and SMU workload switches, flush HDP before publishing new/split page tables and invalidate MMHUB private L2 + KFD map TLBs, and emit CLEAR_STATE and invalidate CP preambles on GFX per-queue resets.' \
+        'Halt PFP/ME/MEC and hold GRBM_SOFT_RESET for 50 us with retry during GFX11 CP restart so a wedged graphics queue recovers instead of quarantining RING_GFX0, prioritize kernel graphics over background KFD compute, retain MES MQD/gang/process context pages when queue unmap fails, guard buddy double-frees and KFD mmap-offset error cleanup, engage coordinated VRAM pressure early on large GPUs (>= 8 GiB) to spill ordinary allocations to GTT, and add Coordinated (Auto-offload) dynamic iGPU/eGPU routing in slate-xtx-ctl and Slate Display.' \
+        'Flush MES shader-debugger process contexts on teardown and isolate MES proc_ctx, gang_ctx, and MQD pages in dedicated device-owned FIFO pools so retired MES pointers can never overwrite live user command buffers in VRAM; fix GFX11 CP soft reset to clear bit 0 in CP_VMID_RESET (0xffff_fffe), reload RS64 PFP/ME/MEC program counters via config_gfx_rs64, activate MEC pipes, and restore GFX VMID/doorbell state after GRBM_SOFT_RESET.'
     printf '\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
         "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")"
 } | gzip -9n > "$doc/changelog.Debian.gz"

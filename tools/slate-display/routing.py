@@ -91,10 +91,10 @@ def parse_tag(raw):
     text = raw.decode()
     if "@" in text:
         gpu_part, power = text.split("@", 1)
-        if (gpu_part == "-" or BDF.fullmatch(gpu_part)) and power in POWER_PLANS and power:
+        if (gpu_part in ("-", "auto") or BDF.fullmatch(gpu_part)) and power in POWER_PLANS and power:
             return ("" if gpu_part == "-" else gpu_part), power
         return None
-    if BDF.fullmatch(text):
+    if text == "auto" or BDF.fullmatch(text):
         return text, ""
     return None
 
@@ -125,7 +125,14 @@ def override(data, gpu, local, power=""):
     body = []
     group = False
     found = False
-    env_items = list(gpu["env"]) if gpu else []
+    is_auto = bool(gpu and gpu.get("id") == "auto")
+    env_items = list(gpu["env"]) if (gpu and not is_auto) else []
+    ctl_parts = []
+    if is_auto:
+        ctl_parts.extend(["--offload", "auto"])
+    if power:
+        ctl_parts.extend(["--power", power])
+    ctl_prefix = f"/usr/bin/slate-xtx-ctl run {' '.join(ctl_parts)} -- " if ctl_parts else ""
     for line in data.decode().splitlines(keepends=True):
         if line.strip().startswith("["):
             group = line.strip() == "[Desktop Entry]" or line.strip().startswith("[Desktop Action ")
@@ -138,11 +145,11 @@ def override(data, gpu, local, power=""):
                 if flatpak:
                     args = " ".join("--env=" + item for item in env_items)
                     command = flatpak[1] + (args + " " if args else "") + command[flatpak.end():]
-                    if power:
-                        command = f"/usr/bin/slate-xtx-ctl run --power {power} -- " + command
-                elif power:
+                    if ctl_prefix:
+                        command = ctl_prefix + command
+                elif ctl_prefix:
                     prefix = ("/usr/bin/env " + " ".join(env_items) + " ") if env_items else ""
-                    command = OOM_WRAPPER + prefix + f"/usr/bin/slate-xtx-ctl run --power {power} -- " + command
+                    command = OOM_WRAPPER + prefix + ctl_prefix + command
                 else:
                     command = OOM_WRAPPER + "/usr/bin/env " + " ".join(env_items) + " " + command
                 line = "Exec=" + command
@@ -394,9 +401,12 @@ def request(req):
         if req["op"] == "route" and req["app"] == key:
             req_gpu = req.get("gpu", "")
             req_power = req.get("power", "")
-            target = next((g for g in targets if g["id"] == req_gpu), None)
-            if target is None and req_gpu != "":
-                raise ValueError("GPU unavailable. Reopen the list.")
+            if req_gpu == "auto":
+                target = dict(id="auto", name="Coordinated (Auto-offload)", env=[])
+            else:
+                target = next((g for g in targets if g["id"] == req_gpu), None)
+                if target is None and req_gpu != "":
+                    raise ValueError("GPU unavailable. Reopen the list.")
             if req_power not in POWER_PLANS:
                 raise ValueError("Power profile unavailable.")
             assign(dest, source, target, req_power)

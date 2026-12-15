@@ -96,7 +96,7 @@ fn schedule_power_work(index: usize, delay_ms: u64) {
     unsafe { slate_xtx_bridge_power_work_schedule(index as u32, delay_ms) };
 }
 
-fn arm_power_work_locked(index: usize, device: &mut ProbedDevice, now_ms: u64) {
+pub(crate) fn arm_power_work_locked(index: usize, device: &mut ProbedDevice, now_ms: u64) {
     if let Some(delay_ms) = probe::next_power_work_delay_ms(device, now_ms) {
         schedule_power_work(index, delay_ms);
     }

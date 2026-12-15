@@ -3,7 +3,7 @@ use std::process::{Child, Command};
 
 const CTL: &str = "/usr/bin/slate-xtx-ctl";
 const PAGE: usize = 6;
-const GPU_PAGE: usize = 3;
+const GPU_PAGE: usize = 4;
 const DESCRIPTION: &str = "Keep the desktop responsive using shared graphics memory while maximizing external GPU memory available to applications.";
 pub const APP_POWER_PLANS: [(&str, &str); 5] = [
     ("", "Global plan (default)"),
@@ -217,6 +217,9 @@ impl Memory {
         let mut rows = vec![];
         if !apps {
             rows.push(&Value::Null);
+            if self.shared {
+                rows.push(auto_gpu_row());
+            }
         }
         if let Some(items) = self.list[if apps { "apps" } else { "gpus" }].as_array() {
             let query = self.search.0.text().to_lowercase();
@@ -236,6 +239,11 @@ impl Memory {
         }
         rows
     }
+}
+
+fn auto_gpu_row() -> &'static Value {
+    static AUTO: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    AUTO.get_or_init(|| json!({"id": "auto", "name": "Coordinated (Auto-offload)"}))
 }
 
 fn field<'a>(item: &'a Value, key: &str) -> &'a str {
@@ -415,24 +423,20 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 field(item, "name"),
                 t("Takes effect on next launch")
             );
-            p.text_fit(179, 152, &info, 14, false, c.muted, 0, 630);
-            p.text_fit(179, 179, t("Graphics processor"), 16, true, c.text, 0, 420);
+            p.text_fit(179, 150, &info, 14, false, c.muted, 0, 630);
+            p.text_fit(179, 174, t("Graphics processor"), 16, true, c.text, 0, 420);
         } else {
             draw_search(p, app, hits);
             button(p, c, 334, 548, 143, t("From file…"), m.file.is_some());
             hits.push(Hit(FromFile, 334, 548, 143, 40, 10));
         }
-        let default_label = if m.shared {
-            t("Automatic (Coordinated)")
-        } else {
-            t("System default")
-        };
+        let default_label = t("System default");
         let rows = m.rows(app.dialog);
         let per_page = if gpu_page { GPU_PAGE } else { PAGE };
         let pages = rows.len().div_ceil(per_page).max(1);
         for (i, item) in rows.iter().enumerate().skip(app.page * per_page).take(per_page) {
-            let y = (if gpu_page { 196 } else { 222 }) + (if gpu_page { 44 } else { 47 }) * (i % per_page) as i32;
-            let row_h = if gpu_page { 39 } else { 42 };
+            let y = (if gpu_page { 188 } else { 222 }) + (if gpu_page { 36 } else { 47 }) * (i % per_page) as i32;
+            let row_h = if gpu_page { 33 } else { 42 };
             let mid_y = y + row_h / 2;
             let id = field(item, "id");
             let gpu = field(item, "gpu");
@@ -443,11 +447,15 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             );
             let label = if id.is_empty() {
                 default_label
+            } else if id == "auto" {
+                t("Coordinated (Auto-offload)")
             } else {
                 field(item, "name")
             };
             let gpu_name = if gpu.is_empty() {
                 default_label
+            } else if gpu == "auto" {
+                t("Coordinated (Auto-offload)")
             } else {
                 m.list["gpus"]
                     .as_array()
@@ -459,7 +467,11 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 .find(|&&(pid, _)| !pid.is_empty() && pid == power_id)
                 .map(|&(_, pname)| t(pname));
             let summary = if gpu_page {
-                id.to_owned()
+                if id == "auto" {
+                    t("iGPU when eGPU busy").to_owned()
+                } else {
+                    id.to_owned()
+                }
             } else if let Some(pname) = power_label {
                 format!("{} · {}", gpu_name, pname)
             } else {
@@ -479,6 +491,8 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
             }
             let role = if !gpu_page || id.is_empty() {
                 ""
+            } else if id == "auto" {
+                t("Dynamic")
             } else if id == m.integrated_card {
                 t("Integrated GPU (forced)")
             } else if id == m.card {
@@ -578,7 +592,7 @@ pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
                 1,
             );
         }
-        if gpu_page && rows.len() == 1 {
+        if gpu_page && m.list["gpus"].as_array().is_none_or(|g| g.is_empty()) {
             p.text(
                 495,
                 262,

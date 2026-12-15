@@ -1050,6 +1050,19 @@ mod memory_services {
 
         manager.free_kernel_page(&mut bridge, &mut fences, page);
         assert!(manager.bo_ref(page).is_err());
+
+        // Device-owned MES pool pages are uncharged (client 0), survive user file close,
+        // and zero cleanly before reuse.
+        let (mes_page, mes_vram, mes_gpu) = manager.create_device_kernel_page(&mut bridge, &mut fences, PAGE).unwrap();
+        assert_eq!(manager.bo_ref(mes_page).unwrap().gpu_address(), Some(mes_gpu));
+        bridge.vram_write(mes_vram, &0xdead_beef_u64.to_le_bytes()).unwrap();
+        manager.zero_kernel_page(&mut bridge, mes_vram, PAGE).unwrap();
+        let mut word = [0u8; 8];
+        bridge.vram_read(mes_vram, &mut word).unwrap();
+        assert_eq!(u64::from_le_bytes(word), 0);
+        manager.free_kernel_page(&mut bridge, &mut fences, mes_page);
+        assert!(manager.bo_ref(mes_page).is_err());
+
         // amdgpu_gmc_pd_addr: the root's physical address with the valid bit, not its MC address.
         assert_eq!(
             manager.userq_validate_vm(&mut bridge, &mut fences, file).unwrap(),
@@ -1085,6 +1098,12 @@ fn mes_flushes_both_gart_hubs_and_waits_for_each_ack() {
         assert_eq!(frame.u32(28), invalidate_request(15, 2));
         assert_eq!(frame.u32(32), 1 << 15);
     }
+    let cid2 = rig.hw.reg_offset(MMHUB_REGS.bank_select_reserved_cid2, 0).unwrap();
+    assert_ne!(
+        rig.hw.regs.get(&cid2).copied().unwrap_or(0) & (1 << 25),
+        0,
+        "MMHUB private L2 invalidation bit must be pulsed during MES TLB flush"
+    );
     assert_eq!(flush(&mut rig.hw, &mut rig.s, 16, 2), Err(Error::InvalidArgument));
 }
 
@@ -1188,6 +1207,14 @@ fn kf12_suspended_kfd_queues_stay_off_mes_until_resumed() {
     assert_eq!(frames[1].u32(api::misc::SET_SHADER_DEBUGGER_TRAP_EN), 1);
     let flush = ShaderDebugger { flags: 1 << 31, ..input };
     assert_eq!(set_shader_debugger(&mut rig.hw, &mut rig.s, &flush), Err(Error::InvalidArgument));
+
+    // Process teardown flushes MES's cached proc_ctx pointer via flush_process_ctx.
+    rig.hw.frames.clear();
+    slate_xtx::ip::mes11::flush_process_ctx(&mut rig.hw, &mut rig.s, proc_ctx).unwrap();
+    assert_eq!(rig.hw.opcodes(), vec![14]);
+    assert_eq!(rig.hw.frames[0].u32(api::misc::OPCODE), 5);
+    assert_eq!(rig.hw.frames[0].u64(api::misc::SET_SHADER_DEBUGGER_PROCESS_CONTEXT_ADDR), proc_ctx);
+    assert_eq!(rig.hw.frames[0].u32(api::misc::SET_SHADER_DEBUGGER_FLAGS), 1 << 31);
 }
 
 // ---- KFD recovery (M15 KF09): reset_queues_mes
@@ -1303,4 +1330,24 @@ fn kf13_paused_kfd_queues_stay_off_mes_and_keep_their_mqd_images() {
     assert_eq!(rig.hw.opcodes(), vec![3, 2, 2]);
     assert_eq!(rig.userq.queue(slot).unwrap().state, QueueState::Mapped);
     assert_eq!(rig.userq.queue(second).unwrap().state, QueueState::Mapped);
+}
+
+#[test]
+fn failed_unmap_retains_mqd_gang_and_proc_ctx_pages() {
+    let _guard = serial();
+    let mut rig = Rig::new();
+    rig.open();
+    let desc = rig.desc(HW_IP_COMPUTE, 0x410);
+    let (slot, _) = rig.userq.insert(&mut rig.hw, &mut rig.s, &mut rig.objects, desc).unwrap();
+
+    // MES refuses REMOVE_QUEUE (opcode 3): destroy must flag reset_needed and keep
+    // mqd, gang_ctx and proc_ctx pinned out of the free list while MES is live.
+    rig.hw.refuse.insert(3);
+    let released = rig.userq.destroy(&mut rig.hw, &mut rig.s, &mut rig.objects, slot).unwrap();
+    rig.hw.refuse.clear();
+    assert!(released.reset_needed);
+    assert_eq!(released.pages.iter().flatten().count(), 0);
+
+    let closed = rig.userq.close_process(FILE).unwrap();
+    assert_eq!(closed.pages.iter().flatten().count(), 0);
 }
