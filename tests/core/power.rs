@@ -723,24 +723,28 @@ fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idl
     let mut block = bring_up(&mut hw);
     let power = &mut block.manager;
 
-    // Short desktop/browser/60 Hz bursts must not thrash SMU into WINDOW_3D.
-    for i in 0..20u64 {
-        assert!(!power.note_gfx_activity(100 + i * 16));
+    // Sparse desktop/browser redraws (< 16 submits per 500 ms) must stay in quiet BOOTUP_DEFAULT.
+    for i in 0..10u64 {
+        assert!(!power.note_gfx_activity(100 + i * 40));
     }
-    assert!(!power.gfx_boost_transition_due(420));
-    assert_eq!(power.service_gfx_boost(&mut hw, 420), None);
+    assert!(!power.gfx_boost_transition_due(500));
+    assert_eq!(power.service_gfx_boost(&mut hw, 500), None);
     assert_eq!(hw.smu.workload_mask, 1 << 0);
+    assert!(!power.gfx_boost_active());
 
-    // Sustained 3D game throughput (32 submits within 500 ms) engages WINDOW_3D (bit 7).
+    // Sustained 3D game throughput (16 submits within 500 ms = 32/s) engages tuned CUSTOM (bit 6)
+    // and disables GPO throttling so partial-load / 60 FPS scenes ramp clocks smoothly.
     let start = 1_000u64;
     for i in 0..(PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) {
-        assert!(!power.note_gfx_activity(start + i * 12));
+        assert!(!power.note_gfx_activity(start + i * 16));
     }
-    let trigger_ms = start + (PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) * 12;
+    let trigger_ms = start + (PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) * 16;
     assert!(power.note_gfx_activity(trigger_ms));
     assert!(power.gfx_boost_transition_due(trigger_ms));
     assert_eq!(power.service_gfx_boost(&mut hw, trigger_ms), Some(PowerManager::GFX_BOOST_IDLE_MS));
-    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
+    assert!(power.gfx_boost_active());
+    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
+    assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&0));
     assert_eq!(power.profiles.user_profile, 0);
 
     // Ongoing frames extend the active window without redundant wakeup requests.
@@ -748,26 +752,41 @@ fn pm07_balanced_boosts_sustained_game_frames_to_window_3d_and_cools_down_on_idl
     assert!(!power.note_gfx_activity(active_ms));
     assert!(!power.gfx_boost_transition_due(active_ms + 1_000));
     assert_eq!(power.service_gfx_boost(&mut hw, active_ms + 1_000), Some(PowerManager::GFX_BOOST_IDLE_MS - 1_000));
-    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
+    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
 
-    // After GFX_BOOST_IDLE_MS with no game frames, WINDOW_3D drops back to quiet BOOTUP_DEFAULT.
+    // After GFX_BOOST_IDLE_MS with no game frames, boost drops back to quiet BOOTUP_DEFAULT + GPO=1.
     let idle_ms = active_ms + PowerManager::GFX_BOOST_IDLE_MS;
     assert!(power.gfx_boost_transition_due(idle_ms));
     assert_eq!(power.service_gfx_boost(&mut hw, idle_ms), None);
+    assert!(!power.gfx_boost_active());
     assert_eq!(hw.smu.workload_mask, 1 << 0);
+    assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&1));
 
     // Power Saver (profile 2) never auto-boosts, and drops an active boost immediately.
     let boost2 = idle_ms + 1_000;
     for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
-        power.note_gfx_activity(boost2 + i * 12);
+        power.note_gfx_activity(boost2 + i * 16);
     }
     power.service_gfx_boost(&mut hw, boost2 + 400);
-    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << 7));
+    assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
     power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "2").unwrap();
+    assert!(!power.gfx_boost_active());
     assert_eq!(hw.smu.workload_mask, 1 << 2);
+    assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&1));
     for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
-        assert!(!power.note_gfx_activity(boost2 + 1_000 + i * 12));
+        assert!(!power.note_gfx_activity(boost2 + 1_000 + i * 16));
     }
+
+    // Gaming (profile 1) also engages active 3D boost + GPO=0 on sustained frames and cools on idle.
+    power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "1").unwrap();
+    let boost3 = boost2 + 2_000;
+    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
+        power.note_gfx_activity(boost3 + i * 16);
+    }
+    assert_eq!(power.service_gfx_boost(&mut hw, boost3 + 400), Some(PowerManager::GFX_BOOST_IDLE_MS - (400 - (PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) * 16)));
+    assert!(power.gfx_boost_active());
+    assert_eq!(hw.smu.workload_mask, (1 << PROFILE_FULLSCREEN3D) | (1 << PROFILE_CUSTOM));
+    assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&0));
 }
 
 #[test]
@@ -814,6 +833,12 @@ fn pm07_per_app_power_plan_overrides_global_plan_until_file_closes() {
     power.set_app_power_plan(&mut hw, 9, 0).unwrap();
     assert_eq!(hw.smu.workload_mask, 1 << 2);
     power.set_app_power_plan(&mut hw, 7, 0).unwrap();
+    assert_eq!(hw.smu.workload_mask, 1 << 1);
+
+    // File slot 0 is a valid 0-indexed DRM file and must be accepted and cleared cleanly.
+    power.set_app_power_plan(&mut hw, 0, 1).unwrap();
+    assert_eq!(hw.smu.workload_mask, 1 << 2);
+    power.set_app_power_plan(&mut hw, 0, 0).unwrap();
     assert_eq!(hw.smu.workload_mask, 1 << 1);
 }
 

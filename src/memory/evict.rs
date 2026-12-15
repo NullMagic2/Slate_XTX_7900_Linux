@@ -63,7 +63,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             let record = &self.bos[slot];
             let id = BoId { slot: slot as u32, generation: record.generation };
-            let reserved = self.active_epoch != 0 && record.reserved_epoch == self.active_epoch;
+            let reserved = self.is_reserved(record);
 
             if record.state != BoState::Live
                 || record.domain != domain

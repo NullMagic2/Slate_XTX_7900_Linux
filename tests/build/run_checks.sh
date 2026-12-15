@@ -74,6 +74,13 @@ cp -r tests/build/probe_fixtures/legacy "$work/missing"
 grep -v drm_dev_enter tests/build/probe_fixtures/legacy/include/drm/drm_drv.h >"$work/missing/include/drm/drm_drv.h"
 expect fail 'missing required API' drm_dev_enter sh kernel/probe_api.sh "$work/missing"
 
+if find . -maxdepth 5 -iname '*hex*' -not -path './target/*' -not -path './tools/slate-display/target/*' | grep -q .; then
+    echo "FAILED: vendored HexTk/libhex files found in project tree"
+    failures=$((failures + 1))
+else
+    echo "ok: no bundled libhex/HexTk library source in project tree"
+fi
+
 if [[ "$failures" -ne 0 ]]; then
     echo "build:checks: $failures failed"
     exit 1

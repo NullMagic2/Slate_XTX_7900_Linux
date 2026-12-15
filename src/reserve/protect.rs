@@ -487,7 +487,14 @@ impl<S: MemoryStorage> MemoryManager<S> {
     ) -> Result<crate::memory::bridge::SystemPages> {
         use crate::memory::bridge::SystemPages;
 
-        let result = if self.desktop_allocation(id, evicting) {
+        let desktop = self.desktop_allocation(id, evicting);
+        let prefer_contiguous = self.bos[id.slot as usize].alignment >= 65536 && pages >= 16;
+        let result = if prefer_contiguous {
+            crate::owners::require_admission()?;
+            bridge
+                .pages_alloc_contiguous(pages, cached, desktop)
+                .map(|handle| SystemPages::adopt(bridge, handle, pages))
+        } else if desktop {
             crate::owners::require_admission()?;
             bridge.desktop_pages_alloc(pages, cached).map(|handle| SystemPages::adopt(bridge, handle, pages))
         } else {

@@ -1944,11 +1944,21 @@ fn contiguous_vram_mappings_carry_fragment_bits() {
         assert_eq!((pte >> PTE_FRAG_SHIFT) & PTE_FRAG_MASK, 9);
     }
 
-    // GTT pages are not contiguous, so they never get a fragment.
-    let (gtt, _) = manager.create(&mut bridge, &mut fences, file, &request(64 * PAGE, DOMAIN_GTT, 0)).unwrap();
-    map(&mut manager, &mut bridge, &mut fences, file, gtt, (0x100_0000, 0, 64 * PAGE)).unwrap();
-    let pte = bridge.walk(root, 0x100_0000 >> 12).unwrap();
-    assert_eq!((pte >> PTE_FRAG_SHIFT) & PTE_FRAG_MASK, 0);
+    // Physically contiguous aligned GTT pages carry big-page fragment bits; scattered
+    // non-contiguous GTT pages keep fragment 0.
+    let (gtt_contig, _) = manager.create(&mut bridge, &mut fences, file, &request(64 * PAGE, DOMAIN_GTT, 0)).unwrap();
+    map(&mut manager, &mut bridge, &mut fences, file, gtt_contig, (0x100_0000, 0, 64 * PAGE)).unwrap();
+    for page in [0u64, 31, 32, 63] {
+        let pte = bridge.walk(root, (0x100_0000 >> 12) + page).unwrap();
+        assert_eq!((pte >> PTE_FRAG_SHIFT) & PTE_FRAG_MASK, 6, "contiguous 256 KiB GTT page {page}");
+    }
+
+    bridge.scatter_pages = true;
+    let (gtt_scat, _) = manager.create(&mut bridge, &mut fences, file, &request(64 * PAGE, DOMAIN_GTT, 0)).unwrap();
+    bridge.scatter_pages = false;
+    map(&mut manager, &mut bridge, &mut fences, file, gtt_scat, (0x120_0000, 0, 64 * PAGE)).unwrap();
+    let pte = bridge.walk(root, 0x120_0000 >> 12).unwrap();
+    assert_eq!((pte >> PTE_FRAG_SHIFT) & PTE_FRAG_MASK, 0, "scattered GTT pages stay 4 KiB");
 
     manager.file_close(&mut bridge, &mut fences, file);
 }
@@ -2650,4 +2660,117 @@ fn split_huge_flushes_hdp_before_exposing_page_table_pde() {
     );
 
     manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn contiguous_gtt_uses_2mib_huge_entries_256k_fragments_and_splits_cleanly() {
+    use slate_xtx::memory::pte::{PDE_PTE, PTE_SYSTEM};
+
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+
+    // Match Navi 31's GFX11 attribute ring geometry: 2 MiB aligned, 2 MiB + 256 KiB.
+    let size = 2 * MIB + 64 * PAGE;
+    let mut req = request(size, DOMAIN_GTT, create::NO_CPU_ACCESS | create::DISCARDABLE);
+    req.alignment = 2 * MIB;
+    let (bo, _) = manager.create(&mut bridge, &mut fences, file, &req).unwrap();
+    assert_eq!(bridge.contiguous_allocs, 1, "64 KiB+ aligned GTT allocation must request contiguous pages");
+
+    let va = 0x400_0000;
+    let tables = manager.vm(file).unwrap().page_tables;
+    map(&mut manager, &mut bridge, &mut fences, file, bo, (va, 0, size)).unwrap();
+    assert_eq!(manager.vm(file).unwrap().page_tables, tables + 1, "2 MiB PDE_PTE + one leaf table for 256 KiB tail");
+
+    let root = manager.vm(file).unwrap().root_physical;
+    for page in [0u64, 1, 511] {
+        let pte = bridge.walk(root, (va >> 12) + page).unwrap();
+        assert_eq!(pte & PDE_PTE, PDE_PTE, "first 2 MiB of contiguous GTT uses PDE_PTE");
+        assert_ne!(pte & PTE_SYSTEM, 0);
+        assert_eq!((pte >> PTE_FRAG_SHIFT) & PTE_FRAG_MASK, 9);
+    }
+    for page in [512u64, 543, 544, 575] {
+        let pte = bridge.walk(root, (va >> 12) + page).unwrap();
+        assert_eq!(pte & PDE_PTE, 0, "256 KiB tail uses leaf PTEs");
+        assert_ne!(pte & PTE_SYSTEM, 0);
+        assert_eq!((pte >> PTE_FRAG_SHIFT) & PTE_FRAG_MASK, 6, "256 KiB tail carries fragment=6 across batches");
+    }
+    for page in [0, 511, 512, 575] {
+        assert_eq!(manager.check_vm_entries(&mut bridge, file, va + page * PAGE), Ok(true), "page {page}");
+    }
+
+    // Partial clear inside the 2 MiB huge GTT entry splits it and recomputes fragments.
+    let clear = VaRequest { operation: VaOperation::Clear, bo: None, va: va + PAGE, offset: 0, size: PAGE, flags: 0 };
+    manager.gem_va(&mut bridge, &mut fences, file, &clear).unwrap();
+    assert_eq!(manager.vm(file).unwrap().page_tables, tables + 2);
+    assert_eq!(bridge.walk(root, (va >> 12) + 1), Some(0));
+    let kept0 = bridge.walk(root, va >> 12).unwrap();
+    assert_eq!(kept0 & PDE_PTE, 0);
+    assert_eq!((kept0 >> PTE_FRAG_SHIFT) & PTE_FRAG_MASK, 0, "single surviving page before cut has fragment 0");
+    let kept256 = bridge.walk(root, (va >> 12) + 256).unwrap();
+    assert_eq!((kept256 >> PTE_FRAG_SHIFT) & PTE_FRAG_MASK, 8, "upper 1 MiB surviving piece keeps fragment 8");
+
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn o1_reserve_vm_protects_unlisted_always_valid_bos_during_validation_and_releases_after() {
+    use slate_xtx::memory::manager::ReserveEntry;
+
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file_a) = setup();
+    let file_b = manager.file_open(&mut bridge, DRM_FILE + 1).unwrap();
+    let size = 18 * MIB;
+
+    // Place file_a's unlisted VM_ALWAYS_VALID buffer at the OLDEST (head) end of the LRU,
+    // followed by file_b's younger buffer filling VRAM.
+    let (av_bo, _) = manager
+        .create(&mut bridge, &mut fences, file_a, &request(size, DOMAIN_VRAM | DOMAIN_GTT, create::VM_ALWAYS_VALID))
+        .unwrap();
+    assert_eq!(manager.bo_ref(av_bo).unwrap().placement().domain, Domain::Vram);
+
+    let (other_bo, _) =
+        manager.create(&mut bridge, &mut fences, file_b, &request(size, DOMAIN_VRAM | DOMAIN_GTT, 0)).unwrap();
+    assert_eq!(manager.bo_ref(other_bo).unwrap().placement().domain, Domain::Vram);
+
+    // Promote a GTT buffer for file_a during CS validation while av_bo is unlisted and
+    // protected ONLY via O(1) reserve_vm(file_a): eviction MUST spare oldest av_bo and
+    // evict younger other_bo instead.
+    let (need_bo, _) = manager.create(&mut bridge, &mut fences, file_a, &request(size, DOMAIN_GTT, 0)).unwrap();
+    manager.set_placement(need_bo, DOMAIN_VRAM as u64).unwrap();
+    let entries = [ReserveEntry { bo: manager.bo_ref(need_bo).unwrap(), usage: Usage::Write }];
+    let res = manager.reserve(&entries).unwrap();
+    manager.reserve_vm(file_a);
+    manager.validate(&mut bridge, &mut fences, &res, &entries).unwrap();
+    manager.release(res);
+
+    assert_eq!(manager.bo_ref(need_bo).unwrap().placement().domain, Domain::Vram);
+    assert_eq!(
+        manager.bo_ref(av_bo).unwrap().placement().domain,
+        Domain::Vram,
+        "O(1) reserve_vm must spare file_a's oldest VM_ALWAYS_VALID BO"
+    );
+    assert_eq!(
+        manager.bo_ref(other_bo).unwrap().placement().domain,
+        Domain::Gtt,
+        "younger non-reserved file_b BO must be evicted instead"
+    );
+
+    // After release, av_bo is oldest in LRU and no longer reserved, so file_b validating
+    // a new buffer into VRAM evicts av_bo cleanly.
+    let (other2, _) = manager.create(&mut bridge, &mut fences, file_b, &request(size, DOMAIN_GTT, 0)).unwrap();
+    manager.set_placement(other2, DOMAIN_VRAM as u64).unwrap();
+    let entries_b = [ReserveEntry { bo: manager.bo_ref(other2).unwrap(), usage: Usage::Write }];
+    let res_b = manager.reserve(&entries_b).unwrap();
+    manager.reserve_vm(file_b);
+    manager.validate(&mut bridge, &mut fences, &res_b, &entries_b).unwrap();
+    manager.release(res_b);
+    assert_eq!(manager.bo_ref(other2).unwrap().placement().domain, Domain::Vram);
+    assert_eq!(
+        manager.bo_ref(av_bo).unwrap().placement().domain,
+        Domain::Gtt,
+        "after release, oldest VM_ALWAYS_VALID BO is evictable again"
+    );
+
+    manager.file_close(&mut bridge, &mut fences, file_b);
+    manager.file_close(&mut bridge, &mut fences, file_a);
 }

@@ -184,6 +184,8 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) use_clock: u64,
     /// The current CS reservation, 0 when none is active.
     pub(crate) active_epoch: u64,
+    /// Optional VM whose unlisted `VM_ALWAYS_VALID` buffers are protected by `active_epoch`.
+    pub(crate) active_vm_owner: Option<FileId>,
     pub(crate) next_epoch: u64,
     /// Buffers moved or dropped to make room, for statistics.
     pub(crate) evictions: u64,
@@ -254,6 +256,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             reap_pending: false,
             use_clock: 0,
             active_epoch: 0,
+            active_vm_owner: None,
             next_epoch: 0,
             evictions: 0,
             doorbells: crate::memory::doorbell::DoorbellPool::new(parts.doorbell_words, config.doorbell_bytes)?,
@@ -755,12 +758,22 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         self.next_epoch += 1;
         self.active_epoch = self.next_epoch;
+        self.active_vm_owner = None;
 
         for entry in entries {
             self.record_mut(entry.bo.id)?.reserved_epoch = self.active_epoch;
         }
 
         Ok(Reservation { count: entries.len() })
+    }
+
+    /// True while `record` belongs to the active CS reservation (either explicitly listed
+    /// or a `VM_ALWAYS_VALID` buffer owned by the reserving VM).
+    #[inline]
+    pub(crate) fn is_reserved(&self, record: &BoRecord) -> bool {
+        self.active_epoch != 0
+            && (record.reserved_epoch == self.active_epoch
+                || (self.active_vm_owner.is_some() && record.vm_owner == self.active_vm_owner))
     }
 
     /// Advances the use clock and stamps a buffer with it.
@@ -827,6 +840,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
     pub fn release(&mut self, reservation: Reservation) {
         let _ = reservation;
         self.active_epoch = 0;
+        self.active_vm_owner = None;
     }
 
     /// Calls visit with each pending fence of a buffer, for job dependencies.

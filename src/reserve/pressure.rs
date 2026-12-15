@@ -249,7 +249,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 continue;
             }
 
-            let reserved = self.active_epoch != 0 && record.reserved_epoch == self.active_epoch;
+            let reserved = self.is_reserved(record);
 
             if record.is_pinned() || reserved || self.throttle.recently_moved(record.moved_ns, now_ns) {
                 continue;

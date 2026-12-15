@@ -1,6 +1,7 @@
 use crate::{DEFAULTS, Failure, LIMITS, Settings, model::*};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Action {
     Memory,
@@ -676,6 +677,68 @@ impl App {
         }
         Ok(())
     }
+    pub fn is_busy(&self) -> bool {
+        self.memory.pending.is_some()
+            || self.memory.picker.is_some()
+            || self.power.pending.is_some()
+    }
+    pub fn rollback_live(&mut self) {
+        let _ = self.rollback();
+    }
+    pub fn set_compare(&mut self, compare: bool) {
+        self.compare = compare;
+    }
+    pub fn set_slider(&mut self, index: usize, value: i32) {
+        self.change(Action::Slider(index), value);
+    }
+    pub fn set_reserve_steps(&mut self, steps: i32) {
+        self.change(Action::Reserve, steps);
+    }
+    pub fn set_power_cap(&mut self, watts: i32) {
+        self.change(Action::PowerCap, watts);
+    }
+    pub fn set_split(&mut self, split: i32) {
+        self.change(Action::Split, split);
+    }
+    pub fn set_dynamic_power(&mut self, on: bool) {
+        if self.power.supported && !self.is_busy() {
+            self.power.set_dynamic(on);
+            self.note.clear();
+            self.warning.clear();
+        }
+    }
+    pub fn set_shared_memory(&mut self, on: bool) {
+        if self.memory.available && !self.is_busy() && self.memory.shared != on {
+            self.memory.shared = on;
+            self.memory.steps = if on { 8 } else { 4 };
+            self.note.clear();
+            self.warning.clear();
+        }
+    }
+    pub fn set_search_text(&mut self, text: &str) {
+        self.memory.search.set_text(text);
+        self.page = 0;
+        self.note.clear();
+        self.warning.clear();
+    }
+    pub fn set_preset_name(&mut self, text: &str) {
+        self.name = text.chars().take(20).collect();
+        self.warning.clear();
+    }
+    pub fn select_language(&mut self, index: usize) {
+        if index < crate::ui::LANGS.len() {
+            self.ui.lang = index;
+            if self.dialog == Dialog::Languages {
+                self.show(Dialog::Main);
+            }
+            if let Err(e) = self.ui.save() {
+                self.warning = e.to_string();
+            }
+        }
+    }
+    pub fn set_dialog(&mut self, d: Dialog) {
+        self.dialog = d;
+    }
     fn change(&mut self, a: Action, value: i32) {
         match a {
             Action::Slider(i) => {
@@ -691,6 +754,7 @@ impl App {
         self.note.clear();
         self.warning.clear();
     }
+    #[allow(dead_code)]
     pub fn motion(&mut self, x: i32) {
         match self.drag {
             Some(a @ Action::Slider(i)) => {
@@ -707,6 +771,7 @@ impl App {
             _ => (),
         }
     }
+    #[allow(dead_code)]
     pub fn step(&mut self, a: Action, delta: i32) {
         match a {
             Action::Slider(i) => self.change(a, self.values[i] + delta),
@@ -716,6 +781,7 @@ impl App {
             _ => (),
         }
     }
+    #[allow(dead_code)]
     pub fn key(&mut self, sym: u32, shift: bool, ctrl: bool, actions: &[Action]) {
         use Action::*;
         if self.dialog == Dialog::Project && matches!(sym, 0xff52 | 0xff54) {

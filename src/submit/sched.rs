@@ -117,6 +117,9 @@ pub enum Dependency {
     Foreign { fence: BridgeObject, watch: Option<BridgeObject> },
     /// An implicit dma_resv input: met once its producer is on the same ring, or signalled.
     Reservation { fence: BridgeObject, watch: Option<BridgeObject> },
+    /// A syncobj fence from one of this device's own scheduler timelines, resolved to a
+    /// same-ring `Job` dependency or elided (same entity) during `plan_submit`.
+    OwnSync { fence_context: u64, seqno: u64 },
 }
 
 impl Dependency {
@@ -412,6 +415,11 @@ impl Scheduler {
         FenceRef::new(timeline(entity), seq)
     }
 
+    /// Resolves a dma_fence context back to its live scheduler entity on this device.
+    pub fn entity_by_fence_context(&self, fence_context: u64) -> Option<usize> {
+        self.entities.iter().position(|entity| entity.in_use && entity.fence_context == fence_context)
+    }
+
     /// The next sequence an entity will hand out (entity->sequence).
     pub fn next_seq(&self, entity: usize) -> u64 {
         self.entities[entity].next_seq
@@ -640,6 +648,7 @@ impl Scheduler {
                 producer.is_some_and(|slot| self.pipelines(*slot as usize, ring))
                     || bridge.fence_signaled(fence.handle())
             }
+            Dependency::OwnSync { .. } => true,
         })
     }
 
@@ -1264,6 +1273,7 @@ impl Scheduler {
                             || j.hw.is_some_and(|(r, _)| self.quarantined(r)))
                 })
             }
+            Dependency::OwnSync { .. } => false,
         }
     }
 

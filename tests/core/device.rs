@@ -3260,41 +3260,42 @@ fn service_power_work_holds_gfxoff_across_game_boost_and_respects_100ms_delay() 
     assert!(!bound.gfxoff.state);
 
     // Sustained 3D game burst triggers power_work early at t = 1010:
-    // GFXOFF must NOT be allowed early, WINDOW_3D must engage while GFX stays awake,
-    // and GFXOFF must receive a fresh 100 ms settle window afterwards.
+    // GFXOFF must stay held disallowed throughout active 3D gaming (no inter-frame
+    // GFXOFF power-gating stalls!) and tuned CUSTOM boost (bit 6) engages.
+    let last_frame_ms = 600 + (PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) * 16;
     for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
-        let _ = bound.smu.manager.note_gfx_activity(600 + i * 12);
+        let _ = bound.smu.manager.note_gfx_activity(600 + i * 16);
     }
     assert_eq!(next_power_work_delay_ms(&mut bound, 1_010), Some(0));
     let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, 1_010);
     assert_eq!(gfxoff_res, Ok(false));
-    assert_eq!(next, Some(GFXOFF_DELAY_MS));
+    assert_eq!(next, Some(PowerManager::GFX_BOOST_IDLE_MS - (1_010 - last_frame_ms)));
+    assert!(!bound.gfxoff.state);
+    assert!(bound.gfx_boost_gfxoff_held);
+    assert_eq!(bound.gfxoff.allow_count, 0);
+    assert_eq!(bound.smu.manager.profiles.workload_mask, (1 << 0) | (1 << 6));
+
+    // Even well past 100 ms, GFXOFF must remain disallowed while active 3D boost is held.
+    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, 1_200);
+    assert_eq!(gfxoff_res, Ok(false));
     assert!(!bound.gfxoff.state);
     assert_eq!(bound.gfxoff.allow_count, 0);
-    assert_eq!(bound.smu.manager.profiles.workload_mask, (1 << 0) | (1 << 7));
 
-    // A wakeup 1 ms before the fresh 100 ms deadline still keeps GFXOFF disallowed.
-    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, 1_109);
-    assert_eq!(gfxoff_res, Ok(false));
-    assert_eq!(next, Some(1));
-    assert!(!bound.gfxoff.state);
-
-    // At t = 1110 the full 100 ms window has elapsed, so GFXOFF is finally allowed.
-    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, 1_110);
-    assert_eq!(gfxoff_res, Ok(true));
-    assert!(bound.gfxoff.state);
-    assert_eq!(bound.gfxoff.allow_count, 1);
-    assert!(next.is_some());
-
-    // When the 5 s idle cooldown expires, GFXOFF is disallowed around the SMU switch
-    // and re-armed with a fresh 100 ms settle window.
-    let idle_ms = 1_010 + PowerManager::GFX_BOOST_IDLE_MS;
+    // When the 5 s idle cooldown expires, boost drops back to BOOTUP_DEFAULT, releases
+    // gfx_boost_gfxoff_held, and arms a fresh 100 ms GFXOFF settle window.
+    let idle_ms = last_frame_ms + PowerManager::GFX_BOOST_IDLE_MS;
     let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, idle_ms);
     assert_eq!(gfxoff_res, Ok(false));
     assert_eq!(next, Some(GFXOFF_DELAY_MS));
     assert!(!bound.gfxoff.state);
-    assert_eq!(bound.gfxoff.disallow_count, 1);
+    assert!(!bound.gfx_boost_gfxoff_held);
     assert_eq!(bound.smu.manager.profiles.workload_mask, 1 << 0);
+
+    // A wakeup 1 ms before the fresh 100 ms deadline still keeps GFXOFF disallowed.
+    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, idle_ms + GFXOFF_DELAY_MS - 1);
+    assert_eq!(gfxoff_res, Ok(false));
+    assert_eq!(next, Some(1));
+    assert!(!bound.gfxoff.state);
 
     // While a GFX job is actively in flight on RING_GFX0, GFXOFF must stay deferred
     // even once the 100 ms timer expires, and engage only after the job retires.
@@ -3411,6 +3412,82 @@ fn sync_userq_power_holds_gfxoff_while_user_queues_mapped_and_guards_kfd_profile
     let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, 10_100 + GFXOFF_DELAY_MS);
     assert_eq!(gfxoff_res, Ok(true));
     assert!(bound.gfxoff.state);
+
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
+}
+
+#[test]
+fn own_syncobj_same_queue_elides_cache_wipe_and_cross_entity_pipelines_on_same_ring() {
+    use slate_xtx::device::probe::service_jobs;
+    use slate_xtx::submit::cs::{CsIb, Prepared};
+    use slate_xtx::submit::ctx::{Caller, HW_IP_GFX};
+    use slate_xtx::submit::sched::{Dependency, VmBinding};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+
+    let gfx_db = bound.submit.gfx[0].place.doorbell_index.unwrap();
+    bridge.gpu.hung.insert(gfx_db);
+
+    let game = Caller { file: 11, may_raise_priority: false };
+    let game_ctx = bound.contexts.alloc(&game, 0).unwrap();
+    let game_prep = Prepared { vm: VmBinding { vm_id: 11, pd_address: 0xb001, generation: 1 }, ..Prepared::default() };
+
+    let comp = Caller { file: 12, may_raise_priority: false };
+    let comp_ctx = bound.contexts.alloc(&comp, 0).unwrap();
+    let comp_prep = Prepared { vm: VmBinding { vm_id: 12, pd_address: 0xc001, generation: 1 }, ..Prepared::default() };
+
+    let ib = CsIb { va: 0x1000, bytes: 16, engine: (HW_IP_GFX, 0, 0), flags: 0 };
+
+    // 1. Submit first GFX job from game; keep it in-flight on RING_GFX0.
+    let sub1 = submit_cs(&mut bridge, &mut bound, &game, game_ctx, &[ib], &[], vec![], &game_prep).unwrap();
+    let f1 = sub1.leader.unwrap();
+    let t1 = bound.sched.dispatch_trace(&f1).unwrap();
+    assert!(t1.context_switch, "first job switches onto game context");
+
+    let game_ctx_id = bound.submit.gfx[0].current_ctx;
+    assert_ne!(game_ctx_id, 0);
+
+    // 2. Second GFX job on the SAME game queue waiting on its own timeline syncobj (`OwnSync`):
+    //    must pipeline immediately onto RING_GFX0 with NO pipeline wait and NO L2 cache wipe!
+    let own_dep = Dependency::OwnSync { fence_context: game_ctx_id, seqno: f1.seqno() };
+    let sub2 = submit_cs(&mut bridge, &mut bound, &game, game_ctx, &[ib], &[], vec![Some(own_dep)], &game_prep).unwrap();
+    let f2 = sub2.leader.unwrap();
+    let t2 = bound.sched.dispatch_trace(&f2).expect("same-queue OwnSync must dispatch immediately while f1 is in flight");
+    assert!(!t2.dependency, "same-queue OwnSync must not force explicit_sync L2 cache wipe");
+    assert!(!t2.context_switch, "same-queue OwnSync stays on the same context");
+    assert_eq!(t2.pipeline_wait, None, "same-queue OwnSync must not emit kernel WAIT_REG_MEM");
+
+    // Drain f1 and f2, then keep a new game job f3 in flight to test cross-entity OwnSync.
+    bridge.gpu.hung.remove(&gfx_db);
+    let wptr = bound.submit.gfx[0].wptr;
+    bridge.gpu.doorbell(&mut bridge.psp, gfx_db, wptr);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    assert!(bound.sched.is_signaled(&f2));
+
+    bridge.gpu.hung.insert(gfx_db);
+    let sub3 = submit_cs(&mut bridge, &mut bound, &game, game_ctx, &[ib], &[], vec![], &game_prep).unwrap();
+    let f3 = sub3.leader.unwrap();
+    assert!(bound.sched.dispatch_trace(&f3).is_some());
+
+    // 3. Compositor waiting on game's OwnSync on RING_GFX0: must pipeline onto RING_GFX0
+    //    immediately while f3 is still in flight, WITH hardware pipeline wait & cache sync!
+    let cross_dep = Dependency::OwnSync { fence_context: game_ctx_id, seqno: f3.seqno() };
+    let sub4 = submit_cs(&mut bridge, &mut bound, &comp, comp_ctx, &[ib], &[], vec![Some(cross_dep)], &comp_prep).unwrap();
+    let f4 = sub4.leader.unwrap();
+    let t4 = bound.sched.dispatch_trace(&f4).expect("cross-entity OwnSync on same ring must pipeline in hardware");
+    assert!(t4.dependency, "cross-entity OwnSync must emit explicit_sync cache acquire");
+    assert!(t4.context_switch, "cross-entity OwnSync switches context");
+    assert!(t4.pipeline_wait.is_some(), "cross-entity OwnSync must emit hardware WAIT_REG_MEM");
+
+    bridge.gpu.hung.remove(&gfx_db);
+    let wptr = bound.submit.gfx[0].wptr;
+    bridge.gpu.doorbell(&mut bridge.psp, gfx_db, wptr);
+    service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
+    assert!(bound.sched.is_signaled(&f4));
 
     remove(&mut bridge, &mut bound);
     assert_no_live_owners();

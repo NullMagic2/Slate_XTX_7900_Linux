@@ -34,6 +34,17 @@ pub trait MemoryBridge {
     fn desktop_pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64> {
         self.pages_alloc(count, cached)
     }
+
+    /// Allocates system pages preferring physically contiguous high-order blocks
+    /// (bypassing the scattered 4 KiB pool for aligned multi-page prefixes) so big-page
+    /// GPU PTEs (64 KiB / 256 KiB / 2 MiB) stay aligned.
+    fn pages_alloc_contiguous(&mut self, count: u64, cached: bool, desktop: bool) -> Result<u64> {
+        if desktop {
+            self.desktop_pages_alloc(count, cached)
+        } else {
+            self.pages_alloc(count, cached)
+        }
+    }
     /// Copies the bus addresses of pages [first, first + out.len()) into out.
     fn pages_bus_addresses(&mut self, handle: u64, first: u64, out: &mut [u64]) -> Result<()>;
     fn pages_write(&mut self, handle: u64, offset: u64, source: &[u8]) -> Result<()>;

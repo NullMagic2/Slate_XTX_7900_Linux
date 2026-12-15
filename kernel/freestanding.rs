@@ -192,7 +192,8 @@ extern "C" {
     fn slate_xtx_bridge_timer_cancel(handle: u64) -> u32;
     fn slate_xtx_bridge_timer_destroy(handle: u64) -> u64;
     fn slate_xtx_bridge_fence_context_alloc() -> u64;
-    fn slate_xtx_bridge_fence_create(context: u64, seqno: u64, handle: *mut u64) -> i32;
+    fn slate_xtx_bridge_fence_create(owner: u64, context: u64, seqno: u64, handle: *mut u64) -> i32;
+    fn slate_xtx_bridge_fence_own(handle: u64, owner: u64, context: *mut u64, seqno: *mut u64) -> u32;
     fn slate_xtx_bridge_fence_signal(handle: u64, error: i32);
     fn slate_xtx_bridge_fence_set_error(handle: u64, error: i32);
     fn slate_xtx_bridge_fence_signaled(handle: u64) -> u32;
@@ -227,6 +228,8 @@ extern "C" {
     fn slate_xtx_bridge_cs_batch_lookup(batch: u64, drm_file: u64, name: u32, id: *mut u64) -> i32;
     fn slate_xtx_bridge_cs_batch_hold(batch: u64, gem: u64) -> i32;
     fn slate_xtx_bridge_cs_batch_lock(batch: u64, slots: u32) -> i32;
+    fn slate_xtx_bridge_cs_batch_needs_relock(batch: u64) -> u32;
+    fn slate_xtx_bridge_cs_batch_unlock(batch: u64);
     fn slate_xtx_bridge_cs_batch_input(batch: u64, index: u32, explicit_sync: u32, fence: *mut u64) -> i32;
     fn slate_xtx_bridge_cs_batch_publish(batch: u64, fence: u64, write: u32);
     fn slate_xtx_bridge_cs_batch_free(batch: u64);
@@ -2024,6 +2027,11 @@ pub unsafe extern "C" fn slate_xtx_rust_gem_pin_scanout(cookie: u64, id: u64, vr
 #[no_mangle]
 pub extern "C" fn slate_xtx_rust_gem_unpin_scanout(cookie: u64, id: u64) {
     reserve::unpin_scanout(cookie, id);
+}
+
+#[no_mangle]
+pub extern "C" fn slate_xtx_rust_gem_sync_export(cookie: u64, id: u64) {
+    memory::gem_sync_export(cookie, id);
 }
 
 /// A file of the device took (master 1) or dropped DRM master.

@@ -1,5 +1,5 @@
 // Original procedural illustration. Every pixel passes through the same LUT as the test strip.
-use crate::canvas::{Color, mix};
+use crate::surfaces::{Color, mix};
 fn hash(v: i32) -> f32 {
     let mut a = (v as u32).wrapping_mul(0x45d9f3b);
     a ^= a >> 16;

@@ -84,6 +84,7 @@ pub struct ModelPages {
     pub first_page: u64,
     pub bytes: Vec<u8>,
     pub cached: bool,
+    pub scattered: bool,
 }
 
 #[derive(Default)]
@@ -102,6 +103,8 @@ pub struct ModelBridge {
     pub now_ns: u64,
     pub syncobjs: HashMap<u32, Option<u64>>,
     pub fail_pages: bool,
+    pub scatter_pages: bool,
+    pub contiguous_allocs: u32,
     pub fail_flush: bool,
     pub desktop_pages: u64,
     pub queue_suspensions: usize,
@@ -173,7 +176,9 @@ impl ModelBridge {
 
     /// Bus address of page index of a page array.
     pub fn bus_address(&self, handle: u64, index: u64) -> u64 {
-        BUS_BASE + (self.pages[&handle].first_page + index) * PAGE_BYTES
+        let pages = &self.pages[&handle];
+        let stride = if pages.scattered { 2 } else { 1 };
+        BUS_BASE + (pages.first_page + index * stride) * PAGE_BYTES
     }
 
     pub fn user_bytes(&self, address: u64, length: usize) -> Vec<u8> {
@@ -339,6 +344,15 @@ impl MemoryBridge for ModelBridge {
         handle
     }
 
+    fn pages_alloc_contiguous(&mut self, count: u64, cached: bool, desktop: bool) -> Result<u64> {
+        self.contiguous_allocs += 1;
+        if desktop {
+            self.desktop_pages_alloc(count, cached)
+        } else {
+            self.pages_alloc(count, cached)
+        }
+    }
+
     fn pages_alloc_reserve(&mut self, count: u64, use_: ReserveUse) -> Result<u64> {
         if count > self.reserve_pages {
             return Err(Error::OutOfMemory);
@@ -361,8 +375,12 @@ impl MemoryBridge for ModelBridge {
 
         let handle = self.handle();
         let first_page = self.next_page;
-        self.next_page += count;
-        self.pages.insert(handle, ModelPages { first_page, bytes: vec![0; (count * PAGE_BYTES) as usize], cached });
+        let scattered = self.scatter_pages;
+        self.next_page += if scattered { count * 2 } else { count };
+        self.pages.insert(
+            handle,
+            ModelPages { first_page, bytes: vec![0; (count * PAGE_BYTES) as usize], cached, scattered },
+        );
 
         Ok(handle)
     }

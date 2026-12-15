@@ -359,6 +359,8 @@ pub struct ProbedDevice {
     pub gfxoff: GfxoffControl,
     /// True while mapped user/KFD queues hold a GFXOFF disallow reference.
     pub userq_gfxoff_held: bool,
+    /// True while active 3D game boost holds a GFXOFF disallow reference.
+    pub gfx_boost_gfxoff_held: bool,
     pub gfx: Gfx11,
     pub sdma: Sdma6,
     pub vcn: Vcn4,
@@ -423,6 +425,7 @@ impl ProbedDevice {
             smu: Smu13Block::INITIAL,
             gfxoff: GfxoffControl::INITIAL,
             userq_gfxoff_held: false,
+            gfx_boost_gfxoff_held: false,
             gfx: Gfx11::EMPTY,
             sdma: Sdma6 { burst_nop: false },
             vcn: Vcn4::EMPTY,
@@ -464,6 +467,7 @@ impl ProbedDevice {
         self.smu.manager.reset();
         self.gfxoff = GfxoffControl::INITIAL;
         self.userq_gfxoff_held = false;
+        self.gfx_boost_gfxoff_held = false;
         self.objects.teardown();
         self.ih = Ih6::EMPTY;
         self.gfx = Gfx11::EMPTY;
@@ -2365,7 +2369,24 @@ pub fn gfxoff_delay_expired<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedD
     with_power(bridge, device, |hw, power, gfxoff| power.gfxoff_delay_expired(hw, gfxoff))?
 }
 
-/// Services both the GFXOFF delayed enable and Balanced dynamic 3D game boost on
+fn sync_gfx_boost_gfxoff<H: Hardware + ?Sized>(
+    hw: &mut H,
+    power: &mut crate::power::PowerManager,
+    gfxoff: &mut GfxoffControl,
+    held: &mut bool,
+) {
+    gfxoff.supported = power.supported & crate::ip::smu13::features::GFXOFF != 0;
+    if power.gfx_boost_active() && !*held {
+        if gfxoff.request(hw, &mut power.mailbox).is_ok() {
+            *held = true;
+        }
+    } else if !power.gfx_boost_active() && *held {
+        let _ = gfxoff.release();
+        *held = false;
+    }
+}
+
+/// Services both the GFXOFF delayed enable and dynamic 3D game boost on
 /// `power_work` under the device lock; returns any follow-up delay in ms.
 pub fn service_power_work<B: ProbeBridge>(
     bridge: &mut B,
@@ -2374,6 +2395,7 @@ pub fn service_power_work<B: ProbeBridge>(
 ) -> (Result<bool, Error>, Option<u64>) {
     let mut gfxoff_res = Ok(false);
     let mut next_boost = None;
+    let mut boost_held = device.gfx_boost_gfxoff_held;
     let gfx_busy = device.sched.has_inflight_gfx(&device.submit) || device.userq.any_mapped();
     let res = with_power(bridge, device, |hw, power, gfxoff| {
         if power.gfx_boost_transition_due(now_ms) {
@@ -2382,11 +2404,14 @@ pub fn service_power_work<B: ProbeBridge>(
             gfxoff.supported = power.supported & crate::ip::smu13::features::GFXOFF != 0;
             if gfxoff.request(hw, &mut power.mailbox).is_ok() {
                 next_boost = power.service_gfx_boost(hw, now_ms);
+                sync_gfx_boost_gfxoff(hw, power, gfxoff, &mut boost_held);
                 let _ = gfxoff.release();
             } else {
                 next_boost = power.gfx_boost_pending_delay_ms(now_ms);
             }
         } else {
+            next_boost = power.service_gfx_boost(hw, now_ms);
+            sync_gfx_boost_gfxoff(hw, power, gfxoff, &mut boost_held);
             // Respect GFXOFF's full 100 ms idle deadline and never allow GFXOFF
             // while a GFX or compute ring still has in-flight work.
             if gfxoff.remaining_delay_ms(now_ms) == Some(0) {
@@ -2396,9 +2421,9 @@ pub fn service_power_work<B: ProbeBridge>(
                     gfxoff_res = power.gfxoff_delay_expired(hw, gfxoff);
                 }
             }
-            next_boost = power.service_gfx_boost(hw, now_ms);
         }
     });
+    device.gfx_boost_gfxoff_held = boost_held;
     if let Err(err) = res {
         return (Err(err), None);
     }
@@ -2452,13 +2477,34 @@ pub fn set_app_power_plan<B: ProbeBridge>(
     file: u32,
     plan: u8,
 ) -> Result<(), Error> {
-    with_power(bridge, device, |hw, power, gfxoff| {
+    let mut boost_held = device.gfx_boost_gfxoff_held;
+    let res = with_power(bridge, device, |hw, power, gfxoff| {
         gfxoff.supported = power.supported & crate::ip::smu13::features::GFXOFF != 0;
         gfxoff.request(hw, &mut power.mailbox)?;
         let res = power.set_app_power_plan(hw, file, plan);
+        sync_gfx_boost_gfxoff(hw, power, gfxoff, &mut boost_held);
         let _ = gfxoff.release();
         res
-    })?
+    });
+    device.gfx_boost_gfxoff_held = boost_held;
+    res?
+}
+
+/// Handles a power sysfs write while keeping GFXOFF and game-boost holds coherent.
+pub fn store_power_sysfs<B: ProbeBridge>(
+    bridge: &mut B,
+    device: &mut ProbedDevice,
+    attr: crate::power::PowerSysfsAttr,
+    input: &str,
+) -> Result<(), Error> {
+    let mut boost_held = device.gfx_boost_gfxoff_held;
+    let res = with_power(bridge, device, |hw, power, gfxoff| {
+        let res = power.store(hw, attr, input);
+        sync_gfx_boost_gfxoff(hw, power, gfxoff, &mut boost_held);
+        res
+    });
+    device.gfx_boost_gfxoff_held = boost_held;
+    res?
 }
 
 /// Earliest pending `power_work` delay across GFXOFF's 100 ms idle window and
@@ -2492,6 +2538,14 @@ pub fn gfxoff_control<B: ProbeBridge>(
 /// the two phases (display first), after the jobs drained; the memory phases are the
 /// kernel layer's (MM10). Device held exclusively.
 pub fn suspend_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) -> Result<(), Error> {
+    if device.smu.manager.gfx_boost_active() || device.gfx_boost_gfxoff_held {
+        let mut boost_held = device.gfx_boost_gfxoff_held;
+        let _ = with_power(bridge, device, |hw, power, gfxoff| {
+            power.drop_gfx_boost(hw);
+            sync_gfx_boost_gfxoff(hw, power, gfxoff, &mut boost_held);
+        });
+        device.gfx_boost_gfxoff_held = boost_held;
+    }
     let mut parts = recovery_parts(device).ok_or(Error::NoDevice)?;
     parts.blocks.system_suspend(bridge, parts.submit)
 }

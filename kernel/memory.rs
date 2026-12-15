@@ -304,11 +304,15 @@ impl MemoryBridge for KernelMemory {
     fn pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64> {
         let index = self.cookie as usize - 1;
 
-        crate::memory_pool::alloc_pages(index, self.pdev, self.cookie, count, cached, false)
+        crate::memory_pool::alloc_pages(index, self.pdev, self.cookie, count, cached, false, false)
     }
 
     fn desktop_pages_alloc(&mut self, count: u64, cached: bool) -> Result<u64> {
-        crate::memory_pool::alloc_pages(self.cookie as usize - 1, self.pdev, self.cookie, count, cached, true)
+        crate::memory_pool::alloc_pages(self.cookie as usize - 1, self.pdev, self.cookie, count, cached, true, false)
+    }
+
+    fn pages_alloc_contiguous(&mut self, count: u64, cached: bool, desktop: bool) -> Result<u64> {
+        crate::memory_pool::alloc_pages(self.cookie as usize - 1, self.pdev, self.cookie, count, cached, desktop, true)
     }
 
     fn now_ns(&mut self) -> u64 {
@@ -1184,6 +1188,32 @@ pub fn gem_export_run(cookie: u64, raw: u64, offset: u64, bar_offset: &mut u64, 
 pub fn gem_unpin(cookie: u64, raw: u64) {
     if let (Some((index, _)), Some(id)) = (slot_of(cookie), BoId::from_raw(raw)) {
         let _ = with_memory(index, |state| state.manager.unpin_export(id));
+    }
+}
+
+/// Waits for any private Rust-tracked fences on a BO transitioning to shared
+/// (PRIME export or KMS scanout) so external `dma_resv` readers stay coherent.
+pub fn gem_sync_export(cookie: u64, raw: u64) {
+    let (index, id) = match (slot_of(cookie), BoId::from_raw(raw)) {
+        (Some((index, _)), Some(id)) => (index, id),
+        _ => return,
+    };
+    let mut pending = [None; 8];
+    let mut count = 0usize;
+    let _ = with_memory(index, |state| {
+        let _ = state.manager.for_each_fence(id, |fence, _| {
+            if count < pending.len() {
+                pending[count] = Some(*fence);
+                count += 1;
+            }
+        });
+    });
+    if count == 0 {
+        return;
+    }
+    let mut fences = JobFences::unlocked(index);
+    for fence in pending[..count].iter().flatten() {
+        let _ = fences.wait(fence, slate_xtx::memory::manager::MOVE_IDLE_WAIT_MS);
     }
 }
 

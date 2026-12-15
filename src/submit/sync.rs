@@ -36,6 +36,11 @@ pub trait SyncBridge {
     /// dma_fence_wait_timeout, interruptible; true once signalled, false on timeout.
     fn fence_wait(&mut self, fence: u64, timeout_ns: u64) -> Result<bool>;
     fn fence_signaled(&mut self, fence: u64) -> bool;
+    /// Recognises a single fence or single-context dma_fence_chain owned by this device's
+    /// scheduler, returning `(fence_context, seqno)` so same-device syncobjs can pipeline.
+    fn fence_own(&mut self, _fence: u64) -> Option<(u64, u64)> {
+        None
+    }
     /// The fence's error once signalled (a negative errno), or zero.
     fn fence_error(&mut self, fence: u64) -> i32;
     /// The monotonic clock in nanoseconds (ktime_get_ns), for absolute timeouts.

@@ -342,7 +342,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let can_spill_gtt = !record.scanout
             && !record.imported
             && !record.kfd_exact
-            && record.flags & (create::ENCRYPTED | create::VRAM_CONTIGUOUS) == 0
+            && record.flags & (create::ENCRYPTED | create::VRAM_CONTIGUOUS | create::DISCARDABLE) == 0
             && record.allowed & crate::memory::bo::DOMAIN_GTT != 0;
         let proactive_spill = under_pressure
             && can_spill_gtt
@@ -1070,16 +1070,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
         result
     }
 
-    /// Marks a file's VM_ALWAYS_VALID buffers in the active reservation epoch so
-    /// validating the CS BO list cannot evict its own unlisted per-VM buffers.
+    /// Marks a file's VM_ALWAYS_VALID buffers in the active reservation epoch in O(1)
+    /// so validating the CS BO list cannot evict its own unlisted per-VM buffers.
     pub fn reserve_vm(&mut self, file: FileId) {
-        if self.active_epoch == 0 {
-            return;
-        }
-        for record in self.bos.iter_mut() {
-            if record.state == BoState::Live && record.vm_owner == Some(file) {
-                record.reserved_epoch = self.active_epoch;
-            }
+        if self.active_epoch != 0 {
+            self.active_vm_owner = Some(file);
         }
     }
 

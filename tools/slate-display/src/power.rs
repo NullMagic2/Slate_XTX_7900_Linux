@@ -1,5 +1,5 @@
 use crate::{
-    Action, App, Canvas, Failure, Hit, button, card,
+    Failure,
     json::{self as serde_json, Value},
 };
 use std::process::{Child, Command};
@@ -129,6 +129,11 @@ impl Power {
         }
     }
 
+    pub fn set_dynamic(&mut self, dynamic: bool) {
+        self.dynamic = dynamic;
+        self.reset_pending = false;
+    }
+
     pub fn toggle_dynamic(&mut self) {
         self.dynamic = !self.dynamic;
         self.reset_pending = false;
@@ -203,182 +208,6 @@ impl Power {
         };
         self.pending = Some(child);
         Ok(true)
-    }
-}
-
-pub fn render(p: &mut Canvas, app: &App, hits: &mut Vec<Hit>) {
-    use Action::*;
-    let c = app.ui.colors();
-    let t = |s: &'static str| app.ui.tr(s);
-    let pw = &app.power;
-    let busy = pw.pending.is_some();
-
-    card(p, c, 145, 50, 700, 566);
-    p.text_fit(179, 94, t("Power & Cooling"), 23, true, c.text, 0, 340);
-
-    if pw.supported && !pw.card.is_empty() {
-        let fan_text = if pw.fan_rpm == 0 {
-            t("Zero RPM").to_owned()
-        } else {
-            format!("{} RPM", pw.fan_rpm)
-        };
-        let status = format!(
-            "{} W / {} W  ·  {} °C  ·  {}",
-            pw.power_w, pw.cap_w, pw.temp_c, fan_text
-        );
-        p.text_fit(811, 95, &status, 14, true, c.muted, 2, 300);
-    }
-    p.rect(179, 128, 632, 1, c.border);
-
-    p.text_fit(179, 158, t("Dynamic power save"), 17, true, c.text, 0, 540);
-    p.text_fit(
-        179,
-        184,
-        t("Scale clocks, voltage and Zero-RPM fans automatically to reduce fan noise."),
-        14,
-        false,
-        c.muted,
-        0,
-        555,
-    );
-    let tx = 761;
-    p.round(
-        tx,
-        155,
-        50,
-        26,
-        13,
-        if pw.dynamic && pw.supported {
-            c.accent
-        } else if pw.supported {
-            c.track
-        } else {
-            c.button
-        },
-    );
-    p.dot(
-        tx + if pw.dynamic { 37 } else { 13 },
-        168,
-        10,
-        if !pw.supported {
-            c.muted
-        } else if pw.dynamic {
-            c.on_accent
-        } else {
-            c.text
-        },
-    );
-    if pw.supported {
-        hits.push(Hit(DynamicPower, tx, 155, 50, 26, 13));
-    }
-
-    p.rect(179, 214, 632, 1, c.border);
-    p.text_fit(179, 244, t("Power plan"), 17, true, c.text, 0, 470);
-
-    for (i, (_, name, subtitle)) in PLANS.iter().enumerate() {
-        let col = (i % 2) as i32;
-        let row = (i / 2) as i32;
-        let x = 179 + col * 324;
-        let y = 266 + row * 68;
-        let active = pw.plan == i;
-        p.round(
-            x,
-            y,
-            308,
-            58,
-            10,
-            if active { c.selected } else { c.button },
-        );
-        if active {
-            p.dot(x + 18, y + 21, 4, c.accent);
-        }
-        p.text_fit(
-            x + if active { 31 } else { 18 },
-            y + 21,
-            t(name),
-            15,
-            true,
-            if active { c.accent } else { c.text },
-            0,
-            265,
-        );
-        p.text_fit(x + 18, y + 42, t(subtitle), 13, false, c.muted, 0, 272);
-        if pw.supported {
-            hits.push(Hit(Choose(i), x, y, 308, 58, 10));
-        }
-    }
-
-    p.rect(179, 414, 632, 1, c.border);
-    p.text_fit(179, 443, t("Power limit"), 17, true, c.text, 0, 400);
-    let color = if pw.supported { c.accent } else { c.muted };
-    p.text(
-        811,
-        443,
-        &if pw.supported {
-            format!("{} W", pw.cap_w)
-        } else {
-            "—".into()
-        },
-        18,
-        true,
-        color,
-        2,
-    );
-    p.round(187, 473, 615, 6, 3, c.track);
-    if pw.supported {
-        let span = (pw.cap_max_w - pw.cap_min_w).max(1);
-        let w = ((pw.cap_w - pw.cap_min_w) * 615 / span).clamp(0, 615);
-        if w > 0 {
-            p.round(187, 473, w, 6, 3, color);
-        }
-        p.dot(187 + w, 476, 9, c.text);
-        p.dot(187 + w, 476, 5, color);
-        if pw.cap_max_w > pw.cap_min_w {
-            hits.push(Hit(PowerCap, 177, 459, 635, 34, 8));
-        }
-    }
-    p.text(179, 504, &format!("{} W", pw.cap_min_w), 13, false, c.muted, 0);
-    p.text(811, 504, &format!("{} W", pw.cap_max_w), 13, false, c.muted, 2);
-
-    if !app.warning.is_empty() {
-        p.text_fit(179, 526, app.ui.tr(&app.warning), 14, false, c.warning, 0, 632);
-    } else if !pw.supported {
-        p.text_fit(
-            179,
-            526,
-            t("Power controls unavailable"),
-            14,
-            false,
-            c.muted,
-            0,
-            632,
-        );
-    } else if !app.note.is_empty() {
-        p.text_fit(179, 526, app.ui.tr(&app.note), 14, false, c.muted, 0, 632);
-    }
-
-    if pw.supported {
-        button(
-            p,
-            c,
-            619,
-            548,
-            192,
-            if busy {
-                t("Applying…")
-            } else {
-                t("Apply changes")
-            },
-            pw.changed(),
-        );
-        hits.push(Hit(Commit, 619, 548, 192, 40, 10));
-        button(p, c, 381, 548, 218, t("Reset to defaults"), false);
-        hits.push(Hit(Reset, 381, 548, 218, 40, 10));
-    }
-    button(p, c, 179, 548, 135, t("Cancel"), false);
-    hits.push(Hit(Cancel, 179, 548, 135, 40, 10));
-    if busy {
-        hits.clear();
     }
 }
 

@@ -257,41 +257,88 @@ impl<S: MemoryStorage> MemoryManager<S> {
     }
 
     /// The PDB0 entry mapping VA pages [page, page + 512) as one 2 MiB page
-    /// (amdgpu_vm_ptes_update with frag >= the parent shift), when the mapping's VRAM
-    /// there is one 2 MiB-aligned run; None when 4 KiB entries are needed.
-    fn huge_entry(&self, index: u32, page: u64) -> Result<Option<u64>> {
+    /// (amdgpu_vm_ptes_update with frag >= the parent shift), when the mapping's backing
+    /// there is one 2 MiB-aligned contiguous run; None when 4 KiB entries are needed.
+    #[inline(never)]
+    fn huge_entry<B: MemoryBridge>(&self, bridge: &mut B, index: u32, page: u64) -> Result<Option<u64>> {
         let mapping = *self.mappings.get(index);
         let record = match mapping.bo {
             Some(id) => self.record(id)?,
             None => return Ok(None),
         };
 
-        if record.domain != Domain::Vram {
-            return Ok(None);
-        }
-
         let first_bo_page = mapping.offset >> GPU_PAGE_SHIFT;
         let bo_page = first_bo_page + (page - mapping.start);
-        let (run_page, run_offset, run_pages) =
-            self.vram.run_at(&record.vram, bo_page).ok_or(Error::InvalidArgument)?;
 
-        if run_offset + run_pages < bo_page + TABLE_ENTRIES as u64 {
-            return Ok(None);
+        match record.domain {
+            Domain::Vram => {
+                let (run_page, run_offset, run_pages) =
+                    self.vram.run_at(&record.vram, bo_page).ok_or(Error::InvalidArgument)?;
+
+                if run_offset + run_pages < bo_page + TABLE_ENTRIES as u64 {
+                    return Ok(None);
+                }
+
+                let physical = self.physical(run_page + bo_page - run_offset);
+                if physical & (HUGE_PAGE_BYTES - 1) != 0 {
+                    return Ok(None);
+                }
+
+                let va_of = |bo: u64| mapping.start + bo - first_bo_page;
+                let run_start = va_of(run_offset.max(first_bo_page));
+                let run_end = va_of(run_offset + run_pages).min(mapping.last + 1);
+                let flags = bo_mapping_flags(backing_flags(Backing::Vram, false), mapping.flags, record.flags);
+                let phys_page = physical >> GPU_PAGE_SHIFT;
+                let fragment =
+                    fragment_of_aligned(page, phys_page, run_start, run_end, crate::ip::gmc11::VM_BLOCK_SIZE);
+
+                Ok(Some(with_fragment((physical & PTE_ADDR_MASK) | flags, fragment) | PDE_PTE))
+            }
+            Domain::Gtt => {
+                let pages = record.pages.as_ref().ok_or(Error::InvalidArgument)?;
+                if bo_page + TABLE_ENTRIES as u64 > pages.count() {
+                    return Ok(None);
+                }
+
+                let mut batch = [0u64; PTE_BATCH];
+                let mut base = 0u64;
+                let mut offset = 0usize;
+
+                while offset < TABLE_ENTRIES {
+                    let count = (TABLE_ENTRIES - offset).min(PTE_BATCH);
+                    pages.bus_addresses(bridge, bo_page + offset as u64, &mut batch[..count])?;
+                    if offset == 0 {
+                        base = batch[0];
+                        if base & (HUGE_PAGE_BYTES - 1) != 0 {
+                            return Ok(None);
+                        }
+                    }
+                    for (step, &addr) in batch[..count].iter().enumerate() {
+                        if addr != base + ((offset + step) as u64) * GPU_PAGE_BYTES {
+                            return Ok(None);
+                        }
+                    }
+                    offset += count;
+                }
+
+                let flags = bo_mapping_flags(
+                    backing_flags(Backing::System { cached: record.cached() }, false),
+                    mapping.flags,
+                    record.flags,
+                );
+                let phys_page = base >> GPU_PAGE_SHIFT;
+                let fragment = fragment_of_aligned(
+                    page,
+                    phys_page,
+                    page,
+                    page + TABLE_ENTRIES as u64,
+                    crate::ip::gmc11::VM_BLOCK_SIZE,
+                );
+
+                Ok(Some(with_fragment((base & PTE_ADDR_MASK) | flags, fragment) | PDE_PTE))
+            }
+            _ => Ok(None),
         }
-
-        let physical = self.physical(run_page + bo_page - run_offset);
-        if physical & (HUGE_PAGE_BYTES - 1) != 0 {
-            return Ok(None);
-        }
-
-        let va_of = |bo: u64| mapping.start + bo - first_bo_page;
-        let run_start = va_of(run_offset.max(first_bo_page));
-        let run_end = va_of(run_offset + run_pages).min(mapping.last + 1);
-        let flags = bo_mapping_flags(backing_flags(Backing::Vram, false), mapping.flags, record.flags);
-        let phys_page = physical >> GPU_PAGE_SHIFT;
-        let fragment = fragment_of_aligned(page, phys_page, run_start, run_end, crate::ip::gmc11::VM_BLOCK_SIZE);
-
-        Ok(Some(with_fragment((physical & PTE_ADDR_MASK) | flags, fragment) | PDE_PTE))
     }
 
     /// Writes a 2 MiB entry where no page table exists yet; false when one does (it is
@@ -500,8 +547,45 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 let pages = record.pages.as_ref().ok_or(Error::InvalidArgument)?;
                 pages.bus_addresses(bridge, bo_page, out)?;
 
-                for entry in out.iter_mut() {
-                    *entry = (*entry & PTE_ADDR_MASK) | flags;
+                let first_bo_page = mapping.offset >> GPU_PAGE_SHIFT;
+                let table_base = page & !(TABLE_ENTRIES as u64 - 1);
+                let lo = mapping.start.max(table_base);
+                let hi = (mapping.last + 1).min(table_base + TABLE_ENTRIES as u64);
+
+                let mut sub_start = 0;
+                while sub_start < out.len() {
+                    let base_addr = out[sub_start];
+                    let mut sub_end = sub_start + 1;
+                    while sub_end < out.len()
+                        && out[sub_end] == base_addr.wrapping_add(((sub_end - sub_start) as u64) * GPU_PAGE_BYTES)
+                    {
+                        sub_end += 1;
+                    }
+
+                    let (run_start, run_end) = Self::gtt_run_bounds(
+                        bridge,
+                        pages,
+                        mapping.start,
+                        first_bo_page,
+                        lo,
+                        hi,
+                        page + sub_start as u64,
+                        page + sub_end as u64,
+                        base_addr,
+                        sub_start == 0,
+                        sub_end == out.len(),
+                    )?;
+
+                    for (offset, entry) in out[sub_start..sub_end].iter_mut().enumerate() {
+                        let va = page + (sub_start + offset) as u64;
+                        let physical = *entry;
+                        let phys_page = physical >> GPU_PAGE_SHIFT;
+                        let fragment =
+                            fragment_of_aligned(va, phys_page, run_start, run_end, crate::ip::gmc11::VM_BLOCK_SIZE);
+                        *entry = with_fragment((physical & PTE_ADDR_MASK) | flags, fragment);
+                    }
+
+                    sub_start = sub_end;
                 }
             }
             // Pages the GPU may not reach yet get invalid entries, as an unbound system
@@ -520,6 +604,66 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         Ok(())
+    }
+
+    /// Extends a contiguous GTT DMA sub-run backward and/or forward up to [lo, hi)
+    /// (the mapping clamped to one 512-page leaf table) so PTE fragments match across
+    /// PTE_BATCH boundaries.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn gtt_run_bounds<B: MemoryBridge>(
+        bridge: &mut B,
+        pages: &crate::memory::bridge::SystemPages,
+        mapping_start: u64,
+        first_bo_page: u64,
+        lo: u64,
+        hi: u64,
+        base_va: u64,
+        mut run_end: u64,
+        base_addr: u64,
+        extend_back: bool,
+        extend_fwd: bool,
+    ) -> Result<(u64, u64)> {
+        let mut run_start = base_va;
+        let mut probe = [0u64; PTE_BATCH];
+
+        if extend_back {
+            'back: while run_start > lo {
+                let chunk = ((run_start - lo) as usize).min(PTE_BATCH);
+                let probe_va = run_start - chunk as u64;
+                let probe_bo = first_bo_page + (probe_va - mapping_start);
+                pages.bus_addresses(bridge, probe_bo, &mut probe[..chunk])?;
+                for i in (0..chunk).rev() {
+                    let va = probe_va + i as u64;
+                    let expected = base_addr.checked_sub((base_va - va) * GPU_PAGE_BYTES);
+                    if expected == Some(probe[i]) {
+                        run_start = va;
+                    } else {
+                        break 'back;
+                    }
+                }
+            }
+        }
+
+        if extend_fwd {
+            'fwd: while run_end < hi {
+                let chunk = ((hi - run_end) as usize).min(PTE_BATCH);
+                let probe_va = run_end;
+                let probe_bo = first_bo_page + (probe_va - mapping_start);
+                pages.bus_addresses(bridge, probe_bo, &mut probe[..chunk])?;
+                for (i, &addr) in probe[..chunk].iter().enumerate() {
+                    let va = probe_va + i as u64;
+                    let expected = base_addr.checked_add((va - base_va) * GPU_PAGE_BYTES);
+                    if expected == Some(addr) {
+                        run_end = va + 1;
+                    } else {
+                        break 'fwd;
+                    }
+                }
+            }
+        }
+
+        Ok((run_start, run_end))
     }
 
     /// Sets PTEs of VA pages [start, last] in a file's VM, one table at a time.
@@ -542,7 +686,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             if whole_table {
                 let done = match source {
                     PteSource::Clear => self.clear_huge(bridge, file, page)?,
-                    PteSource::Mapping(index) => match self.huge_entry(index, page)? {
+                    PteSource::Mapping(index) => match self.huge_entry(bridge, index, page)? {
                         Some(entry) => self.write_huge(bridge, file, page, entry)?,
                         None => false,
                     },
@@ -596,7 +740,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
             if level + 1 == DIRECTORY_LEVELS {
                 if child == HUGE_ENTRY {
                     let start = page & !(TABLE_ENTRIES as u64 - 1);
-                    return Ok(self.huge_entry(mapping, start)? == Some(observed));
+                    return Ok(self.huge_entry(bridge, mapping, start)? == Some(observed));
                 }
                 if observed != pde_entry(self.physical(u64::from(child))) {
                     return Ok(false);
@@ -909,9 +1053,11 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 self.write_range(bridge, file, mapping.start.max(start), mapping.last.min(last), PteSource::Clear);
 
             result = result.and(cleared);
-            // A VRAM fragment can cover both sides of the cut, even across
+            // A VRAM or GTT fragment can cover both sides of the cut, even across
             // PDB0 entries. Recompute its bounds after installing both pieces.
-            if pieces != [None; 2] && mapping.bo.is_some_and(|id| self.bos[id.slot as usize].domain == Domain::Vram) {
+            if pieces != [None; 2]
+                && mapping.bo.is_some_and(|id| matches!(self.bos[id.slot as usize].domain, Domain::Vram | Domain::Gtt))
+            {
                 for piece in pieces.into_iter().flatten() {
                     result = result.and(self.rewrite_mapping(bridge, file, piece));
                 }

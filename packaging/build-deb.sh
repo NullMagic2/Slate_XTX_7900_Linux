@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-21"
+deb_version="$version~$target-24"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -118,7 +118,9 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
         'Allow pinning applications to the external RX 7900 XTX or integrated GPU across OpenGL and Vulkan, with last-resort RAM OOM termination across both cards.' \
         'Wipe VRAM_WIPE_ON_RELEASE allocations asynchronously on the SDMA copy engine while retaining ownership until completion, hold GFXOFF disallowed across mapped user/KFD queues and SMU workload switches, flush HDP before publishing new/split page tables and invalidate MMHUB private L2 + KFD map TLBs, and emit CLEAR_STATE and invalidate CP preambles on GFX per-queue resets.' \
         'Halt PFP/ME/MEC and hold GRBM_SOFT_RESET for 50 us with retry during GFX11 CP restart so a wedged graphics queue recovers instead of quarantining RING_GFX0, prioritize kernel graphics over background KFD compute, retain MES MQD/gang/process context pages when queue unmap fails, guard buddy double-frees and KFD mmap-offset error cleanup, engage coordinated VRAM pressure early on large GPUs (>= 8 GiB) to spill ordinary allocations to GTT, and add Coordinated (Auto-offload) dynamic iGPU/eGPU routing in slate-xtx-ctl and Slate Display.' \
-        'Flush MES shader-debugger process contexts on teardown and isolate MES proc_ctx, gang_ctx, and MQD pages in dedicated device-owned FIFO pools so retired MES pointers can never overwrite live user command buffers in VRAM; fix GFX11 CP soft reset to clear bit 0 in CP_VMID_RESET (0xffff_fffe), reload RS64 PFP/ME/MEC program counters via config_gfx_rs64, activate MEC pipes, and restore GFX VMID/doorbell state after GRBM_SOFT_RESET.'
+        'Flush MES shader-debugger process contexts on teardown and isolate MES proc_ctx, gang_ctx, and MQD pages in dedicated device-owned FIFO pools so retired MES pointers can never overwrite live user command buffers in VRAM; fix GFX11 CP soft reset to clear bit 0 in CP_VMID_RESET (0xffff_fffe), reload RS64 PFP/ME/MEC program counters via config_gfx_rs64, activate MEC pipes, and restore GFX VMID/doorbell state after GRBM_SOFT_RESET.' \
+        'Emit 2 MiB PDE_PTE huge entries and 64 KiB / 256 KiB / 2 MiB PTE_FRAG fragments for contiguous GTT mappings, allocate aligned high-order (2 MiB / 256 KiB / 64 KiB) contiguous system pages for big-aligned GTT buffers without mixing scattered 4 KiB pooled pages, and keep DISCARDABLE GFX11 hardware rings (such as Mesa BIG_PAGE attribute rings) out of proactive GTT spilling under VRAM pressure.' \
+        'Fix partial-load and crowded-scene 3D performance: hold GFXOFF disallowed, disable GPO throttling, and engage responsive 30% GFXCLK / 20% FCLK activity-monitor tuning during active 3D gaming (with automatic 5 s idle return to quiet GFXOFF + BOOTUP_DEFAULT); replace the O(16,384) per-CS reserve_vm scan with O(1) owner tracking; recognize same-device Vulkan timeline/binary syncobjs to pipeline same-ring work and elide redundant same-queue pipeline stalls and L2 cache wipes; raise CS_INLINE_BOS to 512 and skip dma_resv locking/sorting on private non-shared BOs; accept FileId(0) in per-app power plan voting.'
     printf '\n -- Slate XTX 7900 contributors <slate-xtx-7900@example.invalid>  %s\n' \
         "$(LC_ALL=C date -Ru -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")"
 } | gzip -9n > "$doc/changelog.Debian.gz"

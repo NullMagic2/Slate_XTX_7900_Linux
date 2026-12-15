@@ -82,6 +82,7 @@ struct slate_xtx_ugem {
 
 static LIST_HEAD(slate_xtx_ugem_live);
 static DEFINE_SPINLOCK(slate_xtx_ugem_live_lock);
+static atomic_t slate_xtx_export_seq = ATOMIC_INIT(0);
 
 /* System pages backing a GTT buffer, each mapped for the device. Pages come from the
  * Rust pool or fresh from the page allocator; filled counts the ones in place. */
@@ -98,16 +99,23 @@ struct slate_xtx_pages {
     bool hmm;
     struct page **pages;
     dma_addr_t *dma;
-    /* Pages left over from a 2 MiB allocation, handed out before new ones. */
+    /* Pages left over from a high-order allocation, handed out before new ones. */
     struct page *spare;
     u32 spare_count;
     bool huge_failed;
+    bool big256_failed;
+    bool big64_failed;
 };
 
-/* Fresh pages come 2 MiB at a time while an array needs that many (ttm_pool's high
- * orders): one allocation, one caching change, physically contiguous runs. */
+/* Fresh pages come in 2 MiB, 256 KiB, or 64 KiB physically contiguous blocks while an
+ * array needs that many and stays aligned (ttm_pool's high orders): one allocation, one
+ * caching change, and aligned runs that let VM PTEs use PDE_PTE / BIGK fragments. */
 #define SLATE_XTX_HUGE_ORDER 9
 #define SLATE_XTX_HUGE_PAGES (1u << SLATE_XTX_HUGE_ORDER)
+#define SLATE_XTX_BIG256_ORDER 6
+#define SLATE_XTX_BIG256_PAGES (1u << SLATE_XTX_BIG256_ORDER)
+#define SLATE_XTX_BIG64_ORDER 4
+#define SLATE_XTX_BIG64_PAGES (1u << SLATE_XTX_BIG64_ORDER)
 
 /* GTT size in MiB; -1 keeps the default of half of system RAM (amdgpu.gttsize). */
 static int slate_xtx_gtt_size_mb = -1;
@@ -120,30 +128,31 @@ s64 slate_xtx_bridge_param_gtt_size_mb(void)
 }
 
 /*
- * Splits a 2 MiB allocation into pages and makes them write-combined when needed, in
+ * Splits a high-order allocation into pages and makes them write-combined when needed, in
  * one set_pages_array_wc call so PAT tracks each page as later frees expect. Frees the
  * pages and returns false when that fails.
  */
-static bool slate_xtx_huge_caching(struct page *page, bool cached)
+static bool slate_xtx_block_caching(struct page *page, unsigned int order, bool cached)
 {
+    u32 count = 1u << order;
     struct page **list;
     bool done = false;
     u32 i;
 
-    split_page(page, SLATE_XTX_HUGE_ORDER);
+    split_page(page, order);
     if (cached)
         return true;
 
-    list = kmalloc_array(SLATE_XTX_HUGE_PAGES, sizeof(*list), GFP_KERNEL);
+    list = kmalloc_array(count, sizeof(*list), GFP_KERNEL);
     if (list) {
-        for (i = 0; i < SLATE_XTX_HUGE_PAGES; i++)
+        for (i = 0; i < count; i++)
             list[i] = page + i;
-        done = !set_pages_array_wc(list, SLATE_XTX_HUGE_PAGES);
+        done = !set_pages_array_wc(list, count);
         kfree(list);
     }
 
     if (!done)
-        for (i = 0; i < SLATE_XTX_HUGE_PAGES; i++)
+        for (i = 0; i < count; i++)
             __free_page(page + i);
     return done;
 }
@@ -173,24 +182,41 @@ static void slate_xtx_free_batch(struct page **batch, u64 count, bool cached)
         slate_xtx_free_page(batch[i], wb);
 }
 
+/* Attempts one aligned high-order block (2 MiB / 256 KiB / 64 KiB) without stalling on
+ * direct reclaim while the device memory lock is held. */
+static bool slate_xtx_try_high_order(struct slate_xtx_pages *pages, int node, gfp_t gfp,
+                                     unsigned int order, u64 pos, u64 remaining, bool *failed)
+{
+    u32 count = 1u << order;
+    struct page *page;
+
+    if (*failed || pages->spare_count || remaining < count || (pos & (count - 1)))
+        return false;
+
+    page = alloc_pages_node(node, (gfp & ~__GFP_DIRECT_RECLAIM) | __GFP_NORETRY, order);
+    if (page && slate_xtx_block_caching(page, order, pages->cached)) {
+        pages->spare = page;
+        pages->spare_count = count;
+        return true;
+    }
+
+    *failed = true;
+    return false;
+}
+
 /* One fresh page on the device's NUMA node (ttm_pool allocates with dev_to_node).
  * Sets *needs_wc when a single 4 KiB page still needs write-combined PAT. */
-static struct page *slate_xtx_fresh_page(struct slate_xtx_pages *pages, bool *needs_wc)
+static struct page *slate_xtx_fresh_page(struct slate_xtx_pages *pages, u64 pos, u64 remaining, bool *needs_wc)
 {
     const gfp_t gfp = GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN;
     int node = dev_to_node(pages->dev);
     struct page *page;
 
     *needs_wc = false;
-    if (!pages->huge_failed && !pages->spare_count && pages->count - pages->filled >= SLATE_XTX_HUGE_PAGES) {
-        /* Avoid synchronous compaction while the device memory lock is held.
-         * After a miss, fall back once for this array, not once per 4 KiB page. */
-        page = alloc_pages_node(node, (gfp & ~__GFP_DIRECT_RECLAIM) | __GFP_NORETRY, SLATE_XTX_HUGE_ORDER);
-        if (page && slate_xtx_huge_caching(page, pages->cached)) {
-            pages->spare = page;
-            pages->spare_count = SLATE_XTX_HUGE_PAGES;
-        } else {
-            pages->huge_failed = true;
+    if (!pages->spare_count) {
+        if (!slate_xtx_try_high_order(pages, node, gfp, SLATE_XTX_HUGE_ORDER, pos, remaining, &pages->huge_failed)) {
+            if (!slate_xtx_try_high_order(pages, node, gfp, SLATE_XTX_BIG256_ORDER, pos, remaining, &pages->big256_failed))
+                slate_xtx_try_high_order(pages, node, gfp, SLATE_XTX_BIG64_ORDER, pos, remaining, &pages->big64_failed);
         }
     }
 
@@ -232,6 +258,21 @@ struct slate_xtx_pool_shrinker {
 static struct slate_xtx_ugem *slate_xtx_to_ugem(struct drm_gem_object *object)
 {
     return container_of(object, struct slate_xtx_ugem, base);
+}
+
+static void slate_xtx_mark_shared(struct drm_gem_object *object)
+{
+    struct slate_xtx_ugem *bo;
+
+    if (!object)
+        return;
+    bo = slate_xtx_to_ugem(object);
+    if (READ_ONCE(bo->exported))
+        return;
+    WRITE_ONCE(bo->exported, true);
+    /* Order exported=true before export_seq increment and Rust fence sync. */
+    atomic_inc_return(&slate_xtx_export_seq);
+    slate_xtx_rust_gem_sync_export(bo->cookie, bo->rust_id);
 }
 
 /* The page pool of each device has its own lock: reclaim takes it, never the memory lock. */
@@ -389,7 +430,8 @@ int slate_xtx_bridge_pages_fill(u64 handle, const u64 *reuse, u64 n)
             if (page) {
                 clear_highpage(page);
             } else {
-                page = slate_xtx_fresh_page(pages, &needs_wc);
+                u64 pos = pages->filled + j;
+                page = slate_xtx_fresh_page(pages, pos, pages->count - pos, &needs_wc);
                 if (!page) {
                     fail_index = base + j + 1;
                     goto fail_chunk;
@@ -745,6 +787,7 @@ int slate_xtx_scanout_pin(struct drm_gem_object *object, u64 *vram_offset)
     if (object->import_attach)
         return -EINVAL;
 
+    slate_xtx_mark_shared(object);
     return slate_xtx_rust_gem_pin_scanout(bo->cookie, bo->rust_id, vram_offset);
 }
 
@@ -1068,7 +1111,7 @@ static struct dma_buf *slate_xtx_ugem_export(struct drm_gem_object *object, int 
     struct dma_buf *dmabuf = drm_gem_prime_export(object, flags);
 
     if (!IS_ERR(dmabuf)) {
-        WRITE_ONCE(slate_xtx_to_ugem(object)->exported, true);
+        slate_xtx_mark_shared(object);
         dmabuf->ops = &slate_xtx_dmabuf_ops;
     }
     return dmabuf;
@@ -1701,6 +1744,7 @@ void slate_xtx_bridge_ugem_put(u64 gem)
 struct slate_cs_batch {
     struct ww_acquire_ctx acquire;
     u32 capacity, count, unique;
+    int export_seq;
     bool locked;
     struct drm_gem_object *objects[];
 };
@@ -1714,6 +1758,7 @@ u64 slate_xtx_bridge_cs_batch_create(u32 capacity)
         batch->capacity = capacity;
         batch->count = 0;
         batch->unique = 0;
+        batch->export_seq = 0;
         batch->locked = false;
     }
     return (u64)(uintptr_t)batch;
@@ -1769,19 +1814,34 @@ int slate_xtx_bridge_cs_batch_lock(u64 handle, u32 slots)
 {
     struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
     struct drm_gem_object **locks = batch->objects + batch->capacity;
-    unsigned int i, j;
+    unsigned int i, j, shared = 0;
     int ret;
+
+    batch->export_seq = atomic_read(&slate_xtx_export_seq);
+    smp_rmb();
+    batch->unique = 0;
+    batch->locked = false;
 
     if (!batch->count)
         return 0;
 
-    if (batch->count == 1) {
-        locks[0] = batch->objects[0];
+    /* Only imported, PRIME-exported, or scanout-pinned buffers have external dma_resv
+     * readers; private rendering BOs track fences inside Slate's Rust memory manager. */
+    for (i = 0; i < batch->count; i++) {
+        struct drm_gem_object *obj = batch->objects[i];
+
+        if (obj->import_attach || READ_ONCE(slate_xtx_to_ugem(obj)->exported))
+            locks[shared++] = obj;
+    }
+
+    if (!shared)
+        return 0;
+
+    if (shared == 1) {
         batch->unique = 1;
     } else {
-        memcpy(locks, batch->objects, array_size(batch->count, sizeof(*locks)));
-        if (batch->count <= 16) {
-            for (i = 1; i < batch->count; i++) {
+        if (shared <= 16) {
+            for (i = 1; i < shared; i++) {
                 struct drm_gem_object *key = locks[i];
                 unsigned long key_resv = (unsigned long)key->resv;
 
@@ -1793,9 +1853,9 @@ int slate_xtx_bridge_cs_batch_lock(u64 handle, u32 slots)
                 locks[j] = key;
             }
         } else {
-            sort(locks, batch->count, sizeof(*locks), slate_resv_cmp, NULL);
+            sort(locks, shared, sizeof(*locks), slate_resv_cmp, NULL);
         }
-        for (i = 0; i < batch->count; i++) {
+        for (i = 0; i < shared; i++) {
             if (!batch->unique || locks[i]->resv != locks[batch->unique - 1]->resv)
                 locks[batch->unique++] = locks[i];
         }
@@ -1811,6 +1871,44 @@ int slate_xtx_bridge_cs_batch_lock(u64 handle, u32 slots)
             return ret;
     }
     return 0;
+}
+
+u32 slate_xtx_bridge_cs_batch_needs_relock(u64 handle)
+{
+    struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
+    struct drm_gem_object **locks = batch->objects + batch->capacity;
+    unsigned int i, j;
+
+    if (likely(atomic_read(&slate_xtx_export_seq) == batch->export_seq))
+        return 0;
+
+    for (i = 0; i < batch->count; i++) {
+        struct drm_gem_object *obj = batch->objects[i];
+        bool found = false;
+
+        if (!obj->import_attach && !READ_ONCE(slate_xtx_to_ugem(obj)->exported))
+            continue;
+        for (j = 0; j < batch->unique; j++) {
+            if (locks[j]->resv == obj->resv) {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return 1;
+    }
+    return 0;
+}
+
+void slate_xtx_bridge_cs_batch_unlock(u64 handle)
+{
+    struct slate_cs_batch *batch = (void *)(uintptr_t)handle;
+
+    if (batch->locked) {
+        drm_gem_unlock_reservations(batch->objects + batch->capacity, batch->unique, &batch->acquire);
+        batch->locked = false;
+    }
+    batch->unique = 0;
 }
 
 int slate_xtx_bridge_cs_batch_input(u64 handle, u32 index, u32 explicit_sync, u64 *out)

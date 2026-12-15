@@ -61,6 +61,7 @@ fn release(kind: OwnerKind, handle: u64) {
 /// SyncBridge with one bridge call per method.
 pub enum KernelSync {
     Client,
+    DeviceClient(u64),
     MemoryTransfer,
 }
 
@@ -105,8 +106,9 @@ impl SyncBridge for KernelSync {
     }
 
     fn fence_wait(&mut self, fence: u64, timeout_ns: u64) -> Result<bool> {
+        let interruptible = matches!(self, Self::Client | Self::DeviceClient(_)) as u32;
         // SAFETY: fence is a live reference; process context may sleep.
-        let result = unsafe { slate_xtx_bridge_fence_wait(fence, timeout_ns, matches!(self, Self::Client) as u32) };
+        let result = unsafe { slate_xtx_bridge_fence_wait(fence, timeout_ns, interruptible) };
         status(result)?;
         Ok(result > 0)
     }
@@ -114,6 +116,19 @@ impl SyncBridge for KernelSync {
     fn fence_signaled(&mut self, fence: u64) -> bool {
         // SAFETY: fence is a live reference.
         unsafe { slate_xtx_bridge_fence_is_signaled(fence) != 0 }
+    }
+
+    fn fence_own(&mut self, fence: u64) -> Option<(u64, u64)> {
+        let Self::DeviceClient(owner) = *self else {
+            return None;
+        };
+        if owner == 0 {
+            return None;
+        }
+        let (mut context, mut seqno) = (0u64, 0u64);
+        // SAFETY: fence is a live reference; context and seqno are local outputs.
+        let matched = unsafe { crate::slate_xtx_bridge_fence_own(fence, owner, &mut context, &mut seqno) };
+        (matched != 0).then_some((context, seqno))
     }
 
     fn fence_error(&mut self, fence: u64) -> i32 {
@@ -459,7 +474,7 @@ struct CsJob {
 
 const CS_SCRATCH_SLOTS: usize = 4;
 const CS_INLINE_IBS: usize = 16;
-const CS_INLINE_BOS: usize = 64;
+const CS_INLINE_BOS: usize = 512;
 const SCRATCH_EMPTY: u8 = 0;
 const SCRATCH_IDLE: u8 = 1;
 const SCRATCH_BUSY: u8 = 2;
@@ -658,7 +673,7 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
     let CsSync { post, foreign } = &mut scratch.sync;
     let mut bufs = CsBuffers { ibs: ibs_slice, deps: &mut scratch.deps, post, foreign, staged: &mut [] };
     let mut user = KernelUser;
-    let mut sync = KernelSync::Client;
+    let mut sync = KernelSync::DeviceClient(crate::power::pdev_of(index));
 
     let mut parsed = cs::parse(&mut user, &mut sync, drm_file, cookie, arg, &mut bufs)?;
 
@@ -733,48 +748,67 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         Some(slice) => &mut slice[..count],
         None => &mut entries_inline[..count],
     };
-    if reservations.0 != 0 {
-        // Every gang member needs an IB. A single-IB submission publishes just one fence.
-        let slots = parsed.num_ibs.min(cs::GANG_SIZE);
-        // SAFETY: the batch owns the resolved objects and has not been locked before.
-        status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) })
-            .map_err(|error| note_no_memory("reservation lock", None, error))?;
-        for (i, entry) in entries.iter().enumerate() {
-            let mut raw = 0;
-            let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
-            // SAFETY: every entry is referenced and its reservation is locked.
-            status(unsafe { crate::slate_xtx_bridge_cs_batch_input(reservations.0, i as u32, explicit as u32, &mut raw) })?;
-            if raw != 0 {
-                let fence = FenceHold::adopt(&sync, raw)?;
-                cs::keep_reservation_fence(&mut sync, cookie, &mut parsed, &mut bufs, fence)?;
+    let mut attempt = 0u8;
+    let leader = loop {
+        if reservations.0 != 0 {
+            // Every gang member needs an IB. A single-IB submission publishes just one fence.
+            let slots = parsed.num_ibs.min(cs::GANG_SIZE);
+            // SAFETY: the batch owns the resolved objects and is unlocked on each attempt.
+            status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) })
+                .map_err(|error| note_no_memory("reservation lock", None, error))?;
+            for (i, entry) in entries.iter().enumerate() {
+                let mut raw = 0;
+                let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
+                // SAFETY: every shared entry is referenced and its reservation is locked.
+                status(unsafe {
+                    crate::slate_xtx_bridge_cs_batch_input(reservations.0, i as u32, explicit as u32, &mut raw)
+                })?;
+                if raw != 0 {
+                    let fence = FenceHold::adopt(&sync, raw)?;
+                    cs::keep_reservation_fence(&mut sync, cookie, &mut parsed, &mut bufs, fence)?;
+                }
             }
         }
-    }
-    let leader = with_memory(index, |state| -> Result<Option<FenceHold>> {
-        let reservation = cs::prepare_resolved_buffers(
-            &mut state.manager, &mut state.bridge, &mut state.fences,
-            FileId(file), &parsed, entries, prepared,
-        )
-        .map_err(|error| note_no_memory("buffer validation", Some(state), error))?;
-        let video = cs::prepare_video(&state.manager, &mut state.bridge, FileId(file), &parsed, &mut bufs, prepared);
-        if let Err(error) = video {
+        let outcome = with_memory(index, |state| -> Result<Option<FenceHold>> {
+            if reservations.0 != 0 && attempt == 0 {
+                // SAFETY: batch is live; checks if a private BO became shared in the lock gap.
+                if unsafe { crate::slate_xtx_bridge_cs_batch_needs_relock(reservations.0) } != 0 {
+                    return Err(Error::Again);
+                }
+            }
+            let reservation = cs::prepare_resolved_buffers(
+                &mut state.manager, &mut state.bridge, &mut state.fences,
+                FileId(file), &parsed, entries, prepared,
+            )
+            .map_err(|error| note_no_memory("buffer validation", Some(state), error))?;
+            let video = cs::prepare_video(&state.manager, &mut state.bridge, FileId(file), &parsed, &mut bufs, prepared);
+            if let Err(error) = video {
+                state.manager.release(reservation);
+                return Err(error);
+            }
+
+            let submitted = plan_and_push(
+                &caller, &parsed, &mut bufs, prepared, plan, state, &reservation, entries, &reservations,
+            )
+            .map_err(|error| note_no_memory("plan and push", None, error));
+            let result = submitted.map(|(submitted, hold)| {
+                cs::write_cs_out(arg, &submitted);
+                hold
+            });
+
             state.manager.release(reservation);
-            return Err(error);
+            result
+        })
+        .ok_or(Error::NoDevice)?;
+        match outcome {
+            Err(Error::Again) if reservations.0 != 0 && attempt == 0 => {
+                // SAFETY: unlocks current reservations outside the memory mutex before relocking.
+                unsafe { crate::slate_xtx_bridge_cs_batch_unlock(reservations.0) };
+                attempt = 1;
+            }
+            other => break other?,
         }
-
-        let submitted = plan_and_push(
-            &caller, &parsed, &mut bufs, prepared, plan, state, &reservation, entries, &reservations,
-        )
-        .map_err(|error| note_no_memory("plan and push", None, error));
-        let result = submitted.map(|(submitted, hold)| {
-            cs::write_cs_out(arg, &submitted);
-            hold
-        });
-
-        state.manager.release(reservation);
-        result
-    })
-    .ok_or(Error::NoDevice)??;
+    };
 
     drop(reservations);
     let post = &bufs.post[..parsed.num_post];

@@ -87,7 +87,7 @@ pub fn attach(index: usize, cookie: u64, pdev: u64, per_type: u64) -> Result<()>
     // attributes. Partial fills remain useful even when probe runs under RAM pressure.
     for cached in [true, false] {
         if per_type != 0 {
-            match alloc_pages(index, pdev, cookie, per_type, cached, false) {
+            match alloc_pages(index, pdev, cookie, per_type, cached, false, false) {
                 Ok(array) => release_pages(array),
                 Err(error) => crate::log(crate::LOG_WARNING, format_args!("desktop pool prefill: {:?}", error)),
             }
@@ -134,19 +134,51 @@ fn release(kind: OwnerKind, handle: u64) {
     }
 }
 
-/// Creates a page array of count pages, reusing pooled pages of the same caching first.
-pub fn alloc_pages(index: usize, pdev: u64, cookie: u64, count: u64, cached: bool, desktop: bool) -> Result<u64> {
+/// Creates a page array of count pages, reusing pooled 4 KiB pages of the same caching
+/// unless prefer_contiguous asks for fresh high-order blocks (64 KiB / 256 KiB / 2 MiB)
+/// so aligned GPU mappings can emit big-page PTE fragments.
+pub fn alloc_pages(
+    index: usize,
+    pdev: u64,
+    cookie: u64,
+    count: u64,
+    cached: bool,
+    desktop: bool,
+    prefer_contiguous: bool,
+) -> Result<u64> {
+    let result = alloc_pages_once(index, pdev, cookie, count, cached, desktop, prefer_contiguous);
+    if result == Err(Error::OutOfMemory) && prefer_contiguous && desktop {
+        return alloc_pages_once(index, pdev, cookie, count, cached, true, false);
+    }
+    result
+}
+
+fn alloc_pages_once(
+    index: usize,
+    pdev: u64,
+    cookie: u64,
+    count: u64,
+    cached: bool,
+    desktop: bool,
+    prefer_contiguous: bool,
+) -> Result<u64> {
+    const BIG_PAGE_MIN: u64 = 16;
+
     let mut handle = 0;
     // SAFETY: pdev is the bound device; the output is a local.
     status(unsafe { slate_xtx_bridge_pages_create(pdev, cookie, count, cached as u32, &mut handle) })?;
 
     let mut reuse = [0u64; STEP_PAGES];
     let mut filled = 0;
+    let aligned_end = if prefer_contiguous { count & !(BIG_PAGE_MIN - 1) } else { 0 };
 
     while filled < count {
-        let step = (count - filled).min(STEP_PAGES as u64) as usize;
+        let limit = if filled < aligned_end { aligned_end - filled } else { count - filled };
+        let step = limit.min(STEP_PAGES as u64) as usize;
         reuse[..step].fill(0);
-        let _ = with_pool(index, |pool| pool.take_for(caching_of(cached), &mut reuse[..step], desktop));
+        if filled >= aligned_end {
+            let _ = with_pool(index, |pool| pool.take_for(caching_of(cached), &mut reuse[..step], desktop));
+        }
 
         // SAFETY: handle is the array created above; reuse holds pooled pages or zeros,
         // and the bridge owns every page it is handed, on success and on failure.

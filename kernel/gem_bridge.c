@@ -10,6 +10,7 @@
  */
 
 #include <linux/dma-fence.h>
+#include <linux/dma-fence-chain.h>
 #include <linux/mempool.h>
 #include <linux/module.h>
 #include <linux/rcupdate.h>
@@ -31,6 +32,7 @@
 struct slate_xtx_fence {
     struct dma_fence base;
     spinlock_t lock;
+    u64 owner;
     bool pooled;
     bool published;
 };
@@ -126,7 +128,7 @@ u64 slate_xtx_bridge_fence_context_alloc(void)
     return dma_fence_context_alloc(1);
 }
 
-int slate_xtx_bridge_fence_create(u64 context, u64 seqno, u64 *handle)
+int slate_xtx_bridge_fence_create(u64 owner, u64 context, u64 seqno, u64 *handle)
 {
     mempool_t *pool = READ_ONCE(slate_xtx_fence_pool);
     struct slate_xtx_fence *fence = NULL;
@@ -146,10 +148,67 @@ int slate_xtx_bridge_fence_create(u64 context, u64 seqno, u64 *handle)
         return -ENOMEM;
 
     memset(fence, 0, sizeof(*fence));
+    fence->owner = owner;
     fence->pooled = pooled;
     spin_lock_init(&fence->lock);
     dma_fence_init(&fence->base, &slate_xtx_fence_ops, &fence->lock, context, seqno);
     *handle = (u64)(uintptr_t)fence;
+    return 0;
+}
+
+/*
+ * Recognises a single fence or single-context dma_fence_chain created by this Slate
+ * device so same-queue Vulkan timeline/binary syncobjs can pipeline without an IRQ
+ * bubble or redundant L2 cache wipe, and cross-entity same-ring syncobjs can pipeline
+ * in hardware. Returns 1 and fills (*context, *seqno) on an exact single-context match.
+ */
+u32 slate_xtx_bridge_fence_own(u64 handle, u64 owner, u64 *context, u64 *seqno)
+{
+    struct dma_fence *f = (struct dma_fence *)(uintptr_t)handle;
+
+    if (!f || !owner)
+        return 0;
+
+    if (f->ops == &slate_xtx_fence_ops) {
+        struct slate_xtx_fence *sf = container_of(f, struct slate_xtx_fence, base);
+
+        if (sf->owner != owner)
+            return 0;
+        *context = f->context;
+        *seqno = f->seqno;
+        return 1;
+    }
+
+    if (dma_fence_is_chain(f)) {
+        struct dma_fence *iter;
+        u64 ctx = 0, max_seq = 0;
+        bool seen = false;
+
+        dma_fence_chain_for_each(iter, f) {
+            struct dma_fence *c = dma_fence_chain_contained(iter);
+            struct slate_xtx_fence *sf;
+
+            if (!c || c->ops != &slate_xtx_fence_ops) {
+                dma_fence_put(iter);
+                return 0;
+            }
+            sf = container_of(c, struct slate_xtx_fence, base);
+            if (sf->owner != owner || (seen && c->context != ctx)) {
+                dma_fence_put(iter);
+                return 0;
+            }
+            if (!seen || c->seqno > max_seq)
+                max_seq = c->seqno;
+            ctx = c->context;
+            seen = true;
+        }
+        if (seen) {
+            *context = ctx;
+            *seqno = max_seq;
+            return 1;
+        }
+    }
+
     return 0;
 }
 

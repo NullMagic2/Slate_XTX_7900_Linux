@@ -17,7 +17,7 @@ use super::ib::{write_ib_at, IbAlloc, JobDesc, IB_FLAG_SECURE, IB_POOL_BYTES, MA
 use super::ring::IbRef;
 use super::sched::{Dependency, Scheduler, VmBinding, MAX_DEPS};
 use super::state::{SubmitState, RING_VCN0};
-use super::sync::{syncobj_dependency, FenceHold, PostDep, SyncBridge};
+use super::sync::{FenceHold, PostDep, SyncBridge};
 use super::GpuMemory;
 use crate::error::{Error, Result};
 use crate::ip::Hardware;
@@ -278,21 +278,17 @@ fn parse_chunk<U: UserBridge, S: SyncBridge>(
         }
         CHUNK_ID_SYNCOBJ_IN => {
             for entry in 0..size / CHUNK_SEM_BYTES {
-                parsed.has_sync_input = true;
                 let mut sem = [0u8; CHUNK_SEM_BYTES];
                 read_user(user, data + (entry * CHUNK_SEM_BYTES) as u64, &mut sem)?;
-                let dep = syncobj_dependency(sync, drm_file, get32(&sem, 0), 0, 0, token)?;
-                keep_foreign(sync, parsed, bufs, dep)?;
+                keep_syncobj_input(sync, drm_file, get32(&sem, 0), 0, 0, token, parsed, bufs)?;
             }
         }
         CHUNK_ID_SYNCOBJ_TIMELINE_WAIT => {
             for entry in 0..size / CHUNK_SYNCOBJ_BYTES {
-                parsed.has_sync_input = true;
                 let mut syncobj = [0u8; CHUNK_SYNCOBJ_BYTES];
                 read_user(user, data + (entry * CHUNK_SYNCOBJ_BYTES) as u64, &mut syncobj)?;
                 let (handle, flags, point) = (get32(&syncobj, 0), get32(&syncobj, 4), get64(&syncobj, 8));
-                let dep = syncobj_dependency(sync, drm_file, handle, point, flags, token)?;
-                keep_foreign(sync, parsed, bufs, dep)?;
+                keep_syncobj_input(sync, drm_file, handle, point, flags, token, parsed, bufs)?;
             }
         }
         CHUNK_ID_SYNCOBJ_OUT | CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL => {
@@ -319,6 +315,44 @@ fn parse_chunk<U: UserBridge, S: SyncBridge>(
     }
 
     Ok(())
+}
+
+/// Resolves a syncobj input: single-context fences belonging to this device are recorded
+/// as `Dependency::OwnSync` (coalesced per fence_context, zero watch allocation) so
+/// `plan_submit` can elide redundant same-queue barriers and pipeline cross-entity work.
+#[allow(clippy::too_many_arguments)]
+fn keep_syncobj_input<S: SyncBridge>(
+    sync: &mut S,
+    drm_file: u64,
+    handle: u32,
+    point: u64,
+    flags: u32,
+    token: u64,
+    parsed: &mut CsParsed,
+    bufs: &mut CsBuffers<'_>,
+) -> Result<()> {
+    let raw = sync.syncobj_fence(drm_file, handle, point, flags)?;
+    let fence = FenceHold::adopt(sync, raw)?;
+    if let Some((fence_context, seqno)) = sync.fence_own(fence.handle()) {
+        for slot in &mut bufs.foreign[..parsed.num_foreign] {
+            if let Some(Dependency::OwnSync { fence_context: ctx, seqno: seq }) = slot {
+                if *ctx == fence_context {
+                    if seqno > *seq {
+                        *seq = seqno;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if parsed.num_foreign < FOREIGN_KEEP.min(bufs.foreign.len()) {
+            bufs.foreign[parsed.num_foreign] = Some(Dependency::OwnSync { fence_context, seqno });
+            parsed.num_foreign += 1;
+            return Ok(());
+        }
+    }
+    parsed.has_sync_input = true;
+    let dep = super::sync::foreign_dependency(sync, fence, token)?;
+    keep_foreign(sync, parsed, bufs, dep)
 }
 
 /// Keeps a foreign fence as a dependency, or waits for it now when the job's dependency
@@ -878,6 +912,16 @@ pub fn plan_submit<B: ObjectBridge>(
             add_dep(&mut candidates, &mut count, fence, dep.scheduled)?;
         }
     }
+    for dep in bufs.foreign[..parsed.num_foreign].iter().flatten() {
+        if let Dependency::OwnSync { fence_context, seqno } = dep {
+            if let Some(entity) = sched.entity_by_fence_context(*fence_context) {
+                add_dep(&mut candidates, &mut count, Scheduler::fence_ref(entity, *seqno), false)?;
+            } else {
+                // Producing entity already closed (completed earlier on another context).
+                plan.external_sync = true;
+            }
+        }
+    }
 
     // Implicit sync skips fences of the same file (AMDGPU_SYNC_NE_OWNER), while still
     // noting cross-owner and kernel SDMA fences (even if already signaled) so the target
@@ -1208,6 +1252,9 @@ fn push_job<B: ObjectBridge>(
             None => {
                 for foreign in foreign.iter_mut() {
                     if let Some(dep) = foreign.take() {
+                        if matches!(dep, Dependency::OwnSync { .. }) {
+                            continue;
+                        }
                         // Other gang members depend on this first job being scheduled.
                         // Its external inputs must finish before those rings may start.
                         let dep = match dep {

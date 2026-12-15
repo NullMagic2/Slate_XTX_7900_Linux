@@ -1,5 +1,5 @@
 // Stable language tags in the preferences file. The menu always uses native names.
-use crate::{Failure, canvas::Canvas, json::{self as serde_json, Value}};
+use crate::{Failure, json::{self as serde_json, Value}};
 use std::sync::OnceLock;
 use std::{env, fs};
 
@@ -147,34 +147,10 @@ const FLAGS: [[&[u8]; 3]; 5] = [
     sizes!("br"),
     sizes!("pt"),
 ];
-pub fn flag(p: &mut Canvas, index: usize, x: i32, y: i32) {
-    static ICONS: OnceLock<Vec<Vec<hex_toolkit::png::DecodedPng>>> = OnceLock::new();
-    let icons = ICONS.get_or_init(|| {
-        FLAGS
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|png| {
-                        hex_toolkit::png::decode_png_rgba(
-                            png,
-                            hex_toolkit::png::PngDecodeOptions::pixbuf(),
-                        )
-                        .expect("Bundled flag")
-                    })
-                    .collect()
-            })
-            .collect()
-    });
-    let scale = p.density;
-    let image = &icons[index][scale as usize - 1];
-    let width = image.dimensions().width() as i32;
-    for (n, &pixel) in image.pixels().iter().enumerate() {
-        let px = (x * scale + n as i32 % width) as u32;
-        let py = (y * scale + n as i32 / width) as u32;
-        if let Some(bg) = p.surface.pixel(px, py) {
-            let _ = p.surface.set_pixel(px, py, pixel.source_over(bg));
-        }
-    }
+pub fn flag_image(index: usize) -> hex_toolkit::image::Image {
+    let bytes = FLAGS[index.min(FLAGS.len() - 1)][0];
+    hex_toolkit::image::Image::new_from_png(bytes, hex_toolkit::png::PngDecodeOptions::pixbuf())
+        .expect("Bundled flag")
 }
 #[cfg(test)]
 mod tests {

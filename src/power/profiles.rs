@@ -50,6 +50,35 @@ pub const WORKLOAD_BITS: [Option<u32>; PROFILE_COUNT] =
 pub const CUSTOM_PARAMS_COUNT: usize = 9;
 pub const CUSTOM_CLOCK_COUNT: usize = 2;
 
+/// Activity-monitor coefficients for active 3D gaming boost (`PROFILE_CUSTOM`).
+/// Targets 30% GFXCLK busyness (vs 60% in 3D_FULL_SCREEN / 80% in WINDOW_3D) and
+/// 20% FCLK busyness with a 10x faster PD error gain (-0.5 vs -0.05), so light
+/// indie games (<25% load at 1200 MHz) stay cool and quiet while partial-load
+/// 4K / bloom-off / crowded 3D scenes ramp clocks immediately without stalling.
+const GAME_BOOST_GFX_COEFFS: [i64; CUSTOM_PARAMS_COUNT] = [
+    1,         // enable GFXCLK override
+    1,         // FPS
+    1,         // MinActiveFreqType
+    1_200,     // MinActiveFreq (MHz)
+    1,         // BoosterFreqType
+    650,       // BoosterFreq (MHz)
+    1_966_080, // PD_Data_limit_c (~30% in Q16.16)
+    -32_768,   // PD_Data_error_coeff (-0.5 in Q16.16)
+    0,         // PD_Data_error_rate_coeff
+];
+
+const GAME_BOOST_FCLK_COEFFS: [i64; CUSTOM_PARAMS_COUNT] = [
+    1,         // enable FCLK override
+    1,         // FPS
+    1,         // MinActiveFreqType
+    0,         // MinActiveFreq
+    1,         // BoosterFreqType
+    0,         // BoosterFreq
+    1_310_720, // PD_Data_limit_c (~20% in Q16.16)
+    -32_768,   // PD_Data_error_coeff (-0.5 in Q16.16)
+    0,         // PD_Data_error_rate_coeff
+];
+
 /// PMFW versions whose COMPUTE profile reuses POWER_SAVING (smu_v13_0_0 optimisation).
 const COMPUTE_POWERSAVING_PMFW_EXACT: u32 = 0x004e_6601;
 const COMPUTE_POWERSAVING_PMFW_MIN: u32 = 0x004e_7300;
@@ -324,6 +353,60 @@ impl ProfileState {
             } else {
                 self.get(profile);
             }
+        }
+        result
+    }
+
+    /// Engages the driver's responsive 3D game boost using tuned `PROFILE_CUSTOM`
+    /// activity-monitor coefficients (falling back to `PROFILE_FULLSCREEN3D` if the
+    /// custom table write is rejected). Caller guarantees `user_profile != PROFILE_CUSTOM`.
+    pub fn set_game_boost<H: Hardware + GpuMemory + ?Sized>(
+        &mut self,
+        hw: &mut H,
+        mailbox: &mut SmuMailbox,
+        table_offset: u64,
+    ) -> Result<usize> {
+        let saved_custom = self.custom;
+        let saved_custom_set = self.custom_set;
+        self.custom[..CUSTOM_PARAMS_COUNT].copy_from_slice(&GAME_BOOST_GFX_COEFFS);
+        self.custom[CUSTOM_PARAMS_COUNT..].copy_from_slice(&GAME_BOOST_FCLK_COEFFS);
+        self.get(PROFILE_CUSTOM);
+        self.workload_mask = 0;
+        if !self.paused {
+            if self.bump(hw, mailbox, table_offset, None).is_ok() {
+                return Ok(PROFILE_CUSTOM);
+            }
+            self.put(PROFILE_CUSTOM);
+            self.custom = saved_custom;
+            self.custom_set = saved_custom_set;
+            self.switch_profile(hw, mailbox, table_offset, PROFILE_FULLSCREEN3D, true)?;
+            return Ok(PROFILE_FULLSCREEN3D);
+        }
+        Ok(PROFILE_CUSTOM)
+    }
+
+    /// Releases the workload reference previously acquired by `set_game_boost`.
+    pub fn clear_game_boost<H: Hardware + GpuMemory + ?Sized>(
+        &mut self,
+        hw: &mut H,
+        mailbox: &mut SmuMailbox,
+        table_offset: u64,
+        profile: usize,
+    ) -> Result<()> {
+        if profile >= PROFILE_COUNT {
+            return Err(Error::InvalidArgument);
+        }
+        self.put(profile);
+        if self.paused {
+            if profile == PROFILE_CUSTOM && self.refcount[PROFILE_CUSTOM] == 0 {
+                self.custom = [0; CUSTOM_CLOCK_COUNT * CUSTOM_PARAMS_COUNT];
+                self.custom_set = false;
+            }
+            return Ok(());
+        }
+        let result = self.bump(hw, mailbox, table_offset, None);
+        if result.is_err() {
+            self.get(profile);
         }
         result
     }

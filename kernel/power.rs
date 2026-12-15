@@ -77,6 +77,11 @@ fn index_of_pdev(pdev: u64) -> Option<usize> {
     SLOTS.iter().position(|slot| pdev != 0 && slot.pdev.load(Ordering::Acquire) == pdev)
 }
 
+/// PCI device pointer for a bound device slot (0 if unattached).
+pub(crate) fn pdev_of(index: usize) -> u64 {
+    SLOTS.get(index).map_or(0, |slot| slot.pdev.load(Ordering::Acquire))
+}
+
 /// adev->in_s3 for KernelProbe::resuming_from_s3.
 pub(crate) fn resuming_from_s3(pdev: u64) -> bool {
     index_of_pdev(pdev).is_some_and(|index| SLOTS[index].resuming_s3.load(Ordering::Acquire))
@@ -402,9 +407,14 @@ pub(crate) fn store(cookie: u64, number: u32, input: &[u8]) -> i32 {
         Ok(text) => text.trim_end_matches(['\n', '\0']),
         Err(_) => return Error::InvalidArgument.to_errno(),
     };
+    let index = index_of(cookie);
     let result = PowerSysfsAttr::from_u32(number).and_then(|attr| {
         with_power(cookie, |bridge, device, _| {
-            probe::with_power(bridge, device, |hw, power, _| power.store(hw, attr, text))?
+            let res = probe::store_power_sysfs(bridge, device, attr, text);
+            if let Some(index) = index {
+                poll(index, device);
+            }
+            res
         })
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)

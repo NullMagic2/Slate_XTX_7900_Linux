@@ -286,7 +286,7 @@ impl ObjectBridge for KernelObjects {
     fn create_fence(&mut self, context: u64, seqno: u64) -> Result<u64> {
         let mut handle = 0;
         // SAFETY: the output is a local variable.
-        let code = unsafe { slate_xtx_bridge_fence_create(context, seqno, &mut handle) };
+        let code = unsafe { slate_xtx_bridge_fence_create(self.pdev, context, seqno, &mut handle) };
 
         status(code).map(|_| handle)
     }

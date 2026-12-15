@@ -1740,9 +1740,17 @@ fn coordinated_24g_enters_pressure_early_and_spills_to_gtt() {
     assert!(manager.throttle().under_pressure());
     assert_eq!(manager.throttle().stats.evictions, 0);
 
-    // New graphics app buffers proactively land in GTT instead of fragmenting the last 3.5 GiB.
+    // New graphics app buffers proactively land in GTT instead of fragmenting the last 3.5 GiB,
+    // while small DISCARDABLE hardware rings (like GFX11's BIG_PAGE attribute ring) stay in VRAM.
     let (spilled, _) = manager.create(&mut bridge, &mut fences, vm_app, &request(64 * MIB, DOMAIN_VRAM)).unwrap();
     assert_eq!(domain(&manager, spilled), Domain::Gtt);
+    assert_eq!(manager.throttle().stats.evictions, 0);
+
+    let mut ring_req = request(8 * MIB + 256 * 1024, DOMAIN_VRAM | DOMAIN_GTT);
+    ring_req.alignment = 2 * MIB;
+    ring_req.flags = create::NO_CPU_ACCESS | create::DISCARDABLE;
+    let (attr_ring, _) = manager.create(&mut bridge, &mut fences, vm_app, &ring_req).unwrap();
+    assert_eq!(domain(&manager, attr_ring), Domain::Vram, "discardable hardware ring must stay in VRAM while room exists");
     assert_eq!(manager.throttle().stats.evictions, 0);
 
     // Once the model unloads (>= 6 GiB free) and calm elapses, pressure clears and restores run.
