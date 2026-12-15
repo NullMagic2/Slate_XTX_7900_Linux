@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-24"
+deb_version="$version~$target-25"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -78,6 +78,7 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Fill the Slate Display Memory page with compact rows and use the caption-free HexTk switch.' \
         'Roll back failed GPU page-table updates and retain the backing if rollback fails.' \
         'Defer graphics file cleanup until its GPU fences have completed.' \
         'Retain VRAM until a queued clear finishes if GEM creation fails.' \
@@ -138,7 +139,7 @@ sed -e "s/@HEADERS@/$headers/" -e "s/@FIRMWARE@/$firmware/" -e "s/@TARGET@/$labe
 
 find "$root" -type f -exec chmod go-w {} +
 find "$root" -type d -exec chmod 0755 {} +
-deb="$out/${name}_${deb_version}_amd64.deb"
+deb="$out/${name}_${deb_version/\~/.}_amd64.deb"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$deb"
 echo "Built $deb"
 (cd "$out" && sha256sum "${name}"_*_amd64.deb > SHA256SUMS)

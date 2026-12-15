@@ -197,6 +197,9 @@ button.card-btn {{
     padding: 9px 12px;
     border-radius: 11px;
 }}
+buttonbox.memory-row, button.memory-row {{
+    padding: 6px 12px;
+}}
 button.header-btn {{
     padding: 4px 10px;
     min-height: 16px;
@@ -1547,23 +1550,25 @@ fn wire_main_signals(ctrl: &Rc<Controller>) {
 }
 
 fn sub_shell(width: i32, standalone: bool) -> (WidgetBox, WidgetBox) {
+    page_shell((!standalone).then_some(width))
+}
+
+// A bounded dialog centers its card. A full page uses the complete content area.
+fn page_shell(dialog_width: Option<i32>) -> (WidgetBox, WidgetBox) {
     let outer = vbox(0);
     set_hexpand(&outer.widget(), true);
     set_vexpand(&outer.widget(), true);
-    if standalone {
-        set_margins(&outer.widget(), 16, 16, 16, 16);
-    } else {
-        set_margins(&outer.widget(), 24, 24, 24, 24);
-    }
     let (frame, card) = card_box(14);
-    if standalone {
-        set_hexpand(&frame.widget(), true);
-        set_vexpand(&frame.widget(), true);
-    } else {
+    if let Some(width) = dialog_width {
+        set_margins(&outer.widget(), 24, 24, 24, 24);
         let _ = frame.widget().set_size_request(width, -1);
         set_align(&frame.widget(), WidgetAlignment::Center, WidgetAlignment::Center);
+    } else {
+        set_margins(&outer.widget(), 16, 16, 16, 16);
+        set_hexpand(&frame.widget(), true);
+        set_vexpand(&frame.widget(), true);
     }
-    let _ = outer.pack_start(OwnedWidget::new(frame), true, standalone, 0);
+    let _ = outer.pack_start(OwnedWidget::new(frame), true, dialog_width.is_none(), 0);
     (outer, card)
 }
 
@@ -1739,7 +1744,7 @@ fn build_memory_view(ctrl: &Rc<Controller>) -> (WidgetBox, MemoryWidgets) {
     let app = ctrl.app.borrow();
     let t = |s: &'static str| app.ui.tr(s);
 
-    let (outer, card) = sub_shell(700, false);
+    let (outer, card) = page_shell(None);
 
     let title = label(t("Memory"), Some("title"), 0.0);
     let desc = label(t(memory::DESCRIPTION), Some("muted"), 0.0);
@@ -1748,6 +1753,7 @@ fn build_memory_view(ctrl: &Rc<Controller>) -> (WidgetBox, MemoryWidgets) {
     let _ = card.add(OwnedWidget::new(desc));
 
     let (coord_frame, coord_box) = inner_card_hbox(12);
+    add_class(&coord_frame.widget(), "memory-row");
     let coord_text = vbox(2);
     let coord_title = label(t("Shared system memory"), Some("section"), 0.0);
     let detail_lbl = label("", Some("muted"), 0.0);
@@ -1799,7 +1805,7 @@ fn build_memory_view(ctrl: &Rc<Controller>) -> (WidgetBox, MemoryWidgets) {
 
     let apps_btn = Button::new_empty();
     add_class(apps_btn.widget(), "card-btn");
-    let _ = apps_btn.set_alignment(0.0, 0.5);
+    add_class(apps_btn.widget(), "memory-row");
     let apps_inner = hbox(8);
     set_hexpand(&apps_inner.widget(), true);
     set_align(&apps_inner.widget(), WidgetAlignment::Fill, WidgetAlignment::Center);
@@ -1839,7 +1845,7 @@ fn build_memory_view(ctrl: &Rc<Controller>) -> (WidgetBox, MemoryWidgets) {
     let _ = footer.pack_start(OwnedWidget::new(spacer()), true, true, 0);
     let _ = footer.add(OwnedWidget::new(reset_btn.clone()));
     let _ = footer.add(OwnedWidget::new(apply_btn.clone()));
-    let _ = card.add(OwnedWidget::new(footer));
+    let _ = card.pack_end(OwnedWidget::new(footer), false, false, 0);
 
     {
         let c = Rc::clone(ctrl);

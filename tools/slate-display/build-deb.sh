@@ -8,11 +8,24 @@ if [[ ${1:-} != --stage ]]; then
 fi
 root=$(realpath -- "${2:?missing package staging directory}")
 [[ -d "$root/DEBIAN" && -d "$root/usr/src" ]] || { echo 'Expected the driver package staging tree' >&2; exit 2; }
-[[ -d /usr/share/hextk/rust-vendor ]] && compgen -G '/usr/share/hextk/rust-vendor/hex-toolkit*' >/dev/null || { echo 'libhextk-dev (/usr/share/hextk/rust-vendor) is required to build against system HexTk' >&2; exit 1; }
+# Release builds can use an extracted libhextk-dev package without installing it.
+sdk=${HEXTK_SDK_ROOT:-}
+vendor="$sdk/usr/share/hextk/rust-vendor"
+[[ -d "$vendor" ]] && compgen -G "$vendor/hex-toolkit*" >/dev/null || { echo "Missing libhextk-dev in $vendor" >&2; exit 1; }
 export PYTHONDONTWRITEBYTECODE=1 LC_ALL=C
 target_dir=${CARGO_TARGET_DIR:-target}
-cargo build --release --locked --offline --target-dir "$target_dir"
-cargo test --release --locked --offline --target-dir "$target_dir"
+prebuilt="$sdk/usr/lib/x86_64-linux-gnu/hextk"
+if [[ -f "$prebuilt/libhex_toolkit.rlib" ]] && rustc -vV | cmp -s - "$prebuilt/rustc.txt"; then
+    mkdir -p "$target_dir/release"
+    link=(--edition=2024 --extern "hex_toolkit=$prebuilt/libhex_toolkit.rlib" -L "dependency=$prebuilt/deps")
+    rustc "${link[@]}" -C opt-level=2 -C strip=symbols src/main.rs -o "$target_dir/release/slate-display"
+    rustc "${link[@]}" --test src/main.rs -o "$target_dir/release/slate-display-tests"
+    "$target_dir/release/slate-display-tests"
+else
+    for action in build test; do
+        cargo --config "source.hextk.directory=\"$vendor\"" "$action" --release --locked --offline --target-dir "$target_dir"
+    done
+fi
 /usr/bin/python3 -m unittest -q test_backend test_projection test_routing
 desktop-file-validate assets/*.desktop
 app=slate-display
@@ -36,11 +49,11 @@ tar -cJf "$doc/source.tar.xz" .cargo/config.toml src assets Cargo.toml Cargo.loc
     echo "Licensed under GPL-2.0-only. See /usr/share/common-licenses/GPL-2."
     echo "Buildable panel source included in source.tar.xz. Uses HexTk from libhextk-dev."
     echo "HexTk uses LGPL-2.0-or-later. See /usr/share/common-licenses/LGPL-2."
-    cat /usr/share/doc/libhextk-dev/copyright
+    cat "$sdk/usr/share/doc/libhextk-dev/copyright"
     echo "Flag icons from flag-icons, used by Keyway and Impress"
     cat assets/flags/LICENSE
 } > "$doc/copyright"
 (
-    cd /usr/share/hextk/rust-vendor
+    cd "$vendor"
     tar -cJf "$doc/dependency-licenses.tar.xz" -- */LICENSE* */COPYING*
 )

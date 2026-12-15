@@ -35,13 +35,13 @@ Every driver package includes **Slate Display**, a lightweight GNOME control pan
 
 See the [Slate Display guide](tools/slate-display/README.md) for all panel features and shortcuts.
 
-## Try the desktop packages (0.6 revision 11)
+## Try the desktop packages (0.6 revision 25)
 
 Packages build the kernel module locally with DKMS and add a **Linux — Slate XTX 7900** entry to GRUB while keeping your standard `amdgpu` boot entry intact as a safety net.
 
-- [Ubuntu 26.04 LTS](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-ubuntu26.04-11)
-- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-mint-11)
-- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/tag/v0.6-debian13-11)
+- [Ubuntu 26.04 LTS](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/download/v0.6-25/slate-xtx-7900_0.6.ubuntu26.04-25_amd64.deb)
+- [Linux Mint (Ubuntu 26.04 base)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/download/v0.6-25/slate-xtx-7900_0.6.mint-25_amd64.deb)
+- [Debian 13 (trixie-backports)](https://github.com/NullMagic2/Slate_XTX_7900_Linux/releases/download/v0.6-25/slate-xtx-7900_0.6.debian13-25_amd64.deb)
 
 > **Heads up:** Slate is still experimental — save your work before testing, and connect your monitor directly to the RX 7900 XTX before rebooting. You can switch back to `amdgpu` at any time from GRUB, or remove the package with `sudo apt remove slate-xtx-7900`. See the [package guide](packaging/debian/README.Debian) for setup and verification details.
 
