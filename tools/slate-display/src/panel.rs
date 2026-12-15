@@ -56,60 +56,57 @@ pub fn theme_css(light: bool) -> String {
     let danger_bg = hex(surfaces::mix(c.panel, c.warning, if light { 0.12 } else { 0.18 }));
     let knob_bg = if light { "#ffffff".to_string() } else { "#f5f7fd".to_string() };
 
+    // Keep application styles off the native title bar and its window controls.
     format!(
         r#"
-window {{
-    background-color: {bg};
-    color: {text};
-    font-size: 14px;
-}}
-label {{
+.slate-root label {{
     color: {text};
 }}
-label.brand {{
+.slate-root label.brand {{
     font-size: 20px;
     font-weight: bold;
     color: {text};
 }}
-label.subtitle {{
+.slate-root label.subtitle {{
     font-size: 14px;
     color: {muted};
 }}
-label.title {{
+.slate-root label.title {{
     font-size: 18px;
     font-weight: bold;
     color: {text};
 }}
-label.section {{
+.slate-root label.section {{
     font-size: 14px;
     font-weight: bold;
     color: {text};
 }}
-label.muted {{
+.slate-root label.muted {{
     font-size: 12px;
     color: {muted};
 }}
-label.value {{
+.slate-root label.value {{
     font-size: 13px;
     font-weight: bold;
     color: {accent};
 }}
-label.warning {{
+.slate-root label.warning {{
     font-size: 13px;
     font-weight: bold;
     color: {warning};
 }}
-label.note {{
+.slate-root label.note {{
     font-size: 13px;
     font-weight: bold;
     color: {accent};
 }}
-label.badge {{
+.slate-root label.badge {{
     font-size: 12px;
     font-weight: bold;
     color: {accent};
 }}
 buttonbox.slate-root {{
+    font-size: 14px;
     background-color: {bg};
     color: {text};
     border: 0;
@@ -133,7 +130,7 @@ separator {{
     min-width: 1px;
     min-height: 1px;
 }}
-button {{
+.slate-root button {{
     background-color: {button};
     color: {text};
     border: 1px solid {border};
@@ -141,81 +138,81 @@ button {{
     padding: 5px 12px;
     min-height: 18px;
 }}
-button:hover {{
+.slate-root button:hover {{
     background-color: {button_hover};
     border-color: {accent};
 }}
-button:active {{
+.slate-root button:active {{
     background-color: {button_active};
     border-color: {accent};
 }}
-button:focus {{
+.slate-root button:focus {{
     border-color: {accent};
 }}
-button:disabled {{
+.slate-root button:disabled {{
     opacity: 0.48;
 }}
-button:checked,
-button.selected {{
+.slate-root button:checked,
+.slate-root button.selected {{
     background-color: {selected};
     border-color: {accent};
     color: {text};
 }}
-button.primary {{
+.slate-root button.primary {{
     background-color: {accent};
     color: {on_accent};
     border-color: {accent};
     font-weight: bold;
 }}
-button.primary label {{
+.slate-root button.primary label {{
     color: {on_accent};
     font-weight: bold;
 }}
-button.primary:hover {{
+.slate-root button.primary:hover {{
     background-color: {primary_hover};
     border-color: {primary_hover};
 }}
-button.destructive {{
+.slate-root button.destructive {{
     background-color: {danger_bg};
     color: {warning};
     border-color: {warning};
     font-weight: bold;
 }}
-button.destructive label {{
+.slate-root button.destructive label {{
     color: {warning};
     font-weight: bold;
 }}
-button.flat {{
+.slate-root button.flat {{
     background-color: transparent;
     border-color: transparent;
 }}
-button.flat:hover {{
+.slate-root button.flat:hover {{
     background-color: {button};
     border-color: {border};
 }}
-button.card-btn {{
+.slate-root button.card-btn {{
     padding: 9px 12px;
     border-radius: 11px;
 }}
-buttonbox.memory-row, button.memory-row {{
+buttonbox.memory-row, .slate-root button.memory-row {{
     padding: 6px 12px;
 }}
-button.header-btn {{
+.slate-root button.header-btn {{
     padding: 4px 10px;
     min-height: 16px;
     border-radius: 9px;
 }}
-button.icon-btn {{
+.slate-root button.icon-btn {{
     padding: 4px 7px;
     min-height: 16px;
     border-radius: 9px;
 }}
-button.display-btn {{
+.slate-root button.display-btn {{
     padding: 3px 10px;
     min-height: 16px;
     border-radius: 9px;
 }}
-button.pill {{
+.slate-root button.pill {{
     padding: 4px 11px;
     min-height: 16px;
     border-radius: 999px;
@@ -2732,6 +2729,8 @@ pub fn run(app_model: App) -> Result<(), Failure> {
         let Ok(window) = Window::with_environment(&env) else {
             return;
         };
+        // Use the window manager frame, or HexTk's standard title bar on client-decorated desktops.
+        let _ = window.request_decorated(true);
         let _ = window.set_title(Some("Slate Display"));
         let _ = window.set_wmclass(Some("slate-display"), Some("SlateDisplay"));
         let [w, h] = if model.standalone {
