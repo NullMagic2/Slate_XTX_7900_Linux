@@ -71,6 +71,7 @@ pub struct Memory {
     pub integrated_card: String,
     pub available: bool,
     pub supported: bool,
+    pub live: bool,
     pub shared: bool,
     pub steps: i32,
     initial_shared: bool,
@@ -80,15 +81,20 @@ pub struct Memory {
     pub list: Value,
     pub draft_gpu: String,
     pub draft_power: String,
+    pub draft_cores: Vec<usize>,
     pub search: Search,
     pub file: Option<String>,
     pub picker: Option<Child>,
     pub filter: usize,
 }
 
+fn ctl_read_bin() -> String {
+    std::env::var("SLATE_XTX_CTL").unwrap_or_else(|_| CTL.into())
+}
+
 impl Memory {
     pub fn read() -> Self {
-        let state = Command::new(CTL)
+        let state = Command::new(ctl_read_bin())
             .arg("gui-status")
             .output()
             .ok()
@@ -100,9 +106,10 @@ impl Memory {
     // The Memory page and application picker must work even when probing
     // the driver is slow. Only the controls backed by gui-status need to wait.
     pub fn begin_read() -> Self {
-        let query = Command::new(CTL)
+        let query = Command::new(ctl_read_bin())
             .arg("gui-status")
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .ok()
             .map(|child| (child, std::time::Instant::now()));
@@ -154,6 +161,7 @@ impl Memory {
         self.card = field(&state, "card").into();
         self.available = available;
         self.supported = supported;
+        self.live = state["live"].as_bool().unwrap_or(true);
         self.shared = shared;
         self.steps = steps;
         self.initial_shared = shared;
@@ -189,6 +197,48 @@ impl Memory {
         Ok(true)
     }
 
+    pub fn core_count(&self) -> usize {
+        self.list["cores"].as_array().map_or(0, |a| a.len())
+    }
+
+    pub fn thread_count(&self) -> usize {
+        self.list["cores"].as_array().map_or(0, |cores| {
+            cores
+                .iter()
+                .map(|c| c["cpus"].as_array().map_or(1, |cpus| cpus.len().max(1)))
+                .sum()
+        })
+    }
+
+    pub fn max_dedicated_cores(&self) -> usize {
+        self.core_count().saturating_sub(1)
+    }
+
+    pub fn toggle_core(&mut self, core: usize) -> Result<(), Failure> {
+        let total = self.core_count();
+        if total <= 1 {
+            return Err("At least two CPU cores are required.".into());
+        }
+        if core >= total {
+            return Err("CPU core unavailable. Reopen the list.".into());
+        }
+        if let Some(pos) = self.draft_cores.iter().position(|&c| c == core) {
+            self.draft_cores.remove(pos);
+            return Ok(());
+        }
+        if self.draft_cores.len() + 1 >= total {
+            return Err("Leave at least one CPU core free for the system.".into());
+        }
+        self.draft_cores.push(core);
+        self.draft_cores.sort_unstable();
+        self.draft_cores.dedup();
+        Ok(())
+    }
+
+    pub fn clear_cores(&mut self) {
+        self.draft_cores.clear();
+    }
+
     pub fn rows(&self, dialog: Dialog) -> Vec<&Value> {
         let apps = dialog == Dialog::Apps;
         let mut rows = vec![];
@@ -208,6 +258,7 @@ impl Memory {
                     || self.filter == 2
                         && field(r, "gpu").is_empty()
                         && field(r, "power").is_empty()
+                        && cores_of(r).is_empty()
                 {
                     return false;
                 }
@@ -218,6 +269,43 @@ impl Memory {
         }
         rows
     }
+}
+
+pub fn cores_of(item: &Value) -> Vec<usize> {
+    let mut cores: Vec<usize> = item["cores"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    cores.sort_unstable();
+    cores.dedup();
+    cores
+}
+
+pub fn format_cores(cores: &[usize]) -> String {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < cores.len() {
+        let start = cores[i];
+        let mut end = start;
+        while i + 1 < cores.len() && cores[i + 1] == end + 1 {
+            i += 1;
+            end = cores[i];
+        }
+        if end >= start + 2 {
+            ranges.push(format!("{start}–{end}"));
+        } else if end == start + 1 {
+            ranges.push(start.to_string());
+            ranges.push(end.to_string());
+        } else {
+            ranges.push(start.to_string());
+        }
+        i += 1;
+    }
+    ranges.join(", ")
 }
 
 fn auto_gpu_row() -> &'static Value {
@@ -294,5 +382,65 @@ mod tests {
             m.steps = 6;
             assert!(m.changed());
         }
+    }
+
+    #[test]
+    fn saved_non_live_status_enables_memory_and_auto_offload_controls() {
+        let m = Memory::from_state(json!({
+            "card": "0000:03:00.0",
+            "supported": true,
+            "integrated": true,
+            "integrated_card": "0000:11:00.0",
+            "shared": true,
+            "mib": 2048,
+            "live": false
+        }));
+        assert!(m.supported && m.available && m.shared && !m.live);
+        assert_eq!(m.card, "0000:03:00.0");
+        assert_eq!(m.integrated_card, "0000:11:00.0");
+        assert_eq!(m.steps, 4);
+        assert!(!m.changed());
+        let rows = m.rows(Dialog::Gpus(0));
+        assert!(rows.iter().any(|r| field(r, "id") == "auto"));
+    }
+
+    #[test]
+    fn cpu_core_selection_allows_multiple_but_never_all() {
+        let mut m = Memory::default();
+        m.list = json!({
+            "apps": [
+                {"id": "a.desktop", "name": "Alpha", "gpu": "", "power": "", "cores": [0, 2]},
+                {"id": "b.desktop", "name": "Beta", "gpu": "", "power": "", "cores": []}
+            ],
+            "cores": [
+                {"id": 0, "cpus": [0, 4]},
+                {"id": 1, "cpus": [1, 5]},
+                {"id": 2, "cpus": [2, 6]},
+                {"id": 3, "cpus": [3, 7]}
+            ]
+        });
+        assert_eq!(m.core_count(), 4);
+        assert_eq!(m.thread_count(), 8);
+        assert_eq!(m.max_dedicated_cores(), 3);
+        m.toggle_core(2).unwrap();
+        m.toggle_core(0).unwrap();
+        m.toggle_core(1).unwrap();
+        assert_eq!(m.draft_cores, vec![0, 1, 2]);
+        assert_eq!(format_cores(&m.draft_cores), "0–2");
+        assert!(m.toggle_core(3).is_err());
+        assert_eq!(m.draft_cores, vec![0, 1, 2]);
+        m.toggle_core(1).unwrap();
+        assert_eq!(m.draft_cores, vec![0, 2]);
+        assert_eq!(format_cores(&m.draft_cores), "0, 2");
+        m.filter = 2;
+        let assigned = m.rows(Dialog::Apps);
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(field(assigned[0], "id"), "a.desktop");
+        m.clear_cores();
+        assert!(m.draft_cores.is_empty());
+
+        m.list["cores"] = json!([{"id": 0, "cpus": [0]}]);
+        assert_eq!(m.max_dedicated_cores(), 0);
+        assert!(m.toggle_core(0).is_err());
     }
 }

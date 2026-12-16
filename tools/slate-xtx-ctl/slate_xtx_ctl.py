@@ -26,11 +26,16 @@ import time
 
 DRIVER_DIR = pathlib.Path("/sys/bus/pci/drivers/slate_xtx_7900")
 PCI_DIR = pathlib.Path("/sys/bus/pci/devices")
+BOOT_DEVICE = pathlib.Path("/var/lib/slate-xtx-7900/boot-device")
 
 RULES_DIR = pathlib.Path("/etc/udev/rules.d")
 MODULE_RESERVE = pathlib.Path("/sys/module/slate_xtx_7900/parameters/reserved_vram_mb")
 MIN_MIB = 512
 MAX_GUI_MIB = 8192
+DEFAULT_RESERVED_MIB = 2048
+DEFAULT_SHARED_MIB = 4096
+XTX_VRAM_MIN = 24696061952
+XTX_VRAM_MAX = 25769803776
 DEFAULT_MIN_FREE = "4G"
 DRM_DIR = pathlib.Path("/sys/class/drm")
 DRI_DIR = pathlib.Path("/dev/dri")
@@ -70,6 +75,49 @@ def cards():
     return sorted(entry.name for entry in DRIVER_DIR.iterdir() if (entry / "reserve").is_dir())
 
 
+def configured_cards():
+    """Bound Slate cards, or the enrolled/eligible Navi 31 XTX card when booted on amdgpu."""
+    bound = cards()
+    if bound:
+        return bound
+
+    if BOOT_DEVICE.is_file():
+        try:
+            parts = BOOT_DEVICE.read_text().strip().split(",")
+            slot = parts[0]
+            dev = PCI_DIR / slot
+            if (
+                dev.is_dir()
+                and (dev / "vendor").read_text().strip().lower() == "0x1002"
+                and (dev / "device").read_text().strip().lower() == "0x744c"
+            ):
+                if len(parts) < 3 or (
+                    (dev / "subsystem_vendor").read_text().strip().lower() == parts[1].lower()
+                    and (dev / "subsystem_device").read_text().strip().lower() == parts[2].lower()
+                ):
+                    return [slot]
+        except OSError:
+            pass
+
+    if not PCI_DIR.is_dir():
+        return []
+
+    found = []
+    for dev in sorted(PCI_DIR.iterdir()):
+        try:
+            if (
+                (dev / "vendor").read_text().strip().lower() != "0x1002"
+                or (dev / "device").read_text().strip().lower() != "0x744c"
+            ):
+                continue
+            vram = int((dev / "mem_info_vram_total").read_text().strip())
+            if XTX_VRAM_MIN <= vram <= XTX_VRAM_MAX:
+                found.append(dev.name)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def pick_card(requested):
     found = cards()
 
@@ -80,6 +128,20 @@ def pick_card(requested):
 
     if len(found) != 1:
         sys.exit(f"error: choose a card with --card ({', '.join(found) or 'none bound'})")
+
+    return found[0]
+
+
+def pick_gui_card(requested):
+    found = configured_cards()
+
+    if requested:
+        if requested not in found:
+            sys.exit(f"error: {requested} is not a configured Slate XTX card (found: {', '.join(found) or 'none'})")
+        return requested
+
+    if len(found) != 1:
+        sys.exit(f"error: choose a card with --card ({', '.join(found) or 'none found'})")
 
     return found[0]
 
@@ -353,26 +415,92 @@ def integrated_gpu():
     return None
 
 
+def format_vram_rule(card, mib, shared):
+    prefix = f'ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="slate_xtx_7900", KERNEL=="{card}", '
+    if shared:
+        # Recheck the iGPU at each bind, including after a BIOS change.
+        return f'{prefix}RUN+="/usr/bin/slate-xtx-ctl --card {card} set-gui shared {mib} --temporary"\n'
+    return f'{prefix}ATTR{{reserve/reserved_vram_mb}}="{mib}"\n'
+
+
+def write_vram_rule(card, mib, shared):
+    RULES_DIR.mkdir(parents=True, exist_ok=True)
+    rule = rule_path(card)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=RULES_DIR, delete=False) as file:
+            pending = pathlib.Path(file.name)
+            file.write(format_vram_rule(card, mib, shared))
+            os.fchmod(file.fileno(), 0o644)
+            file.flush()
+            os.fsync(file.fileno())
+        pending.replace(rule)
+        pending = None
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def saved_gui_state(card):
+    """Read the persisted Slate memory rule when the card is currently on amdgpu."""
+    integrated = integrated_gpu()
+    shared = bool(integrated)
+    mib = DEFAULT_SHARED_MIB if integrated else DEFAULT_RESERVED_MIB
+    rule = rule_path(card)
+    if rule.is_file():
+        try:
+            text = rule.read_text()
+            shared_match = re.search(r" set-gui shared ([0-9]{1,4}) --temporary", text)
+            vram_match = re.search(r'ATTR\{reserve/reserved_vram_mb\}="([0-9]+)"', text)
+            if shared_match:
+                shared = bool(integrated)
+                mib = int(shared_match[1])
+            elif vram_match:
+                shared = False
+                mib = int(vram_match[1])
+        except (OSError, ValueError):
+            pass
+    return dict(
+        card=card,
+        supported=True,
+        integrated=bool(integrated),
+        integrated_card=integrated,
+        shared=bool(shared and integrated),
+        mib=mib,
+        live=False,
+    )
+
+
 def gui_state(card):
     directory = DRIVER_DIR / card / "reserve"
+    if not directory.is_dir():
+        return saved_gui_state(card)
     shared = directory / "shared_gui_mb"
     amount = int(shared.read_text()) if shared.exists() else 0
     local = int((directory / "reserved_vram_mb").read_text())
     integrated = integrated_gpu()
     return dict(card=card, supported=shared.exists(), integrated=bool(integrated), integrated_card=integrated,
-                shared=bool(amount), mib=amount or local)
+                shared=bool(amount), mib=amount or local, live=True)
 
 
 def gui_status(arguments):
-    print(json.dumps(gui_state(pick_card(arguments.card))))
+    print(json.dumps(gui_state(pick_gui_card(arguments.card))))
 
 
 def set_gui(arguments):
-    card = pick_card(arguments.card)
+    card = pick_gui_card(arguments.card)
     value = arguments.megabytes
     if not (value.isascii() and value.isdecimal() and len(value) <= 4 and MIN_MIB <= int(value) <= MAX_GUI_MIB):
         sys.exit("error: choose 512 to 8192 MiB")
-    set_reserved(card, value, arguments.temporary, arguments.mode == "shared")
+    shared = arguments.mode == "shared"
+    if (DRIVER_DIR / card / "reserve").is_dir():
+        set_reserved(card, value, arguments.temporary, shared)
+        return
+    if arguments.temporary:
+        sys.exit(f"error: {card} is not bound to slate_xtx_7900 (--temporary requires a live Slate binding)")
+    if shared and not integrated_gpu():
+        sys.exit("error: shared mode requires an active integrated GPU")
+    write_vram_rule(card, int(value), shared)
 
 
 def init_gui(arguments):
@@ -429,12 +557,7 @@ def set_reserved(card, value, temporary, shared=False):
             if not reset:
                 with tempfile.NamedTemporaryFile("w", dir=RULES_DIR, delete=False) as file:
                     pending = pathlib.Path(file.name)
-                    file.write(f'ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="slate_xtx_7900", KERNEL=="{card}", ')
-                    if shared:
-                        # Recheck the iGPU at each bind, including after a BIOS change.
-                        file.write(f'RUN+="/usr/bin/slate-xtx-ctl --card {card} set-gui shared {mib} --temporary"\n')
-                    else:
-                        file.write(f'ATTR{{reserve/reserved_vram_mb}}="{mib}"\n')
+                    file.write(format_vram_rule(card, mib, shared))
                     os.fchmod(file.fileno(), 0o644)
                     file.flush()
                     os.fsync(file.fileno())
@@ -608,6 +731,90 @@ def gpu_env(pci_slot):
     return env
 
 
+def parse_cpu_list(spec):
+    """Parses a Linux CPU list such as '0,1,8-9' into a set of CPU IDs."""
+    cpus = set()
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, sep, hi_s = part.partition("-")
+            if not sep or "-" in hi_s or not lo_s.isdigit() or not hi_s.isdigit():
+                raise ValueError(f"invalid CPU range: {part}")
+            lo, hi = int(lo_s), int(hi_s)
+            if lo > hi:
+                raise ValueError(f"invalid CPU range: {part}")
+            cpus.update(range(lo, hi + 1))
+        else:
+            if not part.isdigit():
+                raise ValueError(f"invalid CPU id: {part}")
+            cpus.add(int(part))
+    return cpus
+
+
+def online_cpus(sys_cpu=pathlib.Path("/sys/devices/system/cpu")):
+    """Returns the set of online logical CPU IDs."""
+    try:
+        parsed = parse_cpu_list((sys_cpu / "online").read_text().strip())
+        if parsed:
+            return parsed
+    except (OSError, ValueError):
+        pass
+    return set(range(os.cpu_count() or 1))
+
+
+def apply_cpu_affinity(spec, *, sys_cpu=pathlib.Path("/sys/devices/system/cpu")):
+    """Pins the current process to a strict subset of online CPUs (never all of them)."""
+    if not spec:
+        return None
+    try:
+        requested = parse_cpu_list(spec)
+    except ValueError as error:
+        sys.exit(f"error: invalid --cpus value: {error}")
+    if not requested:
+        return None
+    avail = online_cpus(sys_cpu)
+    if len(avail) <= 1:
+        sys.exit("error: --cpus requires at least 2 online CPU cores")
+    target = requested & avail
+    if not target:
+        sys.exit("error: --cpus contains no online CPUs")
+    if len(target) >= len(avail):
+        sys.exit("error: --cpus must leave at least one CPU core free for the system")
+    os.sched_setaffinity(0, target)
+    return sorted(target)
+
+
+def assigned_cpus_for_program(program):
+    """Checks SLATE_XTX_APP_CPUS or user gpu-assignments.json for dedicated CPUs."""
+    forced = os.environ.get("SLATE_XTX_APP_CPUS", "").strip()
+    if forced or not program:
+        return forced
+    config_root = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or (pathlib.Path.home() / ".config"))
+    table_path = config_root / "slate-display" / "gpu-assignments.json"
+    if not table_path.is_file():
+        return ""
+    try:
+        table = json.loads(table_path.read_text())
+        by_cpus = table.get("executable_cpus", {})
+        if not isinstance(by_cpus, dict):
+            return ""
+        first = pathlib.Path(program[0])
+        candidates = [str(first), first.name]
+        try:
+            resolved = first.resolve()
+            candidates.extend([str(resolved), resolved.name])
+        except OSError:
+            pass
+        for key in candidates:
+            if key in by_cpus and isinstance(by_cpus[key], str) and by_cpus[key]:
+                return by_cpus[key]
+    except (OSError, ValueError, TypeError):
+        pass
+    return ""
+
+
 def assigned_policy_for_program(program):
     """Checks environment and gpu-assignments.json for per-app (gpu, power) overrides."""
     forced_gpu = os.environ.get("SLATE_XTX_FORCE_GPU", "").strip()
@@ -736,9 +943,21 @@ def watch_routing(_args):
 
 def command_run(arguments):
     """Optionally reserves VRAM, selects dGPU or iGPU dynamically in coordinated mode,
-    and execs the program so any reservation lasts exactly as long as the program."""
+    applies dedicated CPU core affinity, and execs the program so any reservation lasts
+    exactly as long as the program."""
     if not arguments.program:
         sys.exit("error: give a program after --")
+
+    app_cpus = (getattr(arguments, "cpus", None) or "").strip() or assigned_cpus_for_program(arguments.program)
+    if app_cpus:
+        pinned = apply_cpu_affinity(app_cpus)
+        if pinned:
+            os.environ["SLATE_XTX_APP_CPUS"] = ",".join(str(c) for c in pinned)
+
+    if not arguments.card and not cards() and not arguments.reserve and not arguments.desktop:
+        # Apps pinned to Coordinated (Auto-offload), a per-app power plan, or dedicated
+        # CPU cores must still launch cleanly when booted into the standard amdgpu entry.
+        os.execvp(arguments.program[0], arguments.program)
 
     card = pick_card(arguments.card)
     try:
@@ -846,6 +1065,7 @@ def main():
                      help="GPU routing policy (auto offloads to iGPU when coordinated mode is on and eGPU VRAM is tight)")
     run.add_argument("--power", choices=("auto", "power-saver", "balanced", "gaming", "compute"), default="auto",
                      help="optional per-application power plan held while the application runs")
+    run.add_argument("--cpus", help="comma-separated logical CPU IDs to dedicate to the application (never all CPUs)")
     run.add_argument("--game", action="store_true", help="learn VRAM demand for later launches (automatic for Steam games and Gaming plan)")
     run.add_argument("--min-free", help=f"required VRAM (default: reservation, previous game peak or {DEFAULT_MIN_FREE})")
     run.add_argument("--desktop", action="store_true", help="also register as a desktop client (root or master)")

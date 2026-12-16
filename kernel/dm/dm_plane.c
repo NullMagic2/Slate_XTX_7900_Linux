@@ -120,22 +120,95 @@ static int slate_dm_gfx11_modifiers(const struct slate_dm *dm, u64 *mods)
     return count;
 }
 
+/* 32-bpp primary formats with auxiliary GFX 11 DCC planes (amdgpu_display.c).
+ * Setting cpp[1..2] = 0 lets DRM core allow driver-defined meta pitches while
+ * still requiring valid handles and non-zero pitches on every DCC plane. */
+#define SLATE_DM_DCC_FORMAT(fourcc, d, planes, alpha) \
+    { .format = (fourcc), .depth = (d), .num_planes = (planes), .cpp = { 4, 0, 0 }, .hsub = 1, .vsub = 1, \
+      .has_alpha = (alpha) }
+
+static const struct drm_format_info slate_dm_dcc_formats[] = {
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_XRGB8888, 24, 2, false),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_ARGB8888, 32, 2, true),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_RGBA8888, 0, 2, true),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_XBGR8888, 0, 2, false),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_ABGR8888, 0, 2, true),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_XRGB2101010, 30, 2, false),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_ARGB2101010, 30, 2, true),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_XBGR2101010, 0, 2, false),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_ABGR2101010, 0, 2, true),
+};
+
+static const struct drm_format_info slate_dm_dcc_retile_formats[] = {
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_XRGB8888, 24, 3, false),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_ARGB8888, 32, 3, true),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_RGBA8888, 0, 3, true),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_XBGR8888, 0, 3, false),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_ABGR8888, 0, 3, true),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_XRGB2101010, 30, 3, false),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_ARGB2101010, 30, 3, true),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_XBGR2101010, 0, 3, false),
+    SLATE_DM_DCC_FORMAT(DRM_FORMAT_ABGR2101010, 0, 3, true),
+};
+
+/* amdgpu_lookup_format_info: supply multi-plane format info for GFX 11 DCC so
+ * drmModeAddFB2WithModifiers accepts 2-plane DCC and 3-plane DCC_RETILE FBs. */
+const struct drm_format_info *slate_dm_format_info(u32 format, u64 modifier)
+{
+    const struct drm_format_info *table;
+    size_t count, i;
+
+    if (!IS_AMD_FMT_MOD(modifier) || !AMD_FMT_MOD_GET(DCC, modifier))
+        return NULL;
+
+    if (AMD_FMT_MOD_GET(DCC_RETILE, modifier)) {
+        table = slate_dm_dcc_retile_formats;
+        count = ARRAY_SIZE(slate_dm_dcc_retile_formats);
+    } else {
+        table = slate_dm_dcc_formats;
+        count = ARRAY_SIZE(slate_dm_dcc_formats);
+    }
+
+    for (i = 0; i < count; i++) {
+        if (table[i].format == format)
+            return &table[i];
+    }
+
+    return NULL;
+}
+
 /* Xorg's drmModeAddFB has no modifier argument. Mesa records the layout in
- * GEM_METADATA instead. Use the same pipe/packer bits we advertise to KMS.
- * A nonzero DCC offset requires an auxiliary plane, which this single-plane
- * legacy path cannot describe. Never silently display it as raw pixels. */
-u64 slate_dm_legacy_modifier(const struct slate_dm *dm, u64 tiling)
+ * GEM_METADATA instead. Use the same pipe/packer/DCC bits we advertise to KMS. */
+u64 slate_dm_legacy_modifier(const struct slate_dm *dm, u64 tiling, bool retile)
 {
     u32 tile = AMDGPU_TILING_GET(tiling, SWIZZLE_MODE);
+    u64 dcc_offset = AMDGPU_TILING_GET(tiling, DCC_OFFSET_256B);
     u64 mods[SLATE_DM_MAX_MODIFIERS];
     int i, count;
 
-    if (AMDGPU_TILING_GET(tiling, DCC_OFFSET_256B))
-        return DRM_FORMAT_MOD_INVALID;
     if (!tile)
-        return DRM_FORMAT_MOD_LINEAR;
+        return dcc_offset ? DRM_FORMAT_MOD_INVALID : DRM_FORMAT_MOD_LINEAR;
 
     count = slate_dm_gfx11_modifiers(dm, mods);
+    if (dcc_offset) {
+        u32 ind_64b = AMDGPU_TILING_GET(tiling, DCC_INDEPENDENT_64B);
+        /* GFX11 always forces DCC_INDEPENDENT_128B in convert_tiling_flags_to_modifier. */
+        u32 ind_128b = 1;
+
+        if (!AMDGPU_TILING_GET(tiling, DCC_PITCH_MAX))
+            return DRM_FORMAT_MOD_INVALID;
+
+        for (i = 0; i < count; i++) {
+            if (IS_AMD_FMT_MOD(mods[i]) && AMD_FMT_MOD_GET(DCC, mods[i]) &&
+                !!AMD_FMT_MOD_GET(DCC_RETILE, mods[i]) == retile &&
+                AMD_FMT_MOD_GET(TILE, mods[i]) == tile &&
+                AMD_FMT_MOD_GET(DCC_INDEPENDENT_64B, mods[i]) == ind_64b &&
+                AMD_FMT_MOD_GET(DCC_INDEPENDENT_128B, mods[i]) == ind_128b)
+                return mods[i];
+        }
+        return DRM_FORMAT_MOD_INVALID;
+    }
+
     for (i = 0; i < count; i++) {
         if (IS_AMD_FMT_MOD(mods[i]) && !AMD_FMT_MOD_GET(DCC, mods[i]) &&
             AMD_FMT_MOD_GET(TILE, mods[i]) == tile)
@@ -144,20 +217,19 @@ u64 slate_dm_legacy_modifier(const struct slate_dm *dm, u64 tiling)
     return DRM_FORMAT_MOD_INVALID;
 }
 
-/* amdgpu_dm_plane_format_mod_supported: cursors are linear; DCC needs a single-plane
- * 32-bit format; everything else in the list goes. */
+/* amdgpu_dm_plane_format_mod_supported: cursors are linear; DCC needs a 32-bpp
+ * format covered by slate_dm_format_info; everything else in the GFX 11 list goes. */
 static bool slate_dm_format_mod_supported(struct drm_plane *plane, u32 format, u64 modifier)
 {
-    const struct drm_format_info *info = drm_format_info(format);
-
     if (modifier == DRM_FORMAT_MOD_LINEAR)
         return true;
 
-    if (plane->type == DRM_PLANE_TYPE_CURSOR || !IS_AMD_FMT_MOD(modifier))
+    if (plane->type == DRM_PLANE_TYPE_CURSOR || !IS_AMD_FMT_MOD(modifier) ||
+        AMD_FMT_MOD_GET(TILE_VERSION, modifier) != AMD_FMT_MOD_TILE_VER_GFX11)
         return false;
 
     if (AMD_FMT_MOD_GET(DCC, modifier))
-        return info && info->num_planes == 1 && info->cpp[0] == 4;
+        return slate_dm_format_info(format, modifier) != NULL;
 
     return true;
 }
@@ -212,7 +284,8 @@ static int slate_dm_fill_tiling_attrs(struct slate_dm *dm, const struct drm_fram
 
     tiling->gfxversion = DcGfxVersion9;
     tiling->gfx9.num_pipes = dm->setup.tiling.num_pipes;
-    tiling->gfx9.pipe_interleave = dm->setup.tiling.pipe_interleave;
+    tiling->gfx9.pipe_interleave = dm->setup.tiling.pipe_interleave >= 256 ?
+                                   ilog2(dm->setup.tiling.pipe_interleave) - 8 : 0;
     tiling->gfx9.num_shader_engines = dm->setup.tiling.num_se;
     tiling->gfx9.max_compressed_frags = dm->setup.tiling.max_compress_frags;
     tiling->gfx9.num_rb_per_se = dm->setup.tiling.num_rb_per_se;
@@ -226,19 +299,25 @@ static int slate_dm_fill_tiling_attrs(struct slate_dm *dm, const struct drm_fram
         return -EINVAL;
 
     {
-        unsigned int pipe_xor_bits = AMD_FMT_MOD_GET(PIPE_XOR_BITS, modifier);
-        unsigned int pipes_log2 = min(5u, pipe_xor_bits);
+        unsigned int swizzle = AMD_FMT_MOD_GET(TILE, modifier);
 
-        tiling->gfx9.num_pipes = 1u << pipes_log2;
-        tiling->gfx9.num_shader_engines = 1u << (pipe_xor_bits - pipes_log2);
-        tiling->gfx9.num_pkrs = 1u << AMD_FMT_MOD_GET(PACKERS, modifier);
-        tiling->gfx9.swizzle = AMD_FMT_MOD_GET(TILE, modifier);
+        tiling->gfx9.swizzle = swizzle;
+        if (swizzle >= AMD_FMT_MOD_TILE_GFX9_4K_D_X) {
+            unsigned int pipe_xor_bits = AMD_FMT_MOD_GET(PIPE_XOR_BITS, modifier);
+            unsigned int pipes_log2 = min(5u, pipe_xor_bits);
+
+            tiling->gfx9.num_pipes = 1u << pipes_log2;
+            tiling->gfx9.num_shader_engines = 1u << (pipe_xor_bits - pipes_log2);
+            tiling->gfx9.num_pkrs = 1u << AMD_FMT_MOD_GET(PACKERS, modifier);
+        }
     }
 
     if (AMD_FMT_MOD_GET(DCC, modifier)) {
         bool ind_64b = AMD_FMT_MOD_GET(DCC_INDEPENDENT_64B, modifier);
         bool ind_128b = AMD_FMT_MOD_GET(DCC_INDEPENDENT_128B, modifier);
 
+        tiling->gfx9.pipe_aligned = !AMD_FMT_MOD_GET(DCC_RETILE, modifier) &&
+                                    AMD_FMT_MOD_GET(DCC_PIPE_ALIGN, modifier);
         dcc->enable = 1;
         dcc->meta_pitch = fb->pitches[1];
         dcc->independent_64b_blks = ind_64b;
@@ -273,6 +352,44 @@ void slate_dm_fill_plane_addr(const struct drm_framebuffer *fb, u64 fb_addr, str
     }
 }
 
+/* amdgpu_dm_plane_validate_dcc: verify DCN's DCC surface capabilities before programming. */
+static int slate_dm_validate_dcc(struct slate_dm *dm, enum surface_pixel_format format,
+                                 enum dc_rotation_angle rotation,
+                                 const struct dc_tiling_info *tiling,
+                                 const struct dc_plane_dcc_param *dcc,
+                                 const struct plane_size *plane_size)
+{
+    struct dc_dcc_surface_param input = { 0 };
+    struct dc_surface_dcc_cap cap = { 0 };
+
+    if (!dcc->enable)
+        return 0;
+
+    if (format >= SURFACE_PIXEL_FORMAT_VIDEO_BEGIN)
+        return -EINVAL;
+
+    if (!dm->dc || !dm->dc->cap_funcs.get_dcc_compression_cap)
+        return -EINVAL;
+
+    input.format = format;
+    input.surface_size.width = plane_size->surface_size.width;
+    input.surface_size.height = plane_size->surface_size.height;
+    input.swizzle_mode = tiling->gfx9.swizzle;
+    input.scan = (rotation == ROTATION_ANGLE_0 || rotation == ROTATION_ANGLE_180) ?
+                 SCAN_DIRECTION_HORIZONTAL : SCAN_DIRECTION_VERTICAL;
+
+    if (!dm->dc->cap_funcs.get_dcc_compression_cap(dm->dc, &input, &cap))
+        return -EINVAL;
+
+    if (!cap.capable)
+        return -EINVAL;
+
+    if (!dcc->independent_64b_blks && cap.grph.rgb.independent_64b_blks)
+        return -EINVAL;
+
+    return 0;
+}
+
 /* Populate surface update structs without mutating a live shared dc_plane_state. */
 int slate_dm_fill_plane_info(struct slate_dm *dm, const struct slate_dm_plane_state *state,
                              const struct slate_dm_crtc_state *crtc, struct dc_plane_info *info,
@@ -301,6 +418,10 @@ int slate_dm_fill_plane_info(struct slate_dm *dm, const struct slate_dm_plane_st
     info->plane_size.surface_pitch = fb->pitches[0] / fb->format->cpp[0];
 
     error = slate_dm_fill_tiling_attrs(dm, fb, &info->tiling_info, &info->dcc);
+    if (error)
+        return error;
+
+    error = slate_dm_validate_dcc(dm, info->format, info->rotation, &info->tiling_info, &info->dcc, &info->plane_size);
     if (error)
         return error;
 
@@ -665,7 +786,7 @@ void slate_dm_cursor_update(struct slate_dm *dm, struct drm_plane *plane, struct
     lockdep_assert_held(&dm->dc_lock);
 
     if (visible) {
-        u64 address = to_slate_plane_state(state)->address;
+        u64 address = to_slate_plane_state(state)->address + state->fb->offsets[0];
 
         attributes.address.high_part = upper_32_bits(address);
         attributes.address.low_part = lower_32_bits(address);

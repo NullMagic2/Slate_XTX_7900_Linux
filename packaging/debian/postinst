@@ -46,7 +46,7 @@ if [ -d /run/systemd/system ]; then
     fi
 fi
 if [ "$built_running" = 1 ] && [ -d /run/systemd/system ] &&
-   [ -x /etc/grub.d/10_linux ] && [ -x /etc/grub.d/09_slate_xtx ] &&
+   [ -x /etc/grub.d/10_linux ] && [ -x /etc/grub.d/11_slate_xtx ] &&
    [ -f /boot/grub/grub.cfg ] && [ -f "/boot/initrd.img-$running" ] &&
    command -v update-grub >/dev/null && command -v update-initramfs >/dev/null &&
    target=$(/usr/lib/slate-xtx-7900/detect); then
@@ -62,7 +62,7 @@ if [ "$built_running" = 1 ] && [ -d /run/systemd/system ] &&
             mv --backup=numbered "$rule" "$rule.disabled"
             echo "Disabled the project's GNOME test rule. Backup at $rule.disabled"
         fi
-        echo 'Reboot with the monitor connected to the XTX. Select the standard Linux entry for amdgpu.'
+        echo 'The standard Linux entry stays first. Reboot into Linux — Slate XTX 7900 only to test Slate.'
         echo 'The Slate boot is experimental. Save your work before restarting.'
         exit 0
     fi

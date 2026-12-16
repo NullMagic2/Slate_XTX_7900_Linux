@@ -105,7 +105,7 @@ static void slate_dm_job_run(struct work_struct *work)
         job->status = 0;
         break;
     case SLATE_XTX_DISPLAY_OP_HW_INIT:
-        job->status = slate_dm_hw_init(dm);
+        job->status = slate_dm_hw_init(dm, (u32)job->argument);
         break;
     case SLATE_XTX_DISPLAY_OP_HW_FINI:
         slate_dm_hw_fini(dm);

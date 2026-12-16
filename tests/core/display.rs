@@ -281,6 +281,30 @@ fn dp01_lifecycle_creates_dc_inside_a_reserved_pool() {
     assert_eq!(setup.tiling.num_pipes, 32);
     assert_eq!(setup.tiling.num_pkrs, 8);
     assert_ne!(setup.dmcub_firmware, 0, "the DMCUB image is handed over by handle");
+    assert_eq!(context.steps, vec![(DisplayOp::HwInit, GB_ADDR_CONFIG as u64)]);
+}
+
+#[test]
+fn dp01_gb_addr_config_refreshes_on_hw_init_and_defaults_when_zero() {
+    let _counter = DC_COUNTER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut context = FakeDisplay::new();
+    let reg = resolve(&context.map, gc::GB_ADDR_CONFIG, 0).unwrap();
+
+    // Zero during sw_init (before PSP/GFX RLC autoload) falls back to Navi 31 default.
+    context.regs.insert(reg, 0);
+    let mut display = prepared();
+    display.early_init(&mut context).unwrap();
+    display.sw_init(&mut context).unwrap();
+    let setup = context.created.unwrap();
+    assert_eq!(setup.tiling, TilingFacts::decode(gc::GB_ADDR_CONFIG_DEFAULT));
+    assert_eq!(setup.tiling.num_pipes, 32);
+    assert_eq!(setup.tiling.num_pkrs, 32);
+    assert_eq!(setup.tiling.pipe_interleave, 256);
+
+    // After GFX hw_init populates GB_ADDR_CONFIG, Display::hw_init forwards the live value to DM.
+    context.regs.insert(reg, 0x0000_0545);
+    display.hw_init(&mut context).unwrap();
+    assert_eq!(context.steps, vec![(DisplayOp::HwInit, 0x0000_0545)]);
 }
 
 #[test]

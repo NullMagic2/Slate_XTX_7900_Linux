@@ -156,6 +156,12 @@ pub struct TilingFacts {
 impl TilingFacts {
     /// gfx_v11_0_gpu_early_init's decoding of GB_ADDR_CONFIG.
     pub fn decode(gb_addr_config: u32) -> TilingFacts {
+        let gb_addr_config = if gb_addr_config == 0 {
+            gc::GB_ADDR_CONFIG_DEFAULT
+        } else {
+            gb_addr_config
+        };
+
         TilingFacts {
             num_pipes: 1 << gb_addr_config::NUM_PIPES.get(gb_addr_config),
             num_pkrs: 1 << gb_addr_config::NUM_PKRS.get(gb_addr_config),
@@ -468,8 +474,13 @@ impl<C: DisplayContext> IpBlock<C> for Display {
     }
 
     /// dm_hw_init: amdgpu_dm_init's DC create, DMUB start and hardware init.
+    /// Refresh GB_ADDR_CONFIG now that PSP and GFX hw_init (RLC autoload) have run.
     fn hw_init(&mut self, context: &mut C) -> Result<()> {
-        self.op(context, DisplayOp::HwInit, 0)?;
+        let gb_addr_config = match context.read(gc::GB_ADDR_CONFIG)? {
+            0 => gc::GB_ADDR_CONFIG_DEFAULT,
+            value => value,
+        };
+        self.op(context, DisplayOp::HwInit, gb_addr_config as u64)?;
         self.phase = DisplayPhase::Running;
 
         Ok(())

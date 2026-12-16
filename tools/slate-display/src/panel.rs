@@ -564,6 +564,7 @@ fn app_page_capacity(height: i32, row_height: i32) -> usize {
 }
 
 struct AppsWidgets {
+    cpu_lbl: Label,
     filter_btns: Vec<ToggleButton>,
     search_entry: Entry,
     list_box: WidgetBox,
@@ -1089,6 +1090,22 @@ impl Controller {
             if w.search_entry.get_text().as_deref() != Ok(current_text.as_str()) {
                 let _ = w.search_entry.set_text(&current_text);
             }
+            let core_count = app.memory.core_count();
+            let thread_count = app.memory.thread_count();
+            let cpu_text = if core_count == 0 {
+                String::new()
+            } else if thread_count > core_count {
+                app.ui
+                    .tr("{} CPU cores detected ({} threads)")
+                    .replacen("{}", &core_count.to_string(), 1)
+                    .replacen("{}", &thread_count.to_string(), 1)
+            } else {
+                app.ui
+                    .tr("{} CPU cores detected")
+                    .replacen("{}", &core_count.to_string(), 1)
+            };
+            let _ = w.cpu_lbl.set_text(&cpu_text);
+            let _ = w.cpu_lbl.widget().set_visible(!cpu_text.is_empty());
             let (st, is_warn) = status_text(&app);
             let _ = w.status_lbl.set_text(&st);
             set_class(w.status_lbl.widget(), "warning", is_warn);
@@ -1117,6 +1134,7 @@ impl Controller {
                         let id = memory::field(item, "id").to_string();
                         let gpu_id = memory::field(item, "gpu");
                         let power_id = memory::field(item, "power");
+                        let cores = memory::cores_of(item);
                         let running = item["running"] == true;
                         let mut parts = Vec::new();
                         if !gpu_id.is_empty() {
@@ -1140,6 +1158,10 @@ impl Controller {
                                 .unwrap_or_else(|| power_id.to_string());
                             parts.push(plabel);
                         }
+                        if !cores.is_empty() {
+                            let prefix = if cores.len() == 1 { t("Core") } else { t("Cores") };
+                            parts.push(format!("{prefix} {}", memory::format_cores(&cores)));
+                        }
                         let badge = if parts.is_empty() {
                             if running {
                                 t("Running").to_string()
@@ -1149,7 +1171,8 @@ impl Controller {
                         } else {
                             parts.join("  ·  ")
                         };
-                        let has_assignment = !gpu_id.is_empty() || !power_id.is_empty();
+                        let has_assignment =
+                            !gpu_id.is_empty() || !power_id.is_empty() || !cores.is_empty();
                         (name, id, badge, has_assignment)
                     })
                     .collect()
@@ -2064,9 +2087,15 @@ fn build_apps_view(ctrl: &Rc<Controller>) -> (WidgetBox, AppsWidgets) {
     let (outer, card) = page_shell();
 
     let head = hbox(10);
+    let head_left = vbox(2);
+    set_hexpand(&head_left.widget(), true);
     let title = label(t("Application GPU assignments"), Some("title"), 0.0);
+    let cpu_lbl = label("", Some("muted"), 0.0);
+    let _ = head_left.add(OwnedWidget::new(title));
+    let _ = head_left.add(OwnedWidget::new(cpu_lbl.clone()));
     let from_file_btn = Button::new_with_label(t("From file…"));
-    let _ = head.pack_start(OwnedWidget::new(title), true, true, 0);
+    set_align(from_file_btn.widget(), WidgetAlignment::End, WidgetAlignment::Center);
+    let _ = head.pack_start(OwnedWidget::new(head_left), true, true, 0);
     let _ = head.pack_end(OwnedWidget::new(from_file_btn.clone()), false, false, 0);
     let _ = card.add(OwnedWidget::new(head));
 
@@ -2154,6 +2183,7 @@ fn build_apps_view(ctrl: &Rc<Controller>) -> (WidgetBox, AppsWidgets) {
     }
 
     let widgets = AppsWidgets {
+        cpu_lbl,
         filter_btns,
         search_entry,
         list_box,
@@ -2170,7 +2200,25 @@ fn build_apps_view(ctrl: &Rc<Controller>) -> (WidgetBox, AppsWidgets) {
 
 fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
     let (outer, card) = page_shell();
-    let (app_name, app_id, current_gpu, current_power, gpu_rows, title_gpu, title_pwr, note_txt, is_warn) = {
+    let (
+        app_name,
+        app_id,
+        current_gpu,
+        current_power,
+        current_cores,
+        core_count,
+        thread_count,
+        max_cores,
+        gpu_rows,
+        title_gpu,
+        title_pwr,
+        title_cpu,
+        auto_lbl,
+        core_lbl,
+        cpu_summary,
+        note_txt,
+        is_warn,
+    ) = {
         let app = ctrl.app.borrow();
         let t = |s: &'static str| app.ui.tr(s);
         let item = &app.memory.list["apps"][app_index];
@@ -2178,6 +2226,26 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
         let id = memory::field(item, "id").to_string();
         let cur_gpu = app.memory.draft_gpu.clone();
         let cur_pwr = app.memory.draft_power.clone();
+        let cur_cores = app.memory.draft_cores.clone();
+        let total_cores = app.memory.core_count();
+        let total_threads = app.memory.thread_count();
+        let max_sel = app.memory.max_dedicated_cores();
+        let summary = if total_cores <= 1 {
+            t("At least two CPU cores are required.").to_string()
+        } else if cur_cores.is_empty() {
+            if total_threads > total_cores {
+                t("{} CPU cores detected ({} threads)")
+                    .replacen("{}", &total_cores.to_string(), 1)
+                    .replacen("{}", &total_threads.to_string(), 1)
+            } else {
+                t("{} CPU cores detected").replacen("{}", &total_cores.to_string(), 1)
+            }
+        } else {
+            t("{} / {} cores selected (max {})")
+                .replacen("{}", &cur_cores.len().to_string(), 1)
+                .replacen("{}", &total_cores.to_string(), 1)
+                .replacen("{}", &max_sel.to_string(), 1)
+        };
         let rows: Vec<(String, String, String)> = app
             .memory
             .rows(Dialog::Gpus(app_index))
@@ -2212,20 +2280,32 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
             id,
             cur_gpu,
             cur_pwr,
+            cur_cores,
+            total_cores,
+            total_threads,
+            max_sel,
             rows,
             t("Graphics processor").to_string(),
             t("Power profile").to_string(),
+            t("Dedicated CPU cores").to_string(),
+            t("Automatic").to_string(),
+            t("Core").to_string(),
+            summary,
             st,
             warn,
         )
     };
+    let _ = thread_count;
 
     let title = label(&short(&app_name, 46), Some("title"), 0.0);
     let sub = label(&short(&app_id, 64), Some("muted"), 0.0);
     let _ = card.add(OwnedWidget::new(title));
     let _ = card.add(OwnedWidget::new(sub));
 
-    let _ = card.add(OwnedWidget::new(label(&title_gpu, Some("section"), 0.0)));
+    let body = vbox(10);
+    set_hexpand(&body.widget(), true);
+
+    let _ = body.add(OwnedWidget::new(label(&title_gpu, Some("section"), 0.0)));
     let choices = vbox(6);
     for (i, (gid, gname, gdet)) in gpu_rows.into_iter().enumerate() {
         let active = current_gpu == gid || (current_gpu == "?" && gid.is_empty());
@@ -2249,15 +2329,12 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
             c.app.borrow_mut().activate(Action::Choose(i));
             c.sync_all();
         });
-        let _ = choices.pack_start(OwnedWidget::new(btn), true, true, 0);
+        let _ = choices.pack_start(OwnedWidget::new(btn), false, false, 0);
     }
-    let choices_view = content_view(96, ScrolledWindowPolicy::Automatic);
-    let _ = choices_view.set_overlay_scrolling(false);
-    let _ = choices_view.set_child(Some(OwnedWidget::new(choices)));
-    let _ = card.pack_start(OwnedWidget::new(choices_view), true, true, 0);
+    let _ = body.add(OwnedWidget::new(choices));
 
-    let _ = card.add(OwnedWidget::new(Separator::new(BoxOrientation::Horizontal)));
-    let _ = card.add(OwnedWidget::new(label(&title_pwr, Some("section"), 0.0)));
+    let _ = body.add(OwnedWidget::new(Separator::new(BoxOrientation::Horizontal)));
+    let _ = body.add(OwnedWidget::new(label(&title_pwr, Some("section"), 0.0)));
 
     let pwr_row = hbox(8);
     for (i, (pid, plabel)) in APP_POWER_PLANS.iter().enumerate() {
@@ -2273,7 +2350,65 @@ fn build_gpus_view(ctrl: &Rc<Controller>, app_index: usize) -> WidgetBox {
         });
         let _ = pwr_row.pack_start(OwnedWidget::new(btn), true, true, 0);
     }
-    let _ = card.add(OwnedWidget::new(pwr_row));
+    let _ = body.add(OwnedWidget::new(pwr_row));
+
+    let _ = body.add(OwnedWidget::new(Separator::new(BoxOrientation::Horizontal)));
+    let cpu_head = hbox(8);
+    let _ = cpu_head.add(OwnedWidget::new(label(&title_cpu, Some("section"), 0.0)));
+    if core_count > 1 {
+        let auto_btn = Button::new_with_label(&auto_lbl);
+        add_class(auto_btn.widget(), "pill");
+        set_class(auto_btn.widget(), "selected", current_cores.is_empty());
+        let c = Rc::clone(ctrl);
+        let _ = auto_btn.connect_clicked(move |_| {
+            c.app.borrow_mut().activate(Action::ClearCores);
+            c.sync_all();
+        });
+        let _ = cpu_head.add(OwnedWidget::new(auto_btn));
+    }
+    let cpu_sum_lbl = ellipsized_label(
+        &cpu_summary,
+        Some(if current_cores.is_empty() { "muted" } else { "value" }),
+        1.0,
+    );
+    set_hexpand(cpu_sum_lbl.widget(), true);
+    let _ = cpu_head.pack_end(OwnedWidget::new(cpu_sum_lbl), true, true, 0);
+    let _ = body.add(OwnedWidget::new(cpu_head));
+
+    if core_count > 1 {
+        let cols = 8usize;
+        let grid = vbox(6);
+        let at_limit = current_cores.len() >= max_cores;
+        for chunk_start in (0..core_count).step_by(cols) {
+            let chunk_end = (chunk_start + cols).min(core_count);
+            let row = hbox(6);
+            for core in chunk_start..chunk_end {
+                let text = if core_count <= 16 {
+                    format!("{core_lbl} {core}")
+                } else {
+                    core.to_string()
+                };
+                let btn = Button::new_with_label(&text);
+                add_class(btn.widget(), "pill");
+                let selected = current_cores.contains(&core);
+                set_class(btn.widget(), "selected", selected);
+                let _ = btn.widget().set_sensitive(selected || !at_limit);
+                let c = Rc::clone(ctrl);
+                let _ = btn.connect_clicked(move |_| {
+                    c.app.borrow_mut().activate(Action::AppCore(core));
+                    c.sync_all();
+                });
+                let _ = row.pack_start(OwnedWidget::new(btn), true, true, 0);
+            }
+            let _ = grid.add(OwnedWidget::new(row));
+        }
+        let _ = body.add(OwnedWidget::new(grid));
+    }
+
+    let body_view = content_view(120, ScrolledWindowPolicy::Automatic);
+    let _ = body_view.set_overlay_scrolling(false);
+    let _ = body_view.set_child(Some(OwnedWidget::new(body)));
+    let _ = card.pack_start(OwnedWidget::new(body_view), true, true, 0);
 
     let footer = hbox(10);
     let st_lbl = ellipsized_label(&note_txt, Some(if is_warn { "warning" } else { "note" }), 0.0);

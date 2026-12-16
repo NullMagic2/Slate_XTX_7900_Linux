@@ -214,6 +214,74 @@ class TestRouting(unittest.TestCase):
         with self.assertRaises(ValueError):
             routing.request(req)
 
+    def test_cpu_core_dedication_and_limits(self):
+        fake_cores = [
+            dict(id=0, cpus=[0, 4]),
+            dict(id=1, cpus=[1, 5]),
+            dict(id=2, cpus=[2, 6]),
+            dict(id=3, cpus=[3, 7]),
+        ]
+        with patch.object(routing, "cpu_cores", return_value=fake_cores):
+            listed = routing.request(dict(op="apps"))
+            self.assertEqual(listed["cores"], fake_cores)
+
+            # Cores-only assignment (more than 1 core, fewer than all).
+            res = routing.request(dict(op="route", app=APP, gpu="", power="", cores=[2, 0]))["apps"][0]
+            self.assertEqual((res["gpu"], res["power"], res["cores"]), ("", "", [0, 2]))
+            text = self.local.read_text()
+            self.assertIn("/usr/bin/slate-xtx-ctl run --cpus 0,2,4,6 -- /usr/bin/true", text)
+            saved = json.loads((self.root / "config/slate-display/gpu-assignments.json").read_text())
+            self.assertEqual(saved["app_cores"], {APP: [0, 2]})
+            self.assertEqual(saved["executable_cpus"][Path("/usr/bin/true").resolve().name], "0,2,4,6")
+
+            # Combined GPU + Power + 3 cores (max allowed on 4-core CPU).
+            res = routing.request(dict(op="route", app=APP, gpu=self.targets[0]["id"],
+                                       power="gaming", cores=[0, 1, 3]))["apps"][0]
+            self.assertEqual((res["gpu"], res["power"], res["cores"]),
+                             (self.targets[0]["id"], "gaming", [0, 1, 3]))
+            text = self.local.read_text()
+            self.assertIn("DRI_PRIME=pci-0000_03_00_0", text)
+            self.assertIn("/usr/bin/slate-xtx-ctl run --power gaming --cpus 0,1,3,4,5,7 -- /usr/bin/true", text)
+
+            # Flatpak with dedicated CPU cores wraps flatpak run with slate-xtx-ctl --cpus.
+            fp = routing.override(DATA.replace(b"/usr/bin/true", b"/usr/bin/flatpak run app.name"),
+                                  self.targets[0], False, "", [1, 2], fake_cores)
+            self.assertIn(b"/usr/bin/slate-xtx-ctl run --cpus 1,2,5,6 -- /usr/bin/flatpak run --env=DRI_PRIME=pci-0000_03_00_0 app.name", fp)
+
+            # Selecting all cores is rejected.
+            with self.assertRaises(ValueError):
+                routing.request(dict(op="route", app=APP, gpu="", power="", cores=[0, 1, 2, 3]))
+
+            # Out-of-range core is rejected.
+            with self.assertRaises(ValueError):
+                routing.request(dict(op="route", app=APP, gpu="", power="", cores=[4]))
+
+            # Clearing all settings removes the local override file.
+            res = routing.request(dict(op="route", app=APP, gpu="", power="", cores=[]))["apps"][0]
+            self.assertEqual((res["gpu"], res["power"], res["cores"]), ("", "", []))
+            self.assertFalse(self.local.exists())
+
+        # Single-core CPU cannot dedicate any core (never all of them).
+        with patch.object(routing, "cpu_cores", return_value=[dict(id=0, cpus=[0])]):
+            with self.assertRaises(ValueError):
+                routing.request(dict(op="route", app=APP, gpu="", power="", cores=[0]))
+
+    def test_cpu_core_topology_detection(self):
+        sys_cpu = self.root / "sys_cpu"
+        sys_cpu.mkdir()
+        (sys_cpu / "online").write_text("0-7\n")
+        for cpu in range(8):
+            topo = sys_cpu / f"cpu{cpu}" / "topology"
+            topo.mkdir(parents=True)
+            (topo / "physical_package_id").write_text("0\n")
+            (topo / "core_id").write_text(f"{cpu % 4}\n")
+        self.assertEqual(routing.cpu_cores(sys_cpu), [
+            dict(id=0, cpus=[0, 4]),
+            dict(id=1, cpus=[1, 5]),
+            dict(id=2, cpus=[2, 6]),
+            dict(id=3, cpus=[3, 7]),
+        ])
+
 
 class TestGPUs(unittest.TestCase):
     def test_multiple_discrete_devices(self):

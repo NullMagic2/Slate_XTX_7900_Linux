@@ -75,6 +75,7 @@ struct slate_dm_crtc {
     /* Protected by drm->event_lock: the event of a flip DC accepted, sent on its IRQ. */
     struct drm_pending_vblank_event *event;
     bool flip_pending;
+    u32 last_flip_vblank;
     /* DRM may already hold event_lock when it reads the frame counter.
      * Protect the programmed stream and its FreeSync state separately. */
     spinlock_t stream_lock;
@@ -245,7 +246,7 @@ static inline struct slate_dm *slate_dm_from_ctx(const struct dc_context *ctx)
 #define to_slate_atomic_state(state) container_of(state, struct slate_dm_atomic_state, base)
 
 /* dm_kms.c: lifecycle steps, the KMS objects and atomic modesetting. */
-int slate_dm_hw_init(struct slate_dm *dm);
+int slate_dm_hw_init(struct slate_dm *dm, u32 gb_addr_config);
 void slate_dm_hw_fini(struct slate_dm *dm);
 int slate_dm_suspend(struct slate_dm *dm, u64 *saved);
 int slate_dm_resume(struct slate_dm *dm, u64 saved);
@@ -299,7 +300,8 @@ struct dc_stream_state *slate_dm_create_stream(struct slate_dm_connector *connec
 void slate_dm_connector_detect_all(struct slate_dm *dm);
 
 /* dm_plane.c: primary and cursor planes. */
-u64 slate_dm_legacy_modifier(const struct slate_dm *dm, u64 tiling);
+const struct drm_format_info *slate_dm_format_info(u32 format, u64 modifier);
+u64 slate_dm_legacy_modifier(const struct slate_dm *dm, u64 tiling, bool retile);
 struct drm_plane *slate_dm_plane_create(struct slate_dm *dm, enum drm_plane_type type, u32 possible_crtcs);
 void slate_dm_fill_plane_addr(const struct drm_framebuffer *fb, u64 fb_addr, struct dc_plane_address *addr);
 int slate_dm_fill_plane_info(struct slate_dm *dm, const struct slate_dm_plane_state *state,

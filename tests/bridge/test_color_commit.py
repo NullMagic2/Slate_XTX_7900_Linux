@@ -14,7 +14,7 @@ assert "slate_dm_color_init();" in kms_c
 color_body = color_c[color_c.index("#define SLATE_DM_LUT_ENTRIES"):]
 plane_body = plane_c[plane_c.index("static int slate_dm_fill_tiling_attrs("):plane_c.index("struct slate_dm_plane {")]
 scratch_body = kms_c[kms_c.index("struct slate_dm_surface {"):kms_c.index("/* drm_device.dev_private")]
-kms_body = scratch_body + "\n" + kms_c[kms_c.index("static bool slate_dm_fill_surface("):kms_c.index("static bool slate_dm_cache_timing(")]
+kms_body = scratch_body + "\n" + kms_c[kms_c.index("static bool slate_dm_fill_surface("):kms_c.index("static bool slate_dm_crtc_has_plane_update(")]
 
 program = r"""
 #include <assert.h>
@@ -44,6 +44,7 @@ static void *test_kvzalloc(size_t sz) { scratch_allocs++; return calloc(1, sz); 
 #define lower_32_bits(v) ((u32)((u64)(v) & 0xffffffffULL))
 #define upper_32_bits(v) ((u32)((u64)(v) >> 32))
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define ilog2(x) (31 - __builtin_clz(x))
 #define ktime_get() 42000ULL
 #define ktime_to_us(t) (t)
 
@@ -55,7 +56,8 @@ static void *test_kvzalloc(size_t sz) { scratch_allocs++; return calloc(1, sz); 
 #define DRM_MODE_BLEND_PIXEL_NONE 2
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
-#define AMD_FMT_MOD_TILE_VER_GFX11 5
+#define AMD_FMT_MOD_TILE_VER_GFX11 4
+#define AMD_FMT_MOD_TILE_GFX9_4K_D_X 22
 #define IS_AMD_FMT_MOD(m) (((m) >> 56) == 0x02)
 #define AMD_FMT_MOD_TILE_VERSION_SHIFT 0
 #define AMD_FMT_MOD_TILE_VERSION_MASK 0xff
@@ -63,13 +65,17 @@ static void *test_kvzalloc(size_t sz) { scratch_allocs++; return calloc(1, sz); 
 #define AMD_FMT_MOD_TILE_MASK 0x1f
 #define AMD_FMT_MOD_DCC_SHIFT 13
 #define AMD_FMT_MOD_DCC_MASK 0x1
-#define AMD_FMT_MOD_DCC_INDEPENDENT_64B_SHIFT 17
+#define AMD_FMT_MOD_DCC_RETILE_SHIFT 14
+#define AMD_FMT_MOD_DCC_RETILE_MASK 0x1
+#define AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT 15
+#define AMD_FMT_MOD_DCC_PIPE_ALIGN_MASK 0x1
+#define AMD_FMT_MOD_DCC_INDEPENDENT_64B_SHIFT 16
 #define AMD_FMT_MOD_DCC_INDEPENDENT_64B_MASK 0x1
-#define AMD_FMT_MOD_DCC_INDEPENDENT_128B_SHIFT 18
+#define AMD_FMT_MOD_DCC_INDEPENDENT_128B_SHIFT 17
 #define AMD_FMT_MOD_DCC_INDEPENDENT_128B_MASK 0x1
-#define AMD_FMT_MOD_PIPE_XOR_BITS_SHIFT 22
+#define AMD_FMT_MOD_PIPE_XOR_BITS_SHIFT 21
 #define AMD_FMT_MOD_PIPE_XOR_BITS_MASK 0x7
-#define AMD_FMT_MOD_PACKERS_SHIFT 31
+#define AMD_FMT_MOD_PACKERS_SHIFT 27
 #define AMD_FMT_MOD_PACKERS_MASK 0x7
 #define AMD_FMT_MOD_GET(field, value) \
     (((value) >> AMD_FMT_MOD_##field##_SHIFT) & AMD_FMT_MOD_##field##_MASK)
@@ -93,8 +99,12 @@ static u32 drm_color_lut_extract(u32 user_input, int bit_precision) {
 enum dc_transfer_func_type { TF_TYPE_PREDEFINED = 0, TF_TYPE_DISTRIBUTED_POINTS = 1, TF_TYPE_BYPASS = 2 };
 enum dc_transfer_func_predefined { TRANSFER_FUNCTION_SRGB = 0, TRANSFER_FUNCTION_LINEAR = 1 };
 enum dc_gamma_type { GAMMA_RGB_256 = 0, GAMMA_CUSTOM = 1 };
-enum surface_pixel_format { SURFACE_PIXEL_FORMAT_GRPH_ARGB8888 = 1 };
-enum dc_rotation_angle { ROTATION_ANGLE_0 = 0 };
+enum surface_pixel_format {
+    SURFACE_PIXEL_FORMAT_GRPH_ARGB8888 = 1,
+    SURFACE_PIXEL_FORMAT_VIDEO_BEGIN = 16,
+};
+enum dc_rotation_angle { ROTATION_ANGLE_0 = 0, ROTATION_ANGLE_180 = 2 };
+enum dc_scan_direction { SCAN_DIRECTION_HORIZONTAL = 1, SCAN_DIRECTION_VERTICAL = 2 };
 enum plane_stereo_format { PLANE_STEREO_FORMAT_NONE = 0 };
 enum dc_color_space { COLOR_SPACE_SRGB = 1 };
 enum dc_plane_addr_type { PLN_ADDR_TYPE_GRAPHICS = 0 };
@@ -138,8 +148,48 @@ struct dc_gamma {
 struct calculate_buffer { int buffer_index; };
 struct dc_color_caps { int dpp_dgam; };
 struct dc_caps { struct dc_color_caps color; };
-struct dc { struct dc_caps caps; };
+struct dc_dcc_surface_param {
+    struct { int width, height; } surface_size;
+    enum surface_pixel_format format;
+    u32 swizzle_mode;
+    enum dc_scan_direction scan;
+};
+struct dc_surface_dcc_cap {
+    struct { struct { bool independent_64b_blks; } rgb; } grph;
+    bool capable;
+};
+struct dc;
+struct dc_cap_funcs {
+    bool (*get_dcc_compression_cap)(const struct dc *dc, const struct dc_dcc_surface_param *in,
+                                    struct dc_surface_dcc_cap *out);
+};
+struct dc {
+    struct dc_caps caps;
+    struct dc_cap_funcs cap_funcs;
+    bool optimized_required;
+};
 struct dc_context { struct dc *dc; };
+static int dcc_cap_calls;
+static bool stub_dcc_capable = true;
+static bool stub_dcc_require_64b;
+static bool stub_get_dcc_cap(const struct dc *dc, const struct dc_dcc_surface_param *in,
+                             struct dc_surface_dcc_cap *out)
+{
+    (void)dc;
+    assert(in->surface_size.width > 0 && in->surface_size.height > 0);
+    assert(in->scan == SCAN_DIRECTION_HORIZONTAL);
+    dcc_cap_calls++;
+    out->capable = stub_dcc_capable;
+    out->grph.rgb.independent_64b_blks = stub_dcc_require_64b;
+    return true;
+}
+static int post_update_calls;
+static void dc_post_update_surfaces_to_stream(struct dc *dc)
+{
+    assert(dc->optimized_required);
+    dc->optimized_required = false;
+    post_update_calls++;
+}
 
 static int x_points_init_calls;
 static void setup_x_points_distribution(void) { x_points_init_calls++; }
@@ -183,7 +233,7 @@ struct dc_tiling_info {
     enum dc_gfx_version gfxversion;
     struct {
         u32 num_pipes, pipe_interleave, num_shader_engines, max_compressed_frags;
-        u32 num_rb_per_se, num_pkrs, shaderEnable, swizzle;
+        u32 num_rb_per_se, num_pkrs, shaderEnable, swizzle, pipe_aligned;
     } gfx9;
 };
 struct dc_plane_dcc_param {
@@ -203,7 +253,7 @@ struct dc_plane_info {
     u32 global_alpha_value, layer_index;
 };
 struct dc_scaling_info { struct rect src_rect, dst_rect, clip_rect; };
-struct dc_flip_addrs { struct dc_plane_address address; u64 flip_timestamp_in_us; };
+struct dc_flip_addrs { struct dc_plane_address address; u64 flip_timestamp_in_us; bool flip_immediate; };
 
 struct dc_plane_state {
     struct dc_context *ctx;
@@ -250,6 +300,7 @@ struct drm_framebuffer {
 struct drm_crtc_state {
     u32 plane_mask;
     bool color_mgmt_changed;
+    bool async_flip;
     struct drm_property_blob *degamma_lut;
     struct drm_property_blob *gamma_lut;
     struct drm_property_blob *ctm;
@@ -309,6 +360,7 @@ static void slate_dm_flip_done(struct slate_dm *dm, struct slate_dm_crtc *c) {
 }
 
 static int dc_updates_seen;
+static bool last_flip_immediate;
 static bool expect_live_unchanged_before_dc;
 static enum dc_transfer_func_type expected_old_out_type;
 static u32 expected_old_alpha;
@@ -354,6 +406,7 @@ static bool dc_update_planes_and_stream(struct dc *dc, struct dc_surface_update 
     for (int i = 0; i < surface_count; ++i) {
         struct dc_plane_state *plane = srf_updates[i].surface;
         assert(srf_updates[i].flip_addr != NULL);
+        last_flip_immediate = srf_updates[i].flip_addr->flip_immediate;
         plane->address = srf_updates[i].flip_addr->address;
         if (srf_updates[i].plane_info) {
             assert(srf_updates[i].plane_info != (const void *)plane);
@@ -381,7 +434,10 @@ int slate_dm_color_build_plane_tf(const struct slate_dm_crtc_state *crtc, struct
 
 int main(void)
 {
-    struct dc dc = { .caps = { .color = { .dpp_dgam = 1 } } };
+    struct dc dc = {
+        .caps = { .color = { .dpp_dgam = 1 } },
+        .cap_funcs = { .get_dcc_compression_cap = stub_get_dcc_cap },
+    };
     struct dc_context ctx = { .dc = &dc };
     struct slate_dm dm = { .dc = &dc };
     struct dc_stream_state live_stream = {
@@ -493,17 +549,28 @@ int main(void)
     assert(live_plane.global_alpha && live_plane.global_alpha_value == 0x80);
     assert(live_plane.per_pixel_alpha && !live_plane.pre_multiplied_alpha);
 
-    /* 3. Fast DCC page flip (full=false): updates data + DCC meta address without touching LUTs. */
+    /* 3. Fast DCC page flip (full=false): updates data + DCC meta address without touching LUTs,
+     *    propagates async_flip -> flip_immediate, and runs dc_post_update_surfaces_to_stream when needed. */
     expect_live_unchanged_before_dc = false;
     pstate.address = 0x200000000ULL;
     cstate.base.color_mgmt_changed = false;
+    cstate.base.async_flip = true;
+    dc.optimized_required = true;
     assert(slate_dm_commit_planes(&dm, &crtc, &cstate, false));
     assert(dc_updates_seen == 3);
+    assert(post_update_calls == 1);
+    assert(last_flip_immediate == true);
+    assert(dcc_cap_calls == 2);
     assert(x_points_init_calls == 1);
     assert(scratch_allocs == 0);
     assert(live_plane.address.grph.addr.high_part == 2u);
     assert(live_plane.address.grph.meta_addr.high_part == 2u);
     assert(live_plane.address.grph.meta_addr.low_part == 0x02000000u);
+
+    /* 4. DCN DCC capability validation rejects incompatible 128B-only DCC when 64B is required. */
+    stub_dcc_require_64b = true;
+    assert(!slate_dm_commit_planes(&dm, &crtc, &cstate, true));
+    stub_dcc_require_64b = false;
     return 0;
 }
 """

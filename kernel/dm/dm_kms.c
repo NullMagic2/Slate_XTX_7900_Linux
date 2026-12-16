@@ -15,10 +15,12 @@
  * lock being held across the reset (DP05); the frozen copy is owned by Rust.
  */
 
+#include <linux/delay.h>
 #include <linux/slab.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_damage_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_framebuffer_helper.h>
@@ -27,7 +29,9 @@
 #include <drm/drm_vblank.h>
 
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_modeset_helper.h>
 
+#include "../uapi/drm/amdgpu_drm.h"
 #include "dm.h"
 #include "inc/core_types.h"
 #include "inc/hw/timing_generator.h"
@@ -106,13 +110,28 @@ static int slate_dm_create_dc(struct slate_dm *dm)
     return 0;
 }
 
+/* Decode GFX 11 GB_ADDR_CONFIG after PSP/GFX hw_init (RLC autoload). */
+static void slate_dm_apply_gb_addr_config(struct slate_dm *dm, u32 gb_addr_config)
+{
+    if (!gb_addr_config)
+        return;
+
+    dm->setup.tiling.num_pipes = 1u << (gb_addr_config & 0x7u);
+    dm->setup.tiling.pipe_interleave = 1u << (8u + ((gb_addr_config >> 3) & 0x7u));
+    dm->setup.tiling.max_compress_frags = 1u << ((gb_addr_config >> 6) & 0x3u);
+    dm->setup.tiling.num_pkrs = 1u << ((gb_addr_config >> 8) & 0x7u);
+    dm->setup.tiling.num_se = 1u << ((gb_addr_config >> 19) & 0x3u);
+    dm->setup.tiling.num_rb_per_se = 1u << ((gb_addr_config >> 26) & 0x3u);
+}
+
 /* dm_hw_init: DC, then DMUB, then DCN's own init, then hotplug interrupts. Links are
  * detected once connectors exist (slate_dm_kms_init), as amdgpu_dm does. */
-int slate_dm_hw_init(struct slate_dm *dm)
+int slate_dm_hw_init(struct slate_dm *dm, u32 gb_addr_config)
 {
     int error;
 
     mutex_lock(&dm->dc_lock);
+    slate_dm_apply_gb_addr_config(dm, gb_addr_config);
 
     if (!dm->dc) {
         error = slate_dm_create_dc(dm);
@@ -144,7 +163,9 @@ int slate_dm_hw_init(struct slate_dm *dm)
 
     dm->hw_ready = true;
     slate_dm_hpd_init(dm);
-    pr_info("slate_xtx_7900: Display Core v%s initialized on DCN 3.2\n", DC_VER);
+    pr_info("slate_xtx_7900: Display Core v%s initialized on DCN 3.2 (GB_ADDR_CONFIG=%#x pipes=%u pkrs=%u interleave=%u)\n",
+            DC_VER, gb_addr_config, dm->setup.tiling.num_pipes, dm->setup.tiling.num_pkrs,
+            dm->setup.tiling.pipe_interleave);
 
 out:
     mutex_unlock(&dm->dc_lock);
@@ -693,7 +714,7 @@ static struct slate_dm_connector *slate_dm_crtc_connector(struct drm_atomic_stat
 /* A plane needs DC's global validation when anything but its address changes. */
 static bool slate_dm_plane_changed(const struct drm_plane_state *old, const struct drm_plane_state *new)
 {
-    if (!old->fb != !new->fb || old->crtc != new->crtc)
+    if (!old->fb != !new->fb || old->crtc != new->crtc || old->visible != new->visible)
         return true;
 
     if (!new->fb)
@@ -701,7 +722,8 @@ static bool slate_dm_plane_changed(const struct drm_plane_state *old, const stru
 
     return old->fb->format != new->fb->format || old->fb->modifier != new->fb->modifier ||
            old->fb->width != new->fb->width || old->fb->height != new->fb->height ||
-           old->fb->pitches[0] != new->fb->pitches[0] || old->src_x != new->src_x || old->src_y != new->src_y ||
+           old->fb->pitches[0] != new->fb->pitches[0] || old->fb->pitches[1] != new->fb->pitches[1] ||
+           old->src_x != new->src_x || old->src_y != new->src_y ||
            old->src_w != new->src_w || old->src_h != new->src_h || old->crtc_x != new->crtc_x ||
            old->crtc_y != new->crtc_y || old->crtc_w != new->crtc_w || old->crtc_h != new->crtc_h ||
            old->alpha != new->alpha || old->pixel_blend_mode != new->pixel_blend_mode ||
@@ -1060,6 +1082,7 @@ static bool slate_dm_fill_surface(struct slate_dm *dm, struct drm_plane_state *b
     memset(&surface->update, 0, sizeof(surface->update));
     memset(&surface->flip, 0, sizeof(surface->flip));
     slate_dm_fill_plane_addr(base->fb, plane_state->address, &surface->flip.address);
+    surface->flip.flip_immediate = crtc_state->base.async_flip;
     surface->flip.flip_timestamp_in_us = ktime_to_us(ktime_get());
     surface->update.surface = plane;
     surface->update.flip_addr = &surface->flip;
@@ -1127,6 +1150,9 @@ static bool slate_dm_commit_planes(struct slate_dm *dm, struct drm_crtc *crtc, s
     for (index = 0; index < count; index++)
         scratch->updates[index] = scratch->surfaces[index].update;
 
+    if (dm->dc->optimized_required)
+        dc_post_update_surfaces_to_stream(dm->dc);
+
     armed = slate_dm_arm_flip(dm, crtc, &crtc_state->base);
     applied = dc_update_planes_and_stream(dm->dc, scratch->updates, count, crtc_state->stream, stream_update);
     if (!applied && armed)
@@ -1136,6 +1162,38 @@ out:
     if (owned)
         kvfree(scratch);
     return applied;
+}
+
+static bool slate_dm_crtc_has_plane_update(struct drm_atomic_state *state, struct drm_crtc *crtc)
+{
+    struct drm_plane_state *old_plane, *new_plane;
+    struct drm_plane *plane;
+    int index;
+
+    for_each_oldnew_plane_in_state(state, plane, old_plane, new_plane, index) {
+        if (plane->type != DRM_PLANE_TYPE_CURSOR && (new_plane->crtc == crtc || old_plane->crtc == crtc))
+            return true;
+    }
+
+    return false;
+}
+
+/* Match amdgpu_dm_commit_planes' in-vblank flip guard so a second sync flip
+ * cannot double-latch in the same vblank as the previous flip completion. */
+static void slate_dm_wait_out_of_vblank(struct drm_crtc *crtc, const struct drm_crtc_state *new_base)
+{
+    struct slate_dm_crtc *display = to_slate_crtc(crtc);
+    int vpos, hpos, tries;
+
+    for (tries = 0; tries < 5; tries++) {
+        if (!slate_dm_crtc_scanout_position(crtc, false, &vpos, &hpos, NULL, NULL, &new_base->adjusted_mode))
+            return;
+        if (vpos >= 0 && vpos < new_base->adjusted_mode.crtc_vdisplay)
+            return;
+        if (drm_crtc_vblank_count(crtc) != READ_ONCE(display->last_flip_vblank))
+            return;
+        usleep_range(1000, 1100);
+    }
 }
 
 static bool slate_dm_cache_timing(struct slate_dm *dm, struct drm_crtc *crtc,
@@ -1175,6 +1233,15 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     drm_atomic_helper_update_legacy_modeset_state(drm, state);
 
     slate_dm_mst_wait_for_dependencies(state);
+
+    if (!dm_state->context) {
+        for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
+            if (new_base->active && !drm_atomic_crtc_needs_modeset(new_base) && !new_base->async_flip &&
+                new_base->event && slate_dm_crtc_has_plane_update(state, crtc))
+                slate_dm_wait_out_of_vblank(crtc, new_base);
+        }
+    }
+
     slate_dm_lock_commit(dm);
 
     for_each_oldnew_crtc_in_state(state, crtc, old_base, new_base, index) {
@@ -1213,6 +1280,7 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
             struct dc_stream_state *stream = crtc_state->stream;
             struct slate_dm_crtc *display = to_slate_crtc(crtc);
             bool modeset = drm_atomic_crtc_needs_modeset(new_base);
+            bool plane_commit;
 
             if (!committed || !new_base->active || !stream)
                 continue;
@@ -1223,8 +1291,12 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
                 continue;
             }
 
-            /* Plane and colour changes without modeset commit seamlessly via dc_update_planes_and_stream. */
-            if (!slate_dm_commit_planes(dm, crtc, crtc_state, dm_state->context || new_base->color_mgmt_changed)) {
+            /* Skip primary/overlay programming on cursor-only commits so moving the
+             * cursor never writes primary surface registers or arms spurious PFLIP IRQs. */
+            plane_commit = modeset || dm_state->context || new_base->color_mgmt_changed ||
+                           slate_dm_crtc_has_plane_update(state, crtc);
+            if (plane_commit &&
+                !slate_dm_commit_planes(dm, crtc, crtc_state, dm_state->context || new_base->color_mgmt_changed)) {
                 dev_err_ratelimited(drm->dev, "CRTC %u: framebuffer update failed\n", crtc->base.id);
                 failed |= BIT(index);
                 continue;
@@ -1272,49 +1344,189 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     drm_atomic_helper_cleanup_planes(drm, state);
 }
 
-/* Resolve implicit tiling before DRM registers the framebuffer. This keeps
- * GETFB2, DC programming and the atomic layout-change check in agreement. */
+static const struct drm_framebuffer_funcs slate_dm_fb_funcs = {
+    .destroy = drm_gem_fb_destroy,
+    .create_handle = drm_gem_fb_create_handle,
+    .dirty = drm_atomic_helper_dirtyfb,
+};
+
+#ifdef SLATE_XTX_HAVE_GET_FORMAT_INFO_MOD
+static const struct drm_format_info *slate_dm_get_format_info(u32 pixel_format, u64 modifier)
+{
+    return slate_dm_format_info(pixel_format, modifier);
+}
+#else
+static const struct drm_format_info *slate_dm_get_format_info(const struct drm_mode_fb_cmd2 *cmd)
+{
+    return slate_dm_format_info(cmd->pixel_format, cmd->modifier[0]);
+}
+#endif
+
+/* amdgpu_display_framebuffer_init for GFX 11 DCC: drm_gem_fb_create rejects
+ * auxiliary DCC planes because meta_pitch is in pixels and offsets[1..] sit near
+ * the end of the BO, so validate plane 0 normally and verify DCC planes against
+ * the shared BO directly. */
+static struct drm_framebuffer *slate_dm_dcc_fb_create(struct drm_device *drm, struct drm_file *file,
+                                                      const struct drm_format_info *info,
+                                                      const struct drm_mode_fb_cmd2 *cmd)
+{
+    struct drm_gem_object *objs[3] = { NULL, NULL, NULL };
+    struct drm_framebuffer *fb;
+    u64 min_pitch, min_size;
+    int i, error;
+
+    if (!info)
+        info = slate_dm_format_info(cmd->pixel_format, cmd->modifier[0]);
+    if (!info || info->num_planes < 2 || info->num_planes > 3 || !info->cpp[0] || !cmd->width || !cmd->height)
+        return ERR_PTR(-EINVAL);
+
+    for (i = 0; i < info->num_planes; i++) {
+        objs[i] = drm_gem_object_lookup(file, cmd->handles[i]);
+        if (!objs[i]) {
+            error = -ENOENT;
+            goto err_objs;
+        }
+        if (i > 0 && objs[i] != objs[0]) {
+            error = -EINVAL;
+            goto err_objs;
+        }
+    }
+
+    min_pitch = (u64)cmd->width * info->cpp[0];
+    if (cmd->pitches[0] < min_pitch) {
+        error = -EINVAL;
+        goto err_objs;
+    }
+    min_size = (u64)(cmd->height - 1) * cmd->pitches[0];
+    if (min_size > U64_MAX - min_pitch || min_size + min_pitch > U64_MAX - cmd->offsets[0] ||
+        objs[0]->size < min_size + min_pitch + cmd->offsets[0]) {
+        error = -EINVAL;
+        goto err_objs;
+    }
+
+    for (i = 1; i < info->num_planes; i++) {
+        if (!cmd->pitches[i] || cmd->offsets[i] >= objs[i]->size || (cmd->offsets[i] & 0xffu)) {
+            error = -EINVAL;
+            goto err_objs;
+        }
+    }
+
+    fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+    if (!fb) {
+        error = -ENOMEM;
+        goto err_objs;
+    }
+
+    for (i = 0; i < info->num_planes; i++)
+        fb->obj[i] = objs[i];
+
+#ifdef SLATE_XTX_HAVE_FILL_FB_STRUCT_INFO
+    drm_helper_mode_fill_fb_struct(drm, fb, info, cmd);
+#else
+    drm_helper_mode_fill_fb_struct(drm, fb, cmd);
+#endif
+    error = drm_framebuffer_init(drm, fb, &slate_dm_fb_funcs);
+    if (error) {
+        kfree(fb);
+        goto err_objs;
+    }
+
+    return fb;
+
+err_objs:
+    for (i = 0; i < 3; i++)
+        if (objs[i])
+            drm_gem_object_put(objs[i]);
+    return ERR_PTR(error);
+}
+
+/* Resolve implicit tiling before DRM registers the framebuffer, and handle
+ * multi-plane GFX 11 DCC framebuffers (both explicit-modifier and legacy). */
 static struct drm_framebuffer *slate_dm_fb_create(struct drm_device *drm, struct drm_file *file,
 #ifdef SLATE_XTX_HAVE_FB_CREATE_INFO
                                                   const struct drm_format_info *info,
 #endif
                                                   const struct drm_mode_fb_cmd2 *cmd)
 {
+    const struct drm_format_info *fb_info =
+#ifdef SLATE_XTX_HAVE_FB_CREATE_INFO
+        info;
+#else
+        NULL;
+#endif
     struct drm_mode_fb_cmd2 layout;
     struct drm_gem_object *object = NULL;
     struct drm_framebuffer *fb;
-    u64 tiling;
+    u64 tiling, secondary_dcc_offset = 0;
     int error;
 
     if (!(cmd->flags & DRM_MODE_FB_MODIFIERS)) {
         struct slate_dm *dm = slate_dm_of(drm);
+        u64 dcc_offset = 0;
+        bool has_dcc, retile = false;
 
         if (!dm)
             return ERR_PTR(-ENODEV);
         object = drm_gem_object_lookup(file, cmd->handles[0]);
         if (!object)
             return ERR_PTR(-ENOENT);
-        error = slate_xtx_scanout_tiling(object, &tiling);
+        error = slate_xtx_scanout_tiling(object, &tiling, &secondary_dcc_offset);
         if (error) {
             drm_gem_object_put(object);
             return ERR_PTR(error);
         }
 
         layout = *cmd;
-        layout.modifier[0] = slate_dm_legacy_modifier(dm, tiling);
+        has_dcc = AMDGPU_TILING_GET(tiling, DCC_OFFSET_256B) != 0;
+        if (has_dcc) {
+            dcc_offset = (AMDGPU_TILING_GET(tiling, DCC_OFFSET_256B) << 8) + layout.offsets[0];
+            retile = secondary_dcc_offset != 0 && secondary_dcc_offset != dcc_offset &&
+                     secondary_dcc_offset <= U32_MAX - 1;
+        }
+        layout.modifier[0] = slate_dm_legacy_modifier(dm, tiling, retile);
         if (layout.modifier[0] == DRM_FORMAT_MOD_INVALID) {
             drm_gem_object_put(object);
             return ERR_PTR(-EINVAL);
+        }
+        if (IS_AMD_FMT_MOD(layout.modifier[0]) && AMD_FMT_MOD_GET(DCC, layout.modifier[0])) {
+            u32 dcc_pitch_max = AMDGPU_TILING_GET(tiling, DCC_PITCH_MAX);
+            const struct drm_format_info *dcc_info = slate_dm_format_info(layout.pixel_format, layout.modifier[0]);
+
+            if (!dcc_info || !dcc_pitch_max || dcc_offset > U32_MAX) {
+                drm_gem_object_put(object);
+                return ERR_PTR(-EINVAL);
+            }
+            layout.handles[1] = layout.handles[0];
+            layout.offsets[1] = (u32)dcc_offset;
+            layout.pitches[1] = dcc_pitch_max + 1;
+            layout.modifier[1] = layout.modifier[0];
+            if (retile) {
+                u32 pipe_xor_bits = AMD_FMT_MOD_GET(PIPE_XOR_BITS, layout.modifier[0]);
+                u32 pkrs = AMD_FMT_MOD_GET(PACKERS, layout.modifier[0]);
+                u32 extra = (pkrs == pipe_xor_bits && pipe_xor_bits > 1) ? 1u : 0u;
+                u32 log2_block = max_t(u32, 20u, 16u + pipe_xor_bits + extra);
+                u32 pitch_align = 1u << ((log2_block + 1u - ilog2(dcc_info->cpp[0])) >> 1);
+
+                layout.handles[2] = layout.handles[0];
+                layout.offsets[2] = (u32)secondary_dcc_offset;
+                layout.pitches[2] = ALIGN(layout.width, pitch_align);
+                layout.modifier[2] = layout.modifier[0];
+            }
+            fb_info = dcc_info;
         }
         layout.flags |= DRM_MODE_FB_MODIFIERS;
         cmd = &layout;
     }
 
+    if (IS_AMD_FMT_MOD(cmd->modifier[0]) && AMD_FMT_MOD_GET(DCC, cmd->modifier[0])) {
+        fb = slate_dm_dcc_fb_create(drm, file, fb_info, cmd);
+    } else {
 #ifdef SLATE_XTX_HAVE_FB_CREATE_INFO
-    fb = drm_gem_fb_create(drm, file, info, cmd);
+        fb = drm_gem_fb_create(drm, file, fb_info, cmd);
 #else
-    fb = drm_gem_fb_create(drm, file, cmd);
+        fb = drm_gem_fb_create(drm, file, cmd);
 #endif
+    }
     if (object) {
         /* A concurrent close and handle reuse must not mix two BOs' layouts. */
         if (!IS_ERR(fb) && drm_gem_fb_get_obj(fb, 0) != object) {
@@ -1328,6 +1540,7 @@ static struct drm_framebuffer *slate_dm_fb_create(struct drm_device *drm, struct
 
 static const struct drm_mode_config_funcs slate_dm_mode_funcs = {
     .fb_create = slate_dm_fb_create,
+    .get_format_info = slate_dm_get_format_info,
     .atomic_check = slate_dm_atomic_check,
     .atomic_commit = drm_atomic_helper_commit,
     .atomic_state_alloc = slate_dm_atomic_state_alloc,

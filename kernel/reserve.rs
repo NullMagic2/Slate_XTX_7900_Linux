@@ -495,14 +495,19 @@ pub fn lend_array(index: usize, use_: ReserveUse, count: u64) -> Result<Reserved
     Ok(array)
 }
 
-/// Snapshot GEM tiling for legacy KMS clients before framebuffer registration.
-pub fn scanout_tiling(cookie: u64, raw: u64, tiling: &mut u64) -> i32 {
+/// Snapshot GEM tiling and secondary DCC offset for legacy KMS clients before framebuffer registration.
+pub fn scanout_tiling(cookie: u64, raw: u64, tiling: &mut u64, secondary_dcc_offset: &mut u64) -> i32 {
     let (Some(index), Some(id)) = (index_of(cookie), BoId::from_raw(raw)) else {
         return Error::NoDevice.to_errno();
     };
-    match with_memory(index, |state| state.manager.metadata(id).map(|(flags, _)| flags)) {
-        Some(Ok(flags)) => {
+    match with_memory(index, |state| state.manager.metadata(id)) {
+        Some(Ok((flags, meta))) => {
             *tiling = flags;
+            *secondary_dcc_offset = if meta.size_bytes >= 40 && meta.data[0] == 1 {
+                (u64::from(meta.data[9]) << 16) | ((u64::from(meta.data[8]) >> 16) & 0xff00)
+            } else {
+                0
+            };
             0
         }
         Some(Err(error)) => error.to_errno(),

@@ -263,3 +263,55 @@ with tempfile.TemporaryDirectory() as tmp:
     state = ctl.power_state(slot)
     assert state["dynamic"] is True and state["plan"] == "balanced" and state["cap_w"] == 303
     print("PASS power plans, dynamic power save toggle, custom power cap and reset")
+
+    # Offline / amdgpu-boot configuration: gui-status and set-gui read/write the saved udev rule.
+    ctl.DRIVER_DIR = root / "driver-unbound"
+    ctl.BOOT_DEVICE = root / "boot-device"
+    (ctl.PCI_DIR / slot / "subsystem_vendor").write_text("0x1da2\n")
+    (ctl.PCI_DIR / slot / "subsystem_device").write_text("0x471e\n")
+    (ctl.PCI_DIR / slot / "mem_info_vram_total").write_text(f"{24 << 30}\n")
+    ctl.BOOT_DEVICE.write_text(f"{slot},0x1da2,0x471e\n")
+    rule.unlink(missing_ok=True)
+    with patch.object(ctl, "integrated_gpu", return_value=igpu):
+        assert ctl.configured_cards() == [slot]
+        state = ctl.gui_state(ctl.pick_gui_card(None))
+        assert state == dict(
+            card=slot, supported=True, integrated=True, integrated_card=igpu,
+            shared=True, mib=4096, live=False,
+        )
+        run("--card", slot, "set-gui", "shared", "2048")
+        subprocess.run(["udevadm", "verify", rule], check=True)
+        assert "set-gui shared 2048 --temporary" in rule.read_text()
+        state = ctl.gui_state(ctl.pick_gui_card(None))
+        assert state["shared"] is True and state["mib"] == 2048 and state["live"] is False
+        run("--card", slot, "set-gui", "vram", "1536")
+        subprocess.run(["udevadm", "verify", rule], check=True)
+        assert 'ATTR{reserve/reserved_vram_mb}="1536"' in rule.read_text()
+        state = ctl.gui_state(ctl.pick_gui_card(None))
+        assert state["shared"] is False and state["mib"] == 1536 and state["live"] is False
+        run("--card", slot, "set-gui", "shared", "2048", "--temporary", refused=True)
+    with patch.object(ctl, "integrated_gpu", return_value=None):
+        run("--card", slot, "set-gui", "shared", "2048", refused=True)
+        state = ctl.gui_state(ctl.pick_gui_card(None))
+        assert state["supported"] is True and state["integrated"] is False and state["shared"] is False
+    # Also works without boot-device when a single 24 GiB Navi 31 card is present in PCI sysfs.
+    ctl.BOOT_DEVICE.unlink()
+    assert ctl.configured_cards() == [slot]
+    print("PASS offline/amdgpu-boot memory and shared system memory controls")
+
+    # CPU core dedication via slate-xtx-ctl run --cpus enforces affinity and refuses selecting all CPUs.
+    sys_cpu = root / "sys_cpu"
+    sys_cpu.mkdir()
+    (sys_cpu / "online").write_text("0-7\n")
+    applied = []
+    with patch.object(ctl.os, "sched_setaffinity", side_effect=lambda pid, mask: applied.append((pid, sorted(mask)))):
+        assert ctl.apply_cpu_affinity("0,2,4,6", sys_cpu=sys_cpu) == [0, 2, 4, 6]
+        assert applied == [(0, [0, 2, 4, 6])]
+        for bad in ("0-7", "0,1,2,3,4,5,6,7", "bad"):
+            try:
+                ctl.apply_cpu_affinity(bad, sys_cpu=sys_cpu)
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(f"expected --cpus {bad!r} to be rejected")
+    print("PASS dedicated CPU core affinity enforcement and never-all validation")

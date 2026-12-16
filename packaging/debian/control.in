@@ -13,8 +13,8 @@ Suggests: rocminfo, mesa-utils, gnome-shell
 Installed-Size: @SIZE@
 Description: Slate XTX 7900, Navi 31 driver and Slate Display for @TARGET@
  The experimental DKMS driver builds slate_xtx_7900.ko for the running kernel and future kernel updates.
- On compatible GRUB and initramfs-tools systems, the default boot entry
- starts Slate on a single detected 24 GB RX 7900 XTX with automatic runtime
- power management. Standard Linux entries retain amdgpu for recovery.
+ On compatible systems the standard Linux entry stays first and boots
+ amdgpu. Select the separate Slate GRUB entry to test the experimental
+ driver with a single detected 24 GB RX 7900 XTX.
  Slate Display provides monitor color controls, ICC profile selection and a
  display layout picker for GNOME. Includes bind, VRAM reserve and ROCm tools.

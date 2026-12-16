@@ -4,7 +4,7 @@ Slate Display is the HexTk control panel included in the Slate XTX 7900 driver p
 
 ## Choose a GPU for an application
 
-Open **Memory** (Ctrl+M), then **Application GPU assignments**. **All applications** shows installed menu entries.
+Open **Memory → Discrete GPU assignments**. **All applications** shows installed menu entries.
 **Running** takes a fresh snapshot of your processes each time you select it. Slate
 matches desktop app units and unique executable paths to visible launchers. Processes
 without an identifiable launcher may be absent. Type to search by name or desktop ID.
@@ -15,11 +15,9 @@ Blank lines and lines beginning with `#` are ignored. Only open files you trust.
 Opening the file previews the candidates. For standalone files, choosing a GPU
 creates a separate app menu shortcut. Start the app from that shortcut.
 
-Pick an application, then a GPU and a power profile. Select **Apply changes** to save both.
-**Reset to defaults** clears both choices in the editor. Apply to confirm.
-The per-application power plan controls the Slate XTX. The integrated GPU uses its own driver.
+Pick an application, then a GPU. The assignment is saved immediately for your user.
 Fully quit the app, including background instances, and reopen it from the app menu.
-**Assigned** lists your overrides. Choose **Clear** to remove both settings.
+**Selected** lists your overrides. Choose **Remove** or **System default** to undo one.
 This also removes a shortcut created for a standalone file. The list
 starts empty. Changing the memory budget is a separate action.
 
@@ -34,13 +32,7 @@ when a single proprietary NVIDIA target is available. Direct terminal launches,
 activation by another service, app-specific GPU choices and sandbox restrictions
 can bypass the request. Recheck assignments after moving PCI devices.
 
-## Automatic routing
-
-With shared memory enabled, new Mesa OpenGL and Vulkan clients can use the
-integrated GPU under VRAM pressure without changing launcher options.
-See [routing and overrides](../slate-routing/README.md) for coverage and limits.
-
-### Optional game budget
+## Automatic game routing
 
 With shared memory enabled and both GPUs available, a coordinated launch uses
 the XTX if the game fits its available VRAM. Otherwise it selects the integrated
@@ -100,7 +92,7 @@ Slider adjustments last for the current graphical session. The panel leaves logi
 
 ## Build and test
 
-Use the locally installed `libhextk-dev` 0.6.0 revision 8 Rust SDK, Cargo with Rust 1.85 or newer, Python 3, PyGObject and the GLib introspection data. The Cargo configuration uses the distribution's offline HexTk source directory. Run from this folder.
+Use the locally installed `libhextk-dev` 0.5.0 Rust SDK, Cargo with Rust 1.85 or newer, Python 3, PyGObject and the GLib introspection data. The Cargo configuration uses the distribution's offline HexTk source directory. Run from this folder.
 
 ```bash
 cargo test --release --locked --offline
@@ -108,7 +100,7 @@ cargo test --release --locked --offline
 cargo run --release --locked --offline
 ```
 
-To build the combined package from the full driver checkout, install `libvulkan-dev`, `libc6-dev-i386`, `desktop-file-utils`, `dpkg-dev` and `xz-utils` alongside the build dependencies above. Run `bash packaging/build-deb.sh` from the repository root. The Ubuntu package and checksum go to `build/deb/`. The old panel build entry point also builds this package. The HexTk SDK is needed only at build time. The application launcher is **Slate Display** and the command is `slate-display`.
+To build the combined package from the full driver checkout, install `desktop-file-utils`, `dpkg-dev` and `xz-utils` alongside the build dependencies above. Run `bash packaging/build-deb.sh` from the repository root. The Ubuntu package and checksum go to `build/deb/`. The old panel build entry point also builds this package. The HexTk SDK is needed only at build time. The application launcher is **Slate Display** and the command is `slate-display`.
 
 ## How adjustments work
 

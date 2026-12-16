@@ -9,6 +9,8 @@ pub enum Action {
     DynamicPower,
     PowerCap,
     AppPower(usize),
+    AppCore(usize),
+    ClearCores,
     Apps,
     Filter(usize),
     Search,
@@ -316,19 +318,19 @@ impl App {
             None
         }
     }
-    fn route(&mut self, id: String, gpu: String, power: String) -> Result<(), Failure> {
+    fn route(&mut self, id: String, gpu: String, power: String, cores: Vec<usize>) -> Result<(), Failure> {
+        let cores_json = crate::json::Value::Array(
+            cores.iter().map(|&c| crate::json::Value::Int(c as i64)).collect(),
+        );
         self.memory.list = self.bridge.request(json!({
-            "op":"route", "app":id, "gpu":gpu, "power":power,
+            "op":"route", "app":id, "gpu":gpu, "power":power, "cores":cores_json,
             "running": self.memory.filter == 1, "file": self.memory.file,
         }))?;
-        let cleared = gpu.is_empty() && power.is_empty();
+        let cleared = gpu.is_empty() && power.is_empty() && cores.is_empty();
         self.show(Dialog::Apps);
-        self.note = if cleared {
-            "Application assignment removed"
-        } else {
-            "Takes effect on next launch"
+        if !cleared {
+            self.note = "Takes effect on next launch".into();
         }
-        .into();
         Ok(())
     }
     pub fn poll_memory(&mut self) -> bool {
@@ -460,7 +462,12 @@ impl App {
             (Dialog::Apps, Remove(i)) => {
                 let rows = self.memory.rows(self.dialog);
                 let id = &rows.get(i).ok_or("Application unavailable")?["id"];
-                self.route(id.as_str().ok_or("Application unavailable")?.to_owned(), String::new(), String::new())?;
+                self.route(
+                    id.as_str().ok_or("Application unavailable")?.to_owned(),
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                )?;
             }
             (Dialog::Apps, Choose(i)) => {
                 let rows = self.memory.rows(self.dialog);
@@ -471,6 +478,7 @@ impl App {
                 let gpu = item["gpu"].as_str().unwrap_or_default();
                 self.memory.draft_gpu = if gpu == "?" { String::new() } else { gpu.to_owned() };
                 self.memory.draft_power = item["power"].as_str().unwrap_or_default().to_owned();
+                self.memory.draft_cores = crate::memory::cores_of(item);
                 self.show(Dialog::Gpus(index));
             }
             (Dialog::Gpus(_), Choose(i)) => {
@@ -482,14 +490,26 @@ impl App {
                 self.memory.draft_power = crate::memory::APP_POWER_PLANS
                     .get(i).ok_or("Power profile unavailable")?.0.to_owned();
             }
+            (Dialog::Gpus(_), AppCore(core)) => {
+                self.memory.toggle_core(core)?;
+            }
+            (Dialog::Gpus(_), ClearCores) => {
+                self.memory.clear_cores();
+            }
             (Dialog::Gpus(_), Reset) => {
                 self.memory.draft_gpu.clear();
                 self.memory.draft_power.clear();
+                self.memory.clear_cores();
             }
             (Dialog::Gpus(index), Apply | Commit) => {
                 let id = self.memory.list["apps"][index]["id"].as_str()
                     .ok_or("Application unavailable")?.to_owned();
-                self.route(id, self.memory.draft_gpu.clone(), self.memory.draft_power.clone())?;
+                self.route(
+                    id,
+                    self.memory.draft_gpu.clone(),
+                    self.memory.draft_power.clone(),
+                    self.memory.draft_cores.clone(),
+                )?;
             }
             (Dialog::Gpus(_), Cancel) => self.show(Dialog::Apps),
             (Dialog::Apps, Cancel) => self.show(Dialog::Memory),

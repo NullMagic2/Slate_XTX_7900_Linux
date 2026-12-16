@@ -779,14 +779,15 @@ static void slate_xtx_ugem_unpin(struct drm_gem_object *object)
     slate_xtx_rust_gem_unpin(bo->cookie, bo->rust_id);
 }
 
-int slate_xtx_scanout_tiling(struct drm_gem_object *object, u64 *tiling)
+int slate_xtx_scanout_tiling(struct drm_gem_object *object, u64 *tiling, u64 *secondary_dcc_offset)
 {
     struct slate_xtx_ugem *bo = slate_xtx_to_ugem(object);
 
     *tiling = 0;
+    *secondary_dcc_offset = 0;
     if (object->import_attach || bo->dumb)
         return 0;
-    return slate_xtx_rust_gem_tiling(bo->cookie, bo->rust_id, tiling);
+    return slate_xtx_rust_gem_tiling(bo->cookie, bo->rust_id, tiling, secondary_dcc_offset);
 }
 
 /* Display (M10) pins a framebuffer's buffer for scanout in the kernel floor's window. */

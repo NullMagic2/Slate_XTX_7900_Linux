@@ -125,6 +125,8 @@ void slate_dm_flip_done(struct slate_dm *dm, struct slate_dm_crtc *crtc)
 
     if (crtc->flip_pending) {
         crtc->flip_pending = false;
+        drm_crtc_accurate_vblank_count(&crtc->base);
+        WRITE_ONCE(crtc->last_flip_vblank, drm_crtc_vblank_count(&crtc->base));
 
         if (crtc->event) {
             drm_crtc_send_vblank_event(&crtc->base, crtc->event);
