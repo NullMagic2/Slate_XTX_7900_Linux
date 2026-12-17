@@ -67,7 +67,7 @@ ln -s "$ROOT/sys/bus/pci/drivers/$1" "$ROOT/sys/bus/pci/devices/0000:03:00.0/dri
     early = stage(boot / "00-slate-xtx", "init-top/00-slate-xtx")
     activate = stage(boot / "activate", "usr/lib/slate-xtx-7900/activate")
     detect = stage(boot / "detect", "usr/lib/slate-xtx-7900/detect")
-    grub = stage(boot / "11_slate_xtx", "etc/grub.d/11_slate_xtx")
+    grub = stage(boot / "09_slate_xtx", "etc/grub.d/09_slate_xtx")
     postinst, prerm, postrm = [stage(deb / x, x) for x in ("postinst", "prerm", "postrm")]
     rule = "71-slate-xtx-test-mutter-ignore.rules"
     ignore = write("etc/udev/rules.d/" + rule, (repo / "tests/gpu" / rule).read_text())
@@ -94,7 +94,7 @@ ln -s "$ROOT/sys/bus/pci/drivers/$1" "$ROOT/sys/bus/pci/devices/0000:03:00.0/dri
     override.write_text("(null)\n")
     assert "Reboot" in run(postinst, "configure")
     assert not ignore.exists() and Path(str(ignore) + ".disabled").exists()
-    stock, desktop = cfg.read_text().split("menuentry ")[1:]
+    desktop, stock = cfg.read_text().split("menuentry ")[1:]
     assert token in desktop and "systemd.unit=" not in desktop
     assert "slate-xtx-7900-console" not in cfg.read_text()
     assert "Ubuntu" in stock and token not in stock and "systemd.unit=" not in stock

@@ -165,6 +165,8 @@ impl UserBridge for User {
 #[derive(Default)]
 struct Sync {
     syncobjs: HashMap<u32, u64>,
+    stubs: HashMap<u64, ()>,
+    own: HashMap<u64, (u64, u64)>,
     watches: u64,
     now: u64,
     signal_on_wait: Option<u64>,
@@ -208,6 +210,12 @@ impl SyncBridge for Sync {
     }
     fn fence_signaled(&mut self, fence: u64) -> bool {
         state(fence).is_some()
+    }
+    fn fence_is_stub(&mut self, fence: u64) -> bool {
+        self.stubs.contains_key(&fence)
+    }
+    fn fence_own(&mut self, fence: u64) -> Option<(u64, u64)> {
+        self.own.get(&fence).copied()
     }
     fn fence_error(&mut self, fence: u64) -> i32 {
         state(fence).unwrap_or(0)
@@ -800,4 +808,61 @@ fn gang_keeps_previous_gfx_dependency_for_its_compute_member() {
         .unwrap();
         assert_eq!(plan.deps[0], (members == 2).then_some((producer, scheduled)));
     }
+}
+
+#[test]
+fn stub_syncobj_and_own_reservation_fence_elide_external_sync() {
+    let mut mgr = Box::new(ContextManager::EMPTY);
+    let mut sched = Box::new(Scheduler::EMPTY);
+    let mut objects = Objects { contexts: 0 };
+    sched.init(&mut objects);
+
+    let ctx_id = mgr.alloc(&caller(1), ctx::PRIORITY_NORMAL).unwrap();
+    let gfx = (ctx::HW_IP_GFX, 0, 0);
+    let entity = mgr.entity(&mut sched, &mut objects, 1, ctx_id, gfx).unwrap();
+    let desc = slate_xtx::submit::ib::JobDesc::default();
+    let first = sched.push(&mut objects, entity, &desc, None, &mut [], 0).unwrap();
+    let own_ctx = objects.contexts; // newest allocated fence context belongs to `entity`
+
+    let mut sync = Sync::default();
+    let stub = sync.fence_stub();
+    sync.stubs.insert(stub, ());
+    sync.syncobjs.insert(10, stub);
+
+    let mut user = User::default();
+    let chunks = [ib_chunk(0x1000, 16, ctx::HW_IP_GFX, 0), (cs::CHUNK_ID_SYNCOBJ_IN, vec![10])];
+    let mut arg = cs_arg(&mut user, &chunks);
+    arg[0..4].copy_from_slice(&ctx_id.to_le_bytes());
+    let mut storage = Storage::new();
+    let mut parsed = cs::parse(&mut user, &mut sync, 0, 1, &arg, &mut storage.bufs()).unwrap();
+    assert!(!parsed.has_sync_input, "pre-signaled stub syncobj must not force external_sync");
+
+    // Own-queue reservation fence resolves to OwnSync and elides external_sync on the same entity.
+    let own_resv = new_fence();
+    sync.own.insert(own_resv, (own_ctx, first.seqno()));
+    let hold = FenceHold::get(&mut sync, own_resv).unwrap();
+    cs::keep_reservation_fence(&mut sync, 1, &mut parsed, &mut storage.bufs(), hold).unwrap();
+    assert!(!parsed.has_sync_input);
+    assert_eq!(sync.watches, 0);
+
+    let mut plan = Box::new(cs::Plan::default());
+    cs::plan_submit(
+        &mut sched,
+        &mut mgr,
+        &mut objects,
+        &caller(1),
+        &parsed,
+        &storage.bufs(),
+        &Prepared::default(),
+        &mut plan,
+    )
+    .unwrap();
+    assert!(!plan.external_sync, "same-entity OwnSync + stub syncobj must not drain pipeline");
+
+    // A genuine foreign fence still marks external_sync = true.
+    let foreign = new_fence();
+    signal(foreign, 0);
+    let hold = FenceHold::get(&mut sync, foreign).unwrap();
+    cs::keep_reservation_fence(&mut sync, 1, &mut parsed, &mut storage.bufs(), hold).unwrap();
+    assert!(parsed.has_sync_input);
 }

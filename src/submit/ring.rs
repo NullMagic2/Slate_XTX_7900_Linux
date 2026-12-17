@@ -78,7 +78,7 @@ const DWORD_BYTES: u64 = 4;
 const RING_ALIGN: u64 = 4096;
 
 /// amdgpu_sched_hw_submission default, and the per-type overrides of amdgpu_ring_init.
-pub const DEFAULT_HW_SUBMISSION: u32 = 2;
+pub const DEFAULT_HW_SUBMISSION: u32 = 8;
 pub const KIQ_HW_SUBMISSION: u32 = 256;
 pub const MES_HW_SUBMISSION: u32 = 8;
 

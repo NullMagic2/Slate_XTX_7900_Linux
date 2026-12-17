@@ -118,6 +118,11 @@ impl SyncBridge for KernelSync {
         unsafe { slate_xtx_bridge_fence_is_signaled(fence) != 0 }
     }
 
+    fn fence_is_stub(&mut self, fence: u64) -> bool {
+        // SAFETY: fence is a live reference.
+        unsafe { crate::slate_xtx_bridge_fence_is_stub(fence) != 0 }
+    }
+
     fn fence_own(&mut self, fence: u64) -> Option<(u64, u64)> {
         let Self::DeviceClient(owner) = *self else {
             return None;
@@ -754,18 +759,20 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
             // Every gang member needs an IB. A single-IB submission publishes just one fence.
             let slots = parsed.num_ibs.min(cs::GANG_SIZE);
             // SAFETY: the batch owns the resolved objects and is unlocked on each attempt.
-            status(unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) })
-                .map_err(|error| note_no_memory("reservation lock", None, error))?;
-            for (i, entry) in entries.iter().enumerate() {
-                let mut raw = 0;
-                let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
-                // SAFETY: every shared entry is referenced and its reservation is locked.
-                status(unsafe {
-                    crate::slate_xtx_bridge_cs_batch_input(reservations.0, i as u32, explicit as u32, &mut raw)
-                })?;
-                if raw != 0 {
-                    let fence = FenceHold::adopt(&sync, raw)?;
-                    cs::keep_reservation_fence(&mut sync, cookie, &mut parsed, &mut bufs, fence)?;
+            let shared = unsafe { crate::slate_xtx_bridge_cs_batch_lock(reservations.0, slots as u32) };
+            status(shared).map_err(|error| note_no_memory("reservation lock", None, error))?;
+            if shared > 0 {
+                for (i, entry) in entries.iter().enumerate() {
+                    let mut raw = 0;
+                    let explicit = entry.bo.flags() & slate_xtx::memory::bo::create::EXPLICIT_SYNC != 0;
+                    // SAFETY: every shared entry is referenced and its reservation is locked.
+                    status(unsafe {
+                        crate::slate_xtx_bridge_cs_batch_input(reservations.0, i as u32, explicit as u32, &mut raw)
+                    })?;
+                    if raw != 0 {
+                        let fence = FenceHold::adopt(&sync, raw)?;
+                        cs::keep_reservation_fence(&mut sync, cookie, &mut parsed, &mut bufs, fence)?;
+                    }
                 }
             }
         }
@@ -887,6 +894,15 @@ fn plan_and_push(
                     Ok(())
                 },
             )?;
+            let mut consumed = [FenceRef::new(0, 0); 4];
+            let mut consumed_len = 0usize;
+            for fence in plan.consumed_external.iter().flatten() {
+                consumed[consumed_len] = *fence;
+                consumed_len += 1;
+            }
+            if consumed_len > 0 {
+                state.manager.prune_consumed_fences(entries, &consumed[..consumed_len]);
+            }
             // The scheduler still owns this reference while the device lock is held.
             let hold = if parsed.num_post == 0 {
                 None

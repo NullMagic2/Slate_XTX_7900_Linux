@@ -193,6 +193,7 @@ extern "C" {
     fn slate_xtx_bridge_timer_destroy(handle: u64) -> u64;
     fn slate_xtx_bridge_fence_context_alloc() -> u64;
     fn slate_xtx_bridge_fence_create(owner: u64, context: u64, seqno: u64, handle: *mut u64) -> i32;
+    fn slate_xtx_bridge_fence_is_stub(handle: u64) -> u32;
     fn slate_xtx_bridge_fence_own(handle: u64, owner: u64, context: *mut u64, seqno: *mut u64) -> u32;
     fn slate_xtx_bridge_fence_signal(handle: u64, error: i32);
     fn slate_xtx_bridge_fence_set_error(handle: u64, error: i32);

@@ -1822,7 +1822,11 @@ fn exercise_gfx_recovery(case: GfxCase) {
     service_jobs(&mut bridge, &mut bound, &mut |_| {}).unwrap();
     let job = bound.sched.oldest_inflight(&bound.submit, RING_GFX0).unwrap();
 
-    // Both hardware slots are occupied. This stale frame must never be replayed.
+    // Occupy the remaining hardware slots so the next guilty frame stays queued in software
+    // and is canceled (never replayed) when the guilty entity fails.
+    for _ in 2..slate_xtx::submit::sched::HW_SUBMISSION {
+        submit_cs(&mut bridge, &mut bound, &guilty, guilty_ctx, &[gfx_ib], &[], vec![], &Prepared::default()).unwrap();
+    }
     let queued =
         submit_cs(&mut bridge, &mut bound, &guilty, guilty_ctx, &[gfx_ib], &[], vec![], &Prepared::default()).unwrap();
 

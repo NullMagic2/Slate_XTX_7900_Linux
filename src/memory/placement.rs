@@ -611,7 +611,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
         // Two passes handle a released buffer whose initial clear fence finishes on pass 1
         // and starts an async VRAM_WIPE_ON_RELEASE wipe fence that completes on pass 2.
         for _ in 0..2 {
-            for slot in 0..self.bos.len() {
+            let mut cursor = self.released_head;
+            while cursor != 0 {
+                let slot = cursor as usize - 1;
+                cursor = self.bos[slot].lru_next;
                 let record = &self.bos[slot];
                 if record.state == BoState::Released && !record.vram.is_empty() {
                     if let Some(fence) = record.kernel_fence {
@@ -1088,7 +1091,9 @@ impl<S: MemoryStorage> MemoryManager<S> {
         file: FileId,
     ) -> Result<()> {
         let vm = &mut self.file_mut(file)?.vm;
-        vm.pending_clears.prune(fences);
+        if vm.pending_clears.prune(fences) {
+            vm.clear_sync_pending = true;
+        }
         if vm.always_valid_evicted == 0 {
             return Ok(());
         }

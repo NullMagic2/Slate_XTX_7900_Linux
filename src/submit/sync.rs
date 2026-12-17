@@ -36,6 +36,10 @@ pub trait SyncBridge {
     /// dma_fence_wait_timeout, interruptible; true once signalled, false on timeout.
     fn fence_wait(&mut self, fence: u64, timeout_ns: u64) -> Result<bool>;
     fn fence_signaled(&mut self, fence: u64) -> bool;
+    /// True when `fence` is the kernel's pre-signaled global stub fence (no GPU producer).
+    fn fence_is_stub(&mut self, _fence: u64) -> bool {
+        false
+    }
     /// Recognises a single fence or single-context dma_fence_chain owned by this device's
     /// scheduler, returning `(fence_context, seqno)` so same-device syncobjs can pipeline.
     fn fence_own(&mut self, _fence: u64) -> Option<(u64, u64)> {

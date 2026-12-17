@@ -2774,3 +2774,98 @@ fn o1_reserve_vm_protects_unlisted_always_valid_bos_during_validation_and_releas
     manager.file_close(&mut bridge, &mut fences, file_b);
     manager.file_close(&mut bridge, &mut fences, file_a);
 }
+
+#[test]
+fn consume_kernel_fence_syncs_once_and_clears_completed_sdma_fence() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    bridge.engine = true;
+    let (id, _handle) = manager
+        .create(
+            &mut bridge,
+            &mut fences,
+            file,
+            &request(PAGE, DOMAIN_VRAM, create::NO_CPU_ACCESS | create::VRAM_CLEARED | create::EXPLICIT_SYNC),
+        )
+        .unwrap();
+
+    // While the SDMA clear is still in flight, consume_kernel_fence keeps returning it.
+    let clear = manager.consume_kernel_fence(id, &mut fences).unwrap().expect("async SDMA clear fence");
+    assert_eq!(manager.consume_kernel_fence(id, &mut fences).unwrap(), Some(clear));
+
+    // Once the clear signals, consume_kernel_fence returns it one last time for the
+    // consuming CS's cache invalidation, then clears both kernel_fence and record.fences.
+    fences.completed.insert(clear.ring(), clear.seqno());
+    assert_eq!(manager.consume_kernel_fence(id, &mut fences).unwrap(), Some(clear));
+    assert_eq!(manager.consume_kernel_fence(id, &mut fences).unwrap(), None);
+    let mut remaining = 0usize;
+    manager.for_each_fence(id, |_, _| remaining += 1).unwrap();
+    assert_eq!(remaining, 0);
+
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn deferred_reap_list_reclaims_multiple_released_bos_and_gem_closed_step_yields_again() {
+    use slate_xtx::memory::fences::FenceOps;
+    use slate_xtx::memory::manager::ReserveEntry;
+
+    struct AgainFences {
+        inner: ModelFences,
+    }
+    impl FenceOps for AgainFences {
+        fn is_signaled(&mut self, fence: &FenceRef) -> bool {
+            self.inner.is_signaled(fence)
+        }
+        fn wait(&mut self, fence: &FenceRef, _timeout_ms: u64) -> Result<(), Error> {
+            if self.inner.is_signaled(fence) {
+                Ok(())
+            } else {
+                Err(Error::Again)
+            }
+        }
+    }
+
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (a, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    let (b, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+    let (c, _) = manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, 0)).unwrap();
+
+    let fa = FenceRef::new(10, 1);
+    let fb = FenceRef::new(11, 1);
+    let ea = [ReserveEntry { bo: manager.bo_ref(a).unwrap(), usage: Usage::Write }];
+    let ra = manager.reserve(&ea).unwrap();
+    manager.attach_fence(&mut fences, &ra, &ea, file, &fa).unwrap();
+    manager.release(ra);
+
+    let eb = [ReserveEntry { bo: manager.bo_ref(b).unwrap(), usage: Usage::Write }];
+    let rb = manager.reserve(&eb).unwrap();
+    manager.attach_fence(&mut fences, &rb, &eb, file, &fb).unwrap();
+    manager.release(rb);
+
+    // Map c on the busy VM and verify gem_closed_step yields Err(Again) instead of blocking.
+    map(&mut manager, &mut bridge, &mut fences, file, c, (0x80_0000, 0, PAGE)).unwrap();
+    let mut again = AgainFences { inner: ModelFences::default() };
+    assert_eq!(manager.gem_closed_step(&mut bridge, &mut again, file, c), Err(Error::Again));
+
+    // Release a and b while busy: both enter the O(k) released list.
+    manager.gem_released(&mut bridge, &mut fences, a);
+    manager.gem_released(&mut bridge, &mut fences, b);
+    assert!(manager.has_reap_pending());
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 0);
+
+    // Signaling fa reaps only a; b stays deferred until fb signals.
+    fences.completed.insert(fa.ring(), fa.seqno());
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert!(manager.has_reap_pending());
+    fences.completed.insert(fb.ring(), fb.seqno());
+    assert_eq!(manager.reap(&mut bridge, &mut fences), 1);
+    assert!(!manager.has_reap_pending());
+
+    // Now VM is idle so gem_closed_step succeeds without waiting.
+    again.inner.completed.insert(fa.ring(), fa.seqno());
+    again.inner.completed.insert(fb.ring(), fb.seqno());
+    assert_eq!(manager.gem_closed_step(&mut bridge, &mut again, file, c), Ok(()));
+    manager.file_close(&mut bridge, &mut fences, file);
+}

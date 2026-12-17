@@ -877,9 +877,27 @@ pub fn gem_close(cookie: u64, file: u32, raw: u64) {
         _ => return,
     };
 
-    let _ = with_memory(index, |state| {
-        state.manager.gem_closed(&mut state.bridge, &mut state.fences, FileId(file), id);
-    });
+    let mut fences = UnmapFences { jobs: JobFences::unlocked(index), pending: None };
+    let mut deadline = None;
+    loop {
+        let Some(result) = with_memory(index, |state| {
+            state.manager.gem_closed_step(&mut state.bridge, &mut fences, FileId(file), id)
+        }) else {
+            return;
+        };
+        let (Err(Error::Again), Some((fence, timeout_ms))) = (result, fences.pending.take()) else {
+            return;
+        };
+
+        // Drop the global memory mutex while waiting for this file's VM to drain.
+        const NS_PER_MS: u64 = 1_000_000;
+        // SAFETY: reads the kernel's monotonic clock.
+        let now = unsafe { slate_xtx_bridge_monotonic_ns() };
+        let end = *deadline.get_or_insert_with(|| now.saturating_add(timeout_ms.saturating_mul(NS_PER_MS)));
+        if now >= end || fences.jobs.wait(&fence, (end - now).div_ceil(NS_PER_MS)).is_err() {
+            return;
+        }
+    }
 }
 
 /// Serves a CPU fault and inserts the page under the lock; returns the vm_fault_t of

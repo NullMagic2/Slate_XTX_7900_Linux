@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-35"
+deb_version="$version~$target-37"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -57,7 +57,7 @@ install -D -m 0644 packaging/70-slate-xtx-kfd.rules "$root/usr/lib/udev/rules.d/
 install -D -m 0644 packaging/slate-xtx-7900.modprobe.conf "$root/etc/modprobe.d/slate-xtx-7900.conf"
 install -D -m 0644 kernel/uapi/drm/slate_xtx_drm.h "$root/usr/include/slate-xtx-7900/slate_xtx_drm.h"
 install -D -m 0755 packaging/boot/00-slate-xtx "$root/usr/share/initramfs-tools/scripts/init-top/00-slate-xtx"
-install -D -m 0755 packaging/boot/11_slate_xtx "$root/etc/grub.d/11_slate_xtx"
+install -D -m 0755 packaging/boot/09_slate_xtx "$root/etc/grub.d/09_slate_xtx"
 install -D -m 0755 packaging/boot/activate "$root/usr/lib/$name/activate"
 install -D -m 0755 packaging/boot/detect "$root/usr/lib/$name/detect"
 install -D -m 0755 packaging/boot/kfd-view "$root/usr/lib/$name/kfd-view"
@@ -83,6 +83,8 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Install the Slate XTX GRUB script as 09_slate_xtx so Linux — Slate XTX 7900 is the first (default) GRUB boot entry while keeping the stock Linux entry below it.' \
+        'Eliminate redundant per-submission GFX pipeline drains and cache wipes from completed SDMA clear fences and stub/own sync fences, raise hardware ring submission depth from 2 to 8, and make deferred BO reclamation O(k) without sleeping under the memory lock.' \
         'Auto-detect CPU cores and allow dedicating 1 to N-1 cores per application in Slate Display, and remove the cleared-assignment status message.' \
         'Refresh GB_ADDR_CONFIG on DCN hw_init, isolate cursor-only commits from primary plane flips, and match upstream GFX11 DCC retile, capability validation, and flip pacing.' \
         'Restore Memory and Shared system memory controls in Slate Display (including offline amdgpu boot persistence).' \

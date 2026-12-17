@@ -181,6 +181,7 @@ SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_timer_cancel(u64 handle);
 SLATE_BRIDGE_CALLBACK u64 slate_xtx_bridge_timer_destroy(u64 handle);
 SLATE_BRIDGE_CALLBACK u64 slate_xtx_bridge_fence_context_alloc(void);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_fence_create(u64 owner, u64 context, u64 seqno, u64 *handle);
+SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_fence_is_stub(u64 handle);
 SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_fence_own(u64 handle, u64 owner, u64 *context, u64 *seqno);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_fence_signal(u64 handle, s32 error);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_fence_set_error(u64 handle, s32 error);

@@ -250,9 +250,11 @@ pub struct BoRecord {
     /// The reservation this buffer is part of, which eviction leaves alone.
     pub reserved_epoch: u64,
     /// Links of the use-ordered LRU list (slot + 1, 0 for none) and membership.
+    /// When `in_released` is true, `lru_next` links the deferred-reap list instead.
     pub lru_prev: u32,
     pub lru_next: u32,
     pub in_lru: bool,
+    pub in_released: bool,
     /// Backed by another device's dma-buf: never moved, never CPU-mapped by us.
     pub imported: bool,
     /// The newest clear or copy that wrote the backing; CPU faults wait for it as

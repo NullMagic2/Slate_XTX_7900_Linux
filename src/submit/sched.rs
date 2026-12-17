@@ -90,7 +90,7 @@ pub const ENTITY_JOBS: usize = 32;
 /// Dependencies one job may wait on.
 pub const MAX_DEPS: usize = 16;
 /// num_hw_submission of every scheduled ring.
-pub const HW_SUBMISSION: usize = 2;
+pub const HW_SUBMISSION: usize = 8;
 
 /// DRM_SCHED_PRIORITY_*, highest first in run order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,8 +154,9 @@ struct Job {
     desc: JobDesc,
     vm: Option<VmBinding>,
     deps: [Option<Dependency>; MAX_DEPS],
-    /// Same-ring producer that was still running when this job was emitted.
-    pipelined_input: Option<FenceRef>,
+    /// Job-table slot indices (`u16::MAX` = none) of same-ring producers still running
+    /// when this job was emitted; cleared on retirement to avoid ABA.
+    pipelined_slots: [u16; HW_SUBMISSION],
     /// The ring and hardware fence once the job runs.
     hw: Option<(u32, u32)>,
     /// Only valid while hw is present. Replaced on successful replay.
@@ -285,7 +286,7 @@ const EMPTY_JOB: Job = Job {
     },
     vm: None,
     deps: [const { None }; MAX_DEPS],
-    pipelined_input: None,
+    pipelined_slots: [u16::MAX; HW_SUBMISSION],
     hw: None,
     dispatch: DispatchTrace::EMPTY,
     fence: None,
@@ -560,7 +561,7 @@ impl Scheduler {
         job.desc.fence_context = state.fence_context;
         job.vm = vm;
         job.hw = None;
-        job.pipelined_input = None;
+        job.pipelined_slots = [u16::MAX; HW_SUBMISSION];
         job.fence = Some(fence);
         job.cookie = cookie;
         job.pool_ib = None;
@@ -661,22 +662,30 @@ impl Scheduler {
         producer.vm.is_some() && producer.fault.is_none() && producer.hw.is_some_and(|(on, _)| on == ring)
     }
 
-    // With two hardware credits there is at most one unfinished producer
-    // already on this ring when the consumer is dispatched.
-    fn pipelined_input(&self, slot: usize, ring: u32) -> Option<FenceRef> {
-        let producer = self.inflight[ring as usize].iter().flatten().next().copied()? as usize;
-        if !self.pipelines(producer, ring) {
-            return None;
+    /// Records the job-table slot of every unfinished same-ring producer this job depends
+    /// on so queue-reset recovery cancels any consumer whose producer was discarded.
+    fn pipelined_slots(&self, slot: usize, ring: u32) -> [u16; HW_SUBMISSION] {
+        let mut inputs = [u16::MAX; HW_SUBMISSION];
+        let mut count = 0usize;
+        for &entry in self.inflight[ring as usize].iter().flatten() {
+            let producer = entry as usize;
+            if !self.pipelines(producer, ring) {
+                continue;
+            }
+            let job = &self.jobs[producer];
+            let point = Self::fence_ref(job.entity as usize, job.seq);
+            let handle = job.fence.as_ref().map(Fence::handle);
+            let matched = self.jobs[slot].deps.iter().flatten().any(|dep| match dep {
+                Dependency::Job(fence) => *fence == point,
+                Dependency::Reservation { fence, .. } => handle == Some(fence.handle()),
+                _ => false,
+            });
+            if matched && count < HW_SUBMISSION {
+                inputs[count] = entry;
+                count += 1;
+            }
         }
-
-        let job = &self.jobs[producer];
-        let point = Self::fence_ref(job.entity as usize, job.seq);
-        let handle = job.fence.as_ref().map(Fence::handle);
-        self.jobs[slot].deps.iter().flatten().any(|dep| match dep {
-            Dependency::Job(fence) => *fence == point,
-            Dependency::Reservation { fence, .. } => handle == Some(fence.handle()),
-            _ => false,
-        }).then_some(point)
+        inputs
     }
 
     /// drm_sched_pick_best: an unbound entity takes the allowed ring with the least work,
@@ -889,9 +898,9 @@ impl Scheduler {
         // Cross-ring (SDMA, compute, video) and foreign fences completed before
         // run_one still require a pipeline/cache acquire on this ring, and any
         // still-running producer on this ring needs a hardware pipeline wait.
-        let pipelined_input = self.pipelined_input(slot, ring_id);
+        let pipelined_slots = self.pipelined_slots(slot, ring_id);
         self.jobs[slot].desc.explicit_sync |=
-            pipelined_input.is_some() || self.jobs[slot].deps.iter().any(Option::is_some);
+            pipelined_slots.iter().any(|&s| s != u16::MAX) || self.jobs[slot].deps.iter().any(Option::is_some);
         let mut desc = self.jobs[slot].desc;
 
         if let Some(vm) = self.jobs[slot].vm {
@@ -912,7 +921,7 @@ impl Scheduler {
         let place = self.inflight[ring_id as usize].iter_mut().find(|place| place.is_none()).ok_or(Error::Busy)?;
         *place = Some(slot as u16);
         self.jobs[slot].dispatch = dispatch;
-        self.jobs[slot].pipelined_input = pipelined_input;
+        self.jobs[slot].pipelined_slots = pipelined_slots;
         self.jobs[slot].hw = Some((ring_id, seq));
         self.jobs[slot].deadline_ms = self.timeouts.for_ring_type(ring_type).map(|ms| now_ms.saturating_add(ms));
         self.jobs[slot].guilty = false;
@@ -997,6 +1006,14 @@ impl Scheduler {
             }
 
             self.inflight[ring][place] = None;
+            let retired_slot = slot as u16;
+            for &other in self.inflight[ring].iter().flatten() {
+                for dep_slot in self.jobs[other as usize].pipelined_slots.iter_mut() {
+                    if *dep_slot == retired_slot {
+                        *dep_slot = u16::MAX;
+                    }
+                }
+            }
             let fault = self.jobs[slot].fault.take();
             self.finish(bridge, slot, fault, done);
             retired += 1;
@@ -1670,12 +1687,38 @@ impl Scheduler {
         let is_guilty = |slot: usize, entity: usize| {
             guilty_slot == Some(slot) || (entity >= FIRST_CONTEXT_ENTITY && guilty_entity == Some(entity))
         };
-        let failed_inputs = self.inflight[ring_id as usize].map(|entry| {
+        let mut failed_slots = self.inflight[ring_id as usize].map(|entry| {
             let slot = entry? as usize;
             let job = &self.jobs[slot];
             let entity = job.entity as usize;
-            (is_guilty(slot, entity) || job.fault.is_some()).then(|| Self::fence_ref(entity, job.seq))
+            (is_guilty(slot, entity) || job.fault.is_some()).then_some(slot as u16)
         });
+        let mut canceled_pipelined = [false; HW_SUBMISSION];
+        loop {
+            let mut progressed = false;
+            for place in 0..HW_SUBMISSION {
+                if canceled_pipelined[place] || failed_slots[place].is_some() {
+                    continue;
+                }
+                let Some(slot) = self.inflight[ring_id as usize][place].map(|s| s as usize) else {
+                    continue;
+                };
+                if self.jobs[slot]
+                    .pipelined_slots
+                    .iter()
+                    .copied()
+                    .filter(|&s| s != u16::MAX)
+                    .any(|input| failed_slots.contains(&Some(input)))
+                {
+                    canceled_pipelined[place] = true;
+                    failed_slots[place] = Some(slot as u16);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
 
         if let Some(entity) = guilty_entity {
             self.mark_entity_guilty(bridge, entity, done);
@@ -1684,7 +1727,7 @@ impl Scheduler {
         let mut innocent = [(0usize, 0u32); HW_SUBMISSION];
         let mut innocent_count = 0usize;
 
-        for place in 0..HW_SUBMISSION {
+        for (place, &canceled) in canceled_pipelined.iter().enumerate() {
             // Keep each replay candidate on the in-flight list. If submission
             // fails partway, retain its fence and memory until safe teardown.
             let slot = match self.inflight[ring_id as usize][place] {
@@ -1701,8 +1744,8 @@ impl Scheduler {
                 // those same accesses a second time on the recovered queue.
                 self.inflight[ring_id as usize][place] = None;
                 self.finish(bridge, slot, Some(error), done);
-            } else if self.jobs[slot].pipelined_input.is_some_and(|input| failed_inputs.contains(&Some(input))) {
-                // The producer was discarded. Replaying the consumer would
+            } else if canceled {
+                // A producer was discarded. Replaying the consumer would
                 // use an incomplete render target as if rendering succeeded.
                 self.inflight[ring_id as usize][place] = None;
                 self.finish(bridge, slot, Some(Error::Canceled), done);

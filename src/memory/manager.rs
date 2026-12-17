@@ -180,6 +180,10 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) job_pins: u64,
     /// Released buffers and closed VMs waiting for their last GPU users.
     pub(crate) reap_pending: bool,
+    /// Head of the singly-linked list of deferred released BOs (slot + 1, 0 for none).
+    pub(crate) released_head: u32,
+    /// Number of closed DRM files still waiting for in-flight VM jobs to finish.
+    pub(crate) closing_files: u32,
     /// Advances on every use; BoRecord::last_use samples it.
     pub(crate) use_clock: u64,
     /// The current CS reservation, 0 when none is active.
@@ -254,6 +258,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
             max_pfn: config.max_pfn,
             job_pins: 0,
             reap_pending: false,
+            released_head: 0,
+            closing_files: 0,
             use_clock: 0,
             active_epoch: 0,
             active_vm_owner: None,
@@ -361,6 +367,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         if record.vm.fences.is_idle(fences, Usage::Read) {
             self.finish_close(file);
         } else {
+            self.closing_files += 1;
             self.reap_pending = true;
         }
     }
@@ -591,20 +598,42 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// Tears down a released record once its GPU users have finished.
     pub(crate) fn reap_or_defer<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, id: BoId) {
-        if !self.try_destroy(bridge, fences, id) {
-            self.reap_pending = true;
+        if self.record(id).is_ok_and(|record| record.state == BoState::Released) && !self.try_destroy(bridge, fences, id) {
+            self.queue_released(id.slot as usize);
         }
+    }
+
+    fn queue_released(&mut self, slot: usize) {
+        if !self.bos[slot].in_released {
+            self.lru_unlink(slot);
+            self.bos[slot].lru_next = self.released_head;
+            self.bos[slot].in_released = true;
+            self.released_head = slot as u32 + 1;
+        }
+        self.reap_pending = true;
     }
 
     /// A userspace handle of a file was closed (amdgpu_gem_object_close): the file's
     /// mappings of that buffer go. A file holding a second handle to the same buffer
     /// loses them too; Mesa keeps one handle per buffer.
     pub fn gem_closed<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F, file: FileId, id: BoId) {
+        let _ = self.gem_closed_step(bridge, fences, file, id);
+    }
+
+    /// Non-blocking step of `gem_closed`: propagates `Error::Again` when `fences` asks
+    /// the caller to drop the global memory mutex before sleeping on a busy VM.
+    pub fn gem_closed_step<B: MemoryBridge, F: FenceOps>(
+        &mut self,
+        bridge: &mut B,
+        fences: &mut F,
+        file: FileId,
+        id: BoId,
+    ) -> Result<()> {
         self.handle_closed(file, id);
 
         let mut cursor = match self.record(id) {
             Ok(record) => record.mappings,
-            Err(_) => return,
+            Err(_) => return Ok(()),
         };
 
         while cursor != NIL {
@@ -612,9 +641,14 @@ impl<S: MemoryStorage> MemoryManager<S> {
             cursor = self.mappings.next_of_bo(index);
 
             if self.mappings.get(index).file == file {
-                let _ = self.unmap_one(bridge, fences, file, index);
+                match self.unmap_one(bridge, fences, file, index) {
+                    Ok(()) => {}
+                    Err(Error::Again) => return Err(Error::Again),
+                    Err(_) => {}
+                }
             }
         }
+        Ok(())
     }
 
     /// Frees a released buffer once nothing holds or uses it; false when it must wait.
@@ -688,25 +722,37 @@ impl<S: MemoryStorage> MemoryManager<S> {
     }
 
     /// Frees released buffers whose jobs have finished; called before each locked
-    /// operation, like TTM's delayed-destroy worker.
+    /// operation, like TTM's delayed-destroy worker. Walks only the deferred-released
+    /// list (O(k)) instead of the entire BO table.
     pub fn reap<B: MemoryBridge, F: FenceOps>(&mut self, bridge: &mut B, fences: &mut F) -> u32 {
         if !core::mem::take(&mut self.reap_pending) {
             return 0;
         }
         // Drop retired VM links first so their buffers can go in this sweep.
-        for index in 0..self.files.len() {
-            let file = &mut self.files[index];
-            if !file.open && file.vm.root != NO_TABLE {
-                if file.vm.fences.is_idle(fences, Usage::Read) {
-                    self.finish_close(FileId(index as u32));
-                } else {
-                    self.reap_pending = true;
+        if self.closing_files != 0 {
+            for index in 0..self.files.len() {
+                let file = &mut self.files[index];
+                if !file.open && file.vm.root != NO_TABLE {
+                    if file.vm.fences.is_idle(fences, Usage::Read) {
+                        self.finish_close(FileId(index as u32));
+                        self.closing_files = self.closing_files.saturating_sub(1);
+                    } else {
+                        self.reap_pending = true;
+                    }
                 }
             }
         }
 
         let mut freed = 0;
-        for slot in 0..self.bos.len() {
+        let mut cursor = core::mem::take(&mut self.released_head);
+        let mut remaining = 0u32;
+
+        while cursor != 0 {
+            let slot = cursor as usize - 1;
+            cursor = self.bos[slot].lru_next;
+            self.bos[slot].lru_next = 0;
+            self.bos[slot].in_released = false;
+
             if self.bos[slot].state != BoState::Released {
                 continue;
             }
@@ -716,10 +762,14 @@ impl<S: MemoryStorage> MemoryManager<S> {
             if self.try_destroy(bridge, fences, id) {
                 freed += 1;
             } else {
+                self.bos[slot].lru_next = remaining;
+                self.bos[slot].in_released = true;
+                remaining = slot as u32 + 1;
                 self.reap_pending = true;
             }
         }
 
+        self.released_head = remaining;
         freed
     }
 
@@ -783,7 +833,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
         let slot = id.slot as usize;
 
-        if self.bos.get(slot).is_some_and(|record| record.generation == id.generation) {
+        if self.bos.get(slot).is_some_and(|record| record.generation == id.generation && !record.in_released) {
             self.bos[slot].last_use = clock;
 
             // ttm_bo_move_to_lru_tail: used buffers go to the young end in O(1).
@@ -848,6 +898,43 @@ impl<S: MemoryStorage> MemoryManager<S> {
         self.record(id)?.fences.for_each(visit);
 
         Ok(())
+    }
+
+    /// Consumes a VM's one-shot flag recording that an unlisted `VM_ALWAYS_VALID`
+    /// SDMA clear completed since the previous CS and still needs one cache acquire.
+    pub fn take_clear_sync_pending(&mut self, file: FileId) -> Result<bool> {
+        Ok(core::mem::take(&mut self.file_mut(file)?.vm.clear_sync_pending))
+    }
+
+    /// Returns a buffer's kernel clear/copy fence for CS dependency collection.
+    /// Once the fence has signaled, clears `kernel_fence` and removes that completed
+    /// fence from `record.fences`, returning it one final time so the consuming CS
+    /// performs its cache invalidation without stalling every later CS forever.
+    pub fn consume_kernel_fence<F: FenceOps>(&mut self, id: BoId, fences: &mut F) -> Result<Option<FenceRef>> {
+        let clear = self.record(id)?.kernel_fence;
+        if let Some(fence) = clear {
+            if fences.is_signaled(&fence) {
+                let record = self.record_mut(id)?;
+                record.kernel_fence = None;
+                record.fences.remove_up_to(&fence);
+            }
+        }
+        Ok(clear)
+    }
+
+    /// Removes already-signaled external/kernel fences from a CS reservation's buffers
+    /// after the current submission has consumed them for its one-shot cache sync.
+    pub fn prune_consumed_fences(&mut self, entries: &[ReserveEntry], consumed: &[FenceRef]) {
+        if consumed.is_empty() {
+            return;
+        }
+        for entry in entries {
+            if let Ok(record) = self.record_mut(entry.bo.id) {
+                for fence in consumed {
+                    record.fences.remove_up_to(fence);
+                }
+            }
+        }
     }
 
     /// Backing changes for this exact allocation, for fault diagnostics.

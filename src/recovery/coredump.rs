@@ -266,7 +266,7 @@ fn write_ring_section<H: Hardware + GpuMemory + ?Sized>(
     // into the previous frame's padding. Anchor on the submitted tail to
     // capture both outstanding frames without growing the snapshot.
     let (anchor, lookback) = if ring_id == crate::submit::state::RING_GFX0 {
-        (wptr as u32, (ring.funcs.align_mask + 1) * crate::submit::sched::HW_SUBMISSION as u32)
+        (wptr as u32, (ring.funcs.align_mask + 1) * 2)
     } else {
         (rptr, RING_DUMP_DWORDS / 2)
     };

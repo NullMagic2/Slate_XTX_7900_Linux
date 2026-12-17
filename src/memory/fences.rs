@@ -157,12 +157,25 @@ impl FenceSet {
         Ok(())
     }
 
-    /// Drops every signalled fence.
-    pub fn prune<F: FenceOps>(&mut self, ops: &mut F) {
+    /// Drops every signalled fence; returns true when at least one slot was cleared.
+    pub fn prune<F: FenceOps>(&mut self, ops: &mut F) -> bool {
+        let mut pruned = false;
         for slot in self.slots.iter_mut() {
             let done = slot.as_ref().is_some_and(|held| ops.is_signaled(&held.fence));
 
             if done {
+                *slot = None;
+                pruned = true;
+            }
+        }
+        pruned
+    }
+
+    /// Removes any stored fence on `fence`'s timeline at or before `fence.seqno()`.
+    pub(crate) fn remove_up_to(&mut self, fence: &FenceRef) {
+        for slot in self.slots.iter_mut() {
+            if slot.as_ref().is_some_and(|held| held.fence.ring() == fence.ring() && held.fence.seqno() <= fence.seqno())
+            {
                 *slot = None;
             }
         }

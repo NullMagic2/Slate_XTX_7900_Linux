@@ -170,6 +170,9 @@ pub struct Vm {
     /// VM_ALWAYS_VALID buffers may be absent from CS lists. Track their initial
     /// async clear fences per timeline so multiple clears never overwrite one another.
     pub(crate) pending_clears: FenceSet,
+    /// True after a completed `pending_clears` SDMA fence was pruned before CS,
+    /// ensuring the next submission still performs one cache invalidation.
+    pub(crate) clear_sync_pending: bool,
     /// Bumped when translations were removed or changed; a job must flush its VMID's TLB
     /// when this differs from the value it last flushed for (vm->tlb_seq).
     pub tlb_sequence: u64,

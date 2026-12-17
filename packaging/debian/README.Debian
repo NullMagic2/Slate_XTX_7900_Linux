@@ -18,8 +18,9 @@ Desktop boot
 ------------
 Connect your monitor directly to the RX 7900 XTX before restarting. On a
 standard GRUB, systemd and initramfs-tools installation with a single 24 GB
-XTX and the normal first-entry boot default, select "Linux — Slate XTX 7900".
-The standard Linux entry stays first and boots amdgpu. Slate is opt-in.
+XTX and the normal first-entry boot default, "Linux — Slate XTX 7900" is
+installed first as the default entry. The standard Linux entry stays right
+below it and boots amdgpu.
 Other GPUs keep their normal drivers. Custom boot setups may stay in manual
 mode. Secure Boot may require enrollment of the DKMS signing key.
 

@@ -85,7 +85,7 @@ pub const MAX_CS_IBS: usize = GANG_SIZE * MAX_IBS_GFX;
 pub const MAX_CS_DEPS: usize = 64;
 pub const MAX_CS_POST_DEPS: usize = 64;
 /// Foreign fences kept as job dependencies; more are waited for before the submit.
-pub const FOREIGN_KEEP: usize = 4;
+pub const FOREIGN_KEEP: usize = 6;
 /// Fences of this device kept as dependencies of each job; the rest are waited for.
 pub const JOB_DEPS_KEEP: usize = MAX_DEPS - FOREIGN_KEEP - (GANG_SIZE - 1);
 /// Candidate fences collected before filtering (explicit and implicit).
@@ -317,9 +317,36 @@ fn parse_chunk<U: UserBridge, S: SyncBridge>(
     Ok(())
 }
 
-/// Resolves a syncobj input: single-context fences belonging to this device are recorded
-/// as `Dependency::OwnSync` (coalesced per fence_context, zero watch allocation) so
-/// `plan_submit` can elide redundant same-queue barriers and pipeline cross-entity work.
+/// Coalesces an own-device `(fence_context, seqno)` into `bufs.foreign`, returning true
+/// when stored (or merged) without needing a foreign wait/watch slot.
+fn keep_own_sync(
+    fence_context: u64,
+    seqno: u64,
+    parsed: &mut CsParsed,
+    bufs: &mut CsBuffers<'_>,
+) -> bool {
+    for slot in &mut bufs.foreign[..parsed.num_foreign] {
+        if let Some(Dependency::OwnSync { fence_context: ctx, seqno: seq }) = slot {
+            if *ctx == fence_context {
+                if seqno > *seq {
+                    *seq = seqno;
+                }
+                return true;
+            }
+        }
+    }
+    if parsed.num_foreign < FOREIGN_KEEP.min(bufs.foreign.len()) {
+        bufs.foreign[parsed.num_foreign] = Some(Dependency::OwnSync { fence_context, seqno });
+        parsed.num_foreign += 1;
+        return true;
+    }
+    false
+}
+
+/// Resolves a syncobj input: pre-signaled global stub fences are ignored (no GPU producer),
+/// and single-context fences belonging to this device are recorded as `Dependency::OwnSync`
+/// (coalesced per fence_context, zero watch allocation) so `plan_submit` can elide
+/// redundant same-queue barriers and pipeline cross-entity work.
 #[allow(clippy::too_many_arguments)]
 fn keep_syncobj_input<S: SyncBridge>(
     sync: &mut S,
@@ -333,20 +360,11 @@ fn keep_syncobj_input<S: SyncBridge>(
 ) -> Result<()> {
     let raw = sync.syncobj_fence(drm_file, handle, point, flags)?;
     let fence = FenceHold::adopt(sync, raw)?;
+    if sync.fence_is_stub(fence.handle()) {
+        return Ok(());
+    }
     if let Some((fence_context, seqno)) = sync.fence_own(fence.handle()) {
-        for slot in &mut bufs.foreign[..parsed.num_foreign] {
-            if let Some(Dependency::OwnSync { fence_context: ctx, seqno: seq }) = slot {
-                if *ctx == fence_context {
-                    if seqno > *seq {
-                        *seq = seqno;
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        if parsed.num_foreign < FOREIGN_KEEP.min(bufs.foreign.len()) {
-            bufs.foreign[parsed.num_foreign] = Some(Dependency::OwnSync { fence_context, seqno });
-            parsed.num_foreign += 1;
+        if keep_own_sync(fence_context, seqno, parsed, bufs) {
             return Ok(());
         }
     }
@@ -391,6 +409,14 @@ pub fn keep_reservation_fence<S: SyncBridge>(
     bufs: &mut CsBuffers<'_>,
     fence: FenceHold,
 ) -> Result<()> {
+    if sync.fence_is_stub(fence.handle()) {
+        return Ok(());
+    }
+    if let Some((fence_context, seqno)) = sync.fence_own(fence.handle()) {
+        if keep_own_sync(fence_context, seqno, parsed, bufs) {
+            return Ok(());
+        }
+    }
     parsed.has_sync_input = true;
     if bufs.foreign[..parsed.num_foreign].iter().flatten().any(|dep| dep.dma_handle() == Some(fence.handle())) {
         return Ok(());
@@ -444,6 +470,9 @@ pub struct Prepared {
     pub vm: VmBinding,
     pub entries: usize,
     pub implicit: [Option<FenceRef>; MAX_PLAN_DEPS],
+    /// True when an unlisted VM_ALWAYS_VALID SDMA clear completed before this CS
+    /// and still needs one cache invalidation on the target ring.
+    pub clear_sync: bool,
     /// What vcn_v4_0_ring_patch_cs_in_place found in the VCN IBs.
     pub vcn: VcnCheck,
 }
@@ -576,23 +605,23 @@ pub fn prepare_resolved_buffers<S: MemoryStorage, B: MemoryBridge, F: FenceOps>(
     vm.pending_clears.for_each(|clear, _write| {
         let _ = add_fence(&mut prepared.implicit, &mut implicit, *clear, fences);
     });
+    prepared.clear_sync = mm.take_clear_sync_pending(file).unwrap_or(false);
     for entry in entries {
         let mut overflow = false;
-        let mut collect = |fence| {
-            overflow |= !add_fence(&mut prepared.implicit, &mut implicit, fence, fences);
-        };
+        let clear = mm.consume_kernel_fence(entry.bo.id, fences);
         let result = if entry.bo.flags() & create::EXPLICIT_SYNC != 0 {
-            mm.record(entry.bo.id).map(|bo| {
-                if let Some(clear) = bo.kernel_fence {
-                    collect(clear);
+            clear.map(|clear| {
+                if let Some(clear) = clear {
+                    overflow |= !add_fence(&mut prepared.implicit, &mut implicit, clear, fences);
                 }
             })
         } else {
-            let clear = mm.record(entry.bo.id).map(|bo| bo.kernel_fence);
-            let collected = mm.for_each_fence(entry.bo.id, |fence, _write| collect(*fence));
+            let collected = mm.for_each_fence(entry.bo.id, |fence, _write| {
+                overflow |= !add_fence(&mut prepared.implicit, &mut implicit, *fence, fences);
+            });
             clear.and_then(|fence| {
                 if let Some(clear) = fence {
-                    collect(clear);
+                    overflow |= !add_fence(&mut prepared.implicit, &mut implicit, clear, fences);
                 }
                 collected
             })
@@ -724,6 +753,7 @@ impl Default for Prepared {
             vm: VmBinding::default(),
             entries: 0,
             implicit: [None; MAX_PLAN_DEPS],
+            clear_sync: false,
             vcn: VcnCheck::AnyInstance,
         }
     }
@@ -787,6 +817,9 @@ pub struct Plan {
     /// True when an input syncobj, cross-entity chunk dep or cross-owner/kernel fence was
     /// consumed (even if already signaled), requiring cache/pipeline acquire on dispatch.
     pub external_sync: bool,
+    /// Already-signaled cross-owner/kernel implicit fences consumed by this plan; pruned
+    /// from the CS reservation's buffers once pushed so later submits skip redundant syncs.
+    pub consumed_external: [Option<FenceRef>; 4],
 }
 
 impl Default for Plan {
@@ -803,6 +836,7 @@ impl Default for Plan {
             waits: [None; MAX_PLAN_DEPS],
             vcn_limit: None,
             external_sync: false,
+            consumed_external: [None; 4],
         }
     }
 }
@@ -855,7 +889,7 @@ pub fn plan_submit<B: ObjectBridge>(
         context_generation: ctx.generation(file, parsed.ctx_id).ok_or(Error::InvalidArgument)?,
         vram_lost: ctx.counters.vram_lost,
         gpu_reset: ctx.counters.gpu_reset,
-        external_sync: parsed.has_sync_input,
+        external_sync: parsed.has_sync_input || prepared.clear_sync,
         ..Plan::default()
     };
     let mut de_preempt = 0;
@@ -926,12 +960,16 @@ pub fn plan_submit<B: ObjectBridge>(
     // Implicit sync skips fences of the same file (AMDGPU_SYNC_NE_OWNER), while still
     // noting cross-owner and kernel SDMA fences (even if already signaled) so the target
     // ring invalidates private L1/GLK/GLI caches before reading updated buffers.
+    let mut consumed = 0usize;
     for fence in prepared.implicit.iter().flatten() {
         let owner = Scheduler::fence_entity(fence).and_then(|entity| ctx.entity_file(entity));
         if owner != Some(file) {
             plan.external_sync = true;
             if !sched.is_signaled(fence) {
                 add_dep(&mut candidates, &mut count, *fence, false)?;
+            } else if consumed < plan.consumed_external.len() {
+                plan.consumed_external[consumed] = Some(*fence);
+                consumed += 1;
             }
         }
     }

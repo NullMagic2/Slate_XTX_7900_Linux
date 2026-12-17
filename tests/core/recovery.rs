@@ -1574,7 +1574,8 @@ fn rc02_coredump_capture_cap_and_duplicate_suppression() {
     assert!(state.active);
     assert_eq!(state.captured, 1);
     let text = core::str::from_utf8(&oversized[..written]).unwrap();
-    assert!(text.contains("0600: c0023f00"));
+    let producer_line = format!("{producer:04x}: c0023f00");
+    assert!(text.contains(&producer_line));
     assert_eq!(text.matches("c0087600").count(), 8);
     assert_eq!(text.matches("c0064900").count(), 8);
     assert!(text.contains("trigger: job_timeout"));

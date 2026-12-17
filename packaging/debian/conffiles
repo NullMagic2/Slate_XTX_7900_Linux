@@ -1,3 +1,3 @@
 /etc/modprobe.d/slate-xtx-7900.conf
-remove-on-upgrade /etc/grub.d/09_slate_xtx
-/etc/grub.d/11_slate_xtx
+remove-on-upgrade /etc/grub.d/11_slate_xtx
+/etc/grub.d/09_slate_xtx

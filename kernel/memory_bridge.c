@@ -1881,7 +1881,7 @@ int slate_xtx_bridge_cs_batch_lock(u64 handle, u32 slots)
         if (ret)
             return ret;
     }
-    return 0;
+    return (int)batch->unique;
 }
 
 u32 slate_xtx_bridge_cs_batch_needs_relock(u64 handle)
