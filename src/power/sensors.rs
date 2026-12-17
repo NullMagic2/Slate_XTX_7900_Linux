@@ -150,6 +150,30 @@ impl Metrics {
         metrics
     }
 
+    /// smu_safe_u16_nn of AverageGfxActivity (0..=100).
+    pub const fn gpu_activity(&self) -> u16 {
+        if self.gfx_activity == NO_READING_U16 {
+            0
+        } else if self.gfx_activity > 100 {
+            100
+        } else {
+            self.gfx_activity
+        }
+    }
+
+    /// Clock-normalized active GFX throughput demand in MHz:
+    /// `gpu_activity (%) * active_gfxclk (MHz) / 100`.
+    /// Invariant to DPM clock scaling so a 60 FPS game reports the same work at
+    /// 800 MHz (72% busy -> 576 MHz) as at 2100 MHz (28% busy -> 588 MHz).
+    pub const fn gfx_busy_mhz(&self) -> u32 {
+        let clk = if self.avg_gfxclk_pre_ds != 0 && self.avg_gfxclk_pre_ds != NO_READING_U16 {
+            self.avg_gfxclk_pre_ds as u32
+        } else {
+            self.curr_clock[crate::ip::smu13::PPCLK_GFXCLK as usize]
+        };
+        (self.gpu_activity() as u32 * clk) / 100
+    }
+
     /// smu_safe_u16_nn of AverageUclkActivity.
     pub const fn mem_activity(&self) -> u16 {
         if self.uclk_activity == NO_READING_U16 {

@@ -3263,31 +3263,51 @@ fn service_power_work_holds_gfxoff_across_game_boost_and_respects_100ms_delay() 
     assert_eq!(next_power_work_delay_ms(&mut bound, 1_000), Some(GFXOFF_DELAY_MS));
     assert!(!bound.gfxoff.state);
 
-    // Sustained 3D game burst triggers power_work early at t = 1010:
-    // GFXOFF must stay held disallowed throughout active 3D gaming (no inter-frame
-    // GFXOFF power-gating stalls!) and tuned CUSTOM boost (bit 6) engages.
-    let last_frame_ms = 600 + (PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) * 16;
-    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
-        let _ = bound.smu.manager.note_gfx_activity(600 + i * 16);
+    // A 60 Hz simple desktop app burst with low GPU load (8% @ 800 MHz) must NOT trigger
+    // game boost, must NOT disallow GFXOFF, and must allow GFXOFF to engage at t = 1100.
+    bridge.smu.set_metrics_load(8, 800, 4);
+    for i in 0..PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 {
+        let _ = bound.smu.manager.note_gfx_activity(1_005 + i * 16);
     }
-    assert_eq!(next_power_work_delay_ms(&mut bound, 1_010), Some(0));
-    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, 1_010);
+    let disallows_before_desktop = bound.gfxoff.disallow_count;
+    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, 1_090);
     assert_eq!(gfxoff_res, Ok(false));
-    assert_eq!(next, Some(PowerManager::GFX_BOOST_IDLE_MS - (1_010 - last_frame_ms)));
+    assert_eq!(next, Some(10));
+    assert!(!bound.smu.manager.gfx_boost_active());
+    assert!(!bound.gfx_boost_gfxoff_held);
+    assert_eq!(bound.gfxoff.disallow_count, disallows_before_desktop);
+    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, 1_100);
+    assert_eq!(gfxoff_res, Ok(true));
+    assert!(bound.gfxoff.state, "simple desktop burst must not prevent GFXOFF entry");
+
+    // Sustained heavy 3D game burst (80% @ 1400 MHz) at t = 1600+ triggers power_work:
+    // GFXOFF must be disallowed and held throughout active 3D gaming (no inter-frame
+    // GFXOFF power-gating stalls!) and tuned CUSTOM boost (bit 6) engages.
+    bridge.smu.set_metrics_load(80, 1_400, 50);
+    let game_start = 1_600u64;
+    for i in 0..PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 {
+        let _ = bound.smu.manager.note_gfx_activity(game_start + i * 16);
+    }
+    let game_t = game_start + PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 * 16;
+    assert_eq!(next_power_work_delay_ms(&mut bound, game_t), Some(0));
+    let allows_before_game = bound.gfxoff.allow_count;
+    let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, game_t);
+    assert_eq!(gfxoff_res, Ok(false));
+    assert_eq!(next, Some(PowerManager::GFX_BOOST_IDLE_MS));
     assert!(!bound.gfxoff.state);
     assert!(bound.gfx_boost_gfxoff_held);
-    assert_eq!(bound.gfxoff.allow_count, 0);
+    assert_eq!(bound.gfxoff.allow_count, allows_before_game);
     assert_eq!(bound.smu.manager.profiles.workload_mask, (1 << 0) | (1 << 6));
 
     // Even well past 100 ms, GFXOFF must remain disallowed while active 3D boost is held.
-    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, 1_200);
+    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, game_t + 200);
     assert_eq!(gfxoff_res, Ok(false));
     assert!(!bound.gfxoff.state);
-    assert_eq!(bound.gfxoff.allow_count, 0);
+    assert_eq!(bound.gfxoff.allow_count, allows_before_game);
 
     // When the 5 s idle cooldown expires, boost drops back to BOOTUP_DEFAULT, releases
     // gfx_boost_gfxoff_held, and arms a fresh 100 ms GFXOFF settle window.
-    let idle_ms = last_frame_ms + PowerManager::GFX_BOOST_IDLE_MS;
+    let idle_ms = game_t + PowerManager::GFX_BOOST_IDLE_MS;
     let (gfxoff_res, next) = service_power_work(&mut bridge, &mut bound, idle_ms);
     assert_eq!(gfxoff_res, Ok(false));
     assert_eq!(next, Some(GFXOFF_DELAY_MS));

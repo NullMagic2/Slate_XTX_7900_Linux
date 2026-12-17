@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-38"
+deb_version="$version~$target-39"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -83,6 +83,7 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Replace submit-count-only game boost with a hardware-measured SMU workload classifier (GPU/memory utilization and clock-normalized busy MHz with 2-sample confirmation and 1 s recheck) so simple desktop apps never spin up clocks or wake GFXOFF while heavy 3D workflows boost cleanly.' \
         'Fix idle power and GFXOFF entry: stop 60 Hz vblank polling from re-arming pending GFXOFF timers, stop no-op per-client power clears on DRM file close from waking GFXOFF, lower DCN clocks and re-enable P-state switching immediately after flip completion via dc_post_update_surfaces_to_stream, and add a sub-30 FPS game-boost sustain threshold.' \
         'Install the Slate XTX GRUB script as 09_slate_xtx so Linux — Slate XTX 7900 is the first (default) GRUB boot entry while keeping the stock Linux entry below it.' \
         'Eliminate redundant per-submission GFX pipeline drains and cache wipes from completed SDMA clear fences and stub/own sync fences, raise hardware ring submission depth from 2 to 8, and make deferred BO reclamation O(k) without sleeping under the memory lock.' \

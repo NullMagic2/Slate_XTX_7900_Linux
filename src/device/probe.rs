@@ -2398,6 +2398,9 @@ pub fn service_power_work<B: ProbeBridge>(
     let mut boost_held = device.gfx_boost_gfxoff_held;
     let gfx_busy = device.sched.has_inflight_gfx(&device.submit) || device.userq.any_mapped();
     let res = with_power(bridge, device, |hw, power, gfxoff| {
+        // First inspect SMU hardware metrics (read-only DMA, no GFXOFF wake) to
+        // separate simple desktop UI redraws from genuine heavy 3D/compute demand.
+        power.evaluate_gfx_boost(hw, now_ms);
         if power.gfx_boost_transition_due(now_ms) {
             // Keep GFX awake across SMU workload-mask transitions so PMFW/RLC never
             // enters GFXOFF concurrently with a live DPM activity-monitor switch.
@@ -2410,7 +2413,7 @@ pub fn service_power_work<B: ProbeBridge>(
                 next_boost = power.gfx_boost_pending_delay_ms(now_ms);
             }
         } else {
-            next_boost = power.service_gfx_boost(hw, now_ms);
+            next_boost = power.gfx_boost_pending_delay_ms(now_ms);
             sync_gfx_boost_gfxoff(hw, power, gfxoff, &mut boost_held);
             // Respect GFXOFF's full 100 ms idle deadline and never allow GFXOFF
             // while a GFX or compute ring still has in-flight work.

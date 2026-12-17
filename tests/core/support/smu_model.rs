@@ -172,6 +172,14 @@ impl SmuModel {
         }
     }
 
+    /// Updates simulated hardware GPU/memory activity and pre-deep-sleep GFXCLK (MHz)
+    /// in the SMU metrics table (`AVG_GFXCLK_PRE_DS`, `AVG_GFX_ACTIVITY`, `AVG_UCLK_ACTIVITY`).
+    pub fn set_metrics_load(&mut self, gfx_activity: u16, gfxclk_pre_ds: u16, uclk_activity: u16) {
+        put16(&mut self.metrics, 54, gfxclk_pre_ds);
+        put16(&mut self.metrics, 104, gfx_activity);
+        put16(&mut self.metrics, 106, uclk_activity);
+    }
+
     fn owns(&self, dword: u32) -> bool {
         [
             self.reg53,

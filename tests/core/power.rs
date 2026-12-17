@@ -723,25 +723,27 @@ fn pm07_balanced_boosts_sustained_frames_and_cools_down_on_idle() {
     let mut block = bring_up(&mut hw);
     let power = &mut block.manager;
 
-    // Sparse desktop/browser redraws (< 15 submits per 500 ms) must stay in quiet BOOTUP_DEFAULT.
-    for i in 0..10u64 {
-        assert!(!power.note_gfx_activity(100 + i * 40));
+    // High-FPS simple desktop/browser redraws (60 Hz!) with low hardware GPU load (8% @ 800 MHz)
+    // must stay in quiet BOOTUP_DEFAULT and never pin clocks or disable GPO.
+    hw.smu.set_metrics_load(8, 800, 4);
+    for i in 0..30u64 {
+        let _ = power.note_gfx_activity(100 + i * 16);
     }
-    assert!(!power.gfx_boost_transition_due(500));
-    assert_eq!(power.service_gfx_boost(&mut hw, 500), None);
+    assert_eq!(power.service_gfx_boost(&mut hw, 580), None);
+    assert!(!power.gfx_boost_transition_due(580));
     assert_eq!(hw.smu.workload_mask, 1 << 0);
     assert!(!power.gfx_boost_active());
     assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
 
-    // Sustained 3D game throughput (15 submits within 500 ms) engages tuned CUSTOM (bit 6)
-    // and disables GPO throttling so partial-load / 60 FPS scenes ramp clocks smoothly.
-    let start = 1_000u64;
-    for i in 0..(PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) {
+    // Real heavy 3D game throughput (80% GPU load @ 1400 MHz) engages tuned CUSTOM (bit 6)
+    // and disables GPO throttling immediately on confirmation.
+    hw.smu.set_metrics_load(80, 1_400, 50);
+    let start = 1_200u64;
+    for i in 0..(PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 - 1) {
         assert!(!power.note_gfx_activity(start + i * 16));
     }
-    let trigger_ms = start + (PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) * 16;
+    let trigger_ms = start + (PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 - 1) * 16;
     assert!(power.note_gfx_activity(trigger_ms));
-    assert!(power.gfx_boost_transition_due(trigger_ms));
     assert_eq!(power.service_gfx_boost(&mut hw, trigger_ms), Some(PowerManager::GFX_BOOST_IDLE_MS));
     assert!(power.gfx_boost_active());
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
@@ -749,21 +751,18 @@ fn pm07_balanced_boosts_sustained_frames_and_cools_down_on_idle() {
     assert_eq!(power.profiles.user_profile, 0);
     assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], u32::from(smu_model::BASE_CLOCK_MHZ));
 
-    // Ongoing frames extend the active window without redundant wakeup requests.
-    let active_ms = trigger_ms + 1_000;
-    let messages = hw.smu.messages.len();
+    // Ongoing frames extend the active window on the 1 s hardware recheck even if
+    // boosted clocks lower raw % activity (e.g. 18% @ 1900 MHz = 342 MHz >= 300 MHz).
+    hw.smu.set_metrics_load(18, 1_900, 15);
+    let active_ms = trigger_ms + 1_100;
+    let mut recheck_woke = false;
     for frame in 0..30 {
-        assert!(!power.note_gfx_activity(active_ms - (29 - frame) * 16));
+        recheck_woke |= power.note_gfx_activity(active_ms - (29 - frame) * 16);
     }
-    assert!(!power.gfx_boost_transition_due(active_ms + 1_000));
-    assert_eq!(power.service_gfx_boost(&mut hw, active_ms + 1_000), Some(PowerManager::GFX_BOOST_IDLE_MS - 1_000));
+    assert!(recheck_woke);
+    assert_eq!(power.service_gfx_boost(&mut hw, active_ms), Some(PowerManager::GFX_BOOST_IDLE_MS));
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
-
-    assert_eq!(hw.smu.messages.len(), messages);
-    // Isolated redraws must not keep the previous game's boost alive.
-    for second in 1..5 {
-        assert!(!power.note_gfx_activity(active_ms + second * 1_000));
-    }
+    assert!(power.gfx_boost_active());
 
     // After GFX_BOOST_IDLE_MS with no game frames, boost drops back to quiet BOOTUP_DEFAULT + GPO=1.
     let idle_ms = active_ms + PowerManager::GFX_BOOST_IDLE_MS;
@@ -775,28 +774,39 @@ fn pm07_balanced_boosts_sustained_frames_and_cools_down_on_idle() {
     assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&1));
 
     // Power Saver (profile 2) never auto-boosts, and drops an active boost immediately.
+    hw.smu.set_metrics_load(85, 1_500, 50);
     let boost2 = idle_ms + 1_000;
-    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
+    for i in 0..PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 {
         power.note_gfx_activity(boost2 + i * 16);
     }
-    power.service_gfx_boost(&mut hw, boost2 + 400);
+    power.service_gfx_boost(&mut hw, boost2 + 200);
     assert_eq!(hw.smu.workload_mask, (1 << 0) | (1 << PROFILE_CUSTOM));
     power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "2").unwrap();
     assert!(!power.gfx_boost_active());
     assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
     assert_eq!(hw.smu.workload_mask, 1 << 2);
     assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&1));
-    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
+    for i in 0..PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 {
         assert!(!power.note_gfx_activity(boost2 + 1_000 + i * 16));
     }
 
-    // Gaming (profile 1) also engages active 3D boost + GPO=0 on sustained frames and cools on idle.
+    // Gaming (profile 1) also engages active 3D boost + GPO=0 on real 3D load and cools on idle,
+    // while still ignoring low-load desktop redraws.
     power.store(&mut hw, PowerSysfsAttr::PowerProfileMode, "1").unwrap();
-    let boost3 = boost2 + 2_000;
-    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
+    hw.smu.set_metrics_load(8, 800, 4);
+    let desktop3 = boost2 + 2_000;
+    for i in 0..PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 {
+        power.note_gfx_activity(desktop3 + i * 16);
+    }
+    assert_eq!(power.service_gfx_boost(&mut hw, desktop3 + 100), None);
+    assert!(!power.gfx_boost_active());
+
+    hw.smu.set_metrics_load(65, 1_400, 40);
+    let boost3 = desktop3 + 1_000;
+    for i in 0..PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 {
         power.note_gfx_activity(boost3 + i * 16);
     }
-    assert_eq!(power.service_gfx_boost(&mut hw, boost3 + 400), Some(PowerManager::GFX_BOOST_IDLE_MS - (400 - (PowerManager::GFX_BOOST_MIN_SUBMITS as u64 - 1) * 16)));
+    assert_eq!(power.service_gfx_boost(&mut hw, boost3 + 100), Some(PowerManager::GFX_BOOST_IDLE_MS));
     assert!(power.gfx_boost_active());
     assert_eq!(hw.smu.workload_mask, (1 << PROFILE_FULLSCREEN3D) | (1 << PROFILE_CUSTOM));
     assert_eq!(hw.smu.sent(PPSMC_MSG_SET_GPO_ALLOW).last(), Some(&0));
@@ -808,6 +818,7 @@ fn pm07_paced_games_use_board_clocks_and_respect_plan_changes() {
         let mut hw = PowerHw::new();
         let mut block = bring_up(&mut hw);
         let power = &mut block.manager;
+        hw.smu.set_metrics_load(80, 1_400, 50);
         let before = hw.smu.messages.len();
         let maxima = hw.smu.soft_max.clone();
         let mut minima = hw.smu.soft_min.clone();
@@ -844,6 +855,7 @@ fn pm07_balanced_handles_missing_base_clock_and_disabled_gfx_dpm() {
         let mut hw = PowerHw::new();
         let mut block = bring_up(&mut hw);
         let power = &mut block.manager;
+        hw.smu.set_metrics_load(80, 1_400, 50);
         power.info.base_clock_ac = 0;
         power.dpm.populate_umd_state_clk(&power.info);
         if !enabled {
@@ -866,6 +878,7 @@ fn pm07_paced_boost_retries_release_and_skips_stale_work() {
     let mut hw = PowerHw::new();
     let mut block = bring_up(&mut hw);
     let power = &mut block.manager;
+    hw.smu.set_metrics_load(80, 1_400, 50);
     for frame in 0..15 {
         power.note_gfx_activity(frame * 34);
     }
@@ -1072,43 +1085,64 @@ fn pp_features_lists_every_feature_and_writes_enable_and_disable_the_difference(
 }
 
 #[test]
-fn game_boost_sustain_keeps_active_boost_across_sub_30fps_heavy_scenes() {
+fn game_boost_classifier_rejects_desktop_spikes_sustains_sub_30fps_and_drops_on_browser() {
     let mut hw = PowerHw::new();
     let mut block = bring_up(&mut hw);
     let power = &mut block.manager;
 
-    // Below GFX_BOOST_MIN_SUBMITS (15) in 500 ms: desktop bursts must not enter boost.
-    for i in 0..10u64 {
-        assert!(!power.note_gfx_activity(1_000 + i * 40));
+    // 1. Transient moderate spike (50% @ 800 MHz for 1 sample, then drops to 6% 250 ms later)
+    //    must be rejected by the 2-sample confirmation window.
+    hw.smu.set_metrics_load(50, 800, 15);
+    for i in 0..PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 {
+        let _ = power.note_gfx_activity(1_000 + i * 16);
     }
-    assert!(power.service_gfx_boost(&mut hw, 1_400).is_none());
+    assert_eq!(power.service_gfx_boost(&mut hw, 1_100), Some(PowerManager::GFX_BOOST_CONFIRM_MS));
     assert!(!power.gfx_boost_active());
 
-    // A sustained 3D game burst (>= 15 submits in 500 ms) enters boost.
-    let mut triggered = false;
-    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
-        triggered |= power.note_gfx_activity(2_000 + i * 16);
+    hw.smu.set_metrics_load(6, 800, 4);
+    let _ = power.note_gfx_activity(1_300);
+    assert_eq!(power.service_gfx_boost(&mut hw, 1_350), None);
+    assert!(!power.gfx_boost_active());
+
+    // 2. Sustained moderate-heavy 3D scene (50% @ 1000 MHz = 500 MHz) confirms across 2 samples.
+    hw.smu.set_metrics_load(50, 1_000, 30);
+    for i in 0..PowerManager::GFX_BOOST_PROBE_SUBMITS as u64 {
+        let _ = power.note_gfx_activity(2_000 + i * 16);
     }
-    assert!(triggered);
-    assert!(power.service_gfx_boost(&mut hw, 2_300).is_some());
+    assert_eq!(power.service_gfx_boost(&mut hw, 2_100), Some(PowerManager::GFX_BOOST_CONFIRM_MS));
+    assert!(!power.gfx_boost_active());
+    let _ = power.note_gfx_activity(2_320);
+    assert_eq!(power.service_gfx_boost(&mut hw, 2_350), Some(PowerManager::GFX_BOOST_IDLE_MS));
     assert!(power.gfx_boost_active());
     assert_eq!(power.profiles.workload_mask, (1 << 0) | (1 << 6));
 
-    // Heavy scene dips below 30 FPS (e.g. ~16 FPS -> 8 submits per 500 ms, which is
-    // >= GFX_BOOST_SUSTAIN_SUBMITS = 5 and < GFX_BOOST_MIN_SUBMITS = 15) for 7 seconds:
-    // boost must stay active instead of expiring at 5 s and dropping clocks mid-fight.
+    // 3. Heavy scene dips below 30 FPS (~16 FPS) while GPU remains heavily loaded (90% @ 2200 MHz):
+    //    periodic 1 s rechecks keep boost active indefinitely instead of dropping mid-fight.
+    hw.smu.set_metrics_load(90, 2_200, 70);
     let mut t = 2_400u64;
     while t < 9_500 {
-        let _ = power.note_gfx_activity(t);
+        if power.note_gfx_activity(t) {
+            assert!(power.service_gfx_boost(&mut hw, t).is_some());
+        }
         t += 62;
     }
-    assert!(power.service_gfx_boost(&mut hw, 9_500).is_some());
     assert!(power.gfx_boost_active());
     assert_eq!(power.profiles.workload_mask, (1 << 0) | (1 << 6));
 
-    // Once the game actually stops submitting for GFX_BOOST_IDLE_MS (5 s), boost drops cleanly.
-    let idle = t + PowerManager::GFX_BOOST_IDLE_MS;
-    assert!(power.service_gfx_boost(&mut hw, idle).is_none());
-    assert!(!power.gfx_boost_active());
+    // 4. User exits game and immediately scrolls a 60 Hz browser (5% @ 1900 MHz = 95 MHz):
+    //    even though submits keep arriving at 60 Hz, hardware rechecks see low load and
+    //    drop boost cleanly after GFX_BOOST_IDLE_MS (5 s)!
+    hw.smu.set_metrics_load(5, 1_900, 3);
+    let switch_ms = t;
+    let mut now = switch_ms;
+    while now < switch_ms + PowerManager::GFX_BOOST_IDLE_MS + 1_200 {
+        if power.note_gfx_activity(now) {
+            let _ = power.service_gfx_boost(&mut hw, now);
+        }
+        now += 16;
+    }
+    let _ = power.service_gfx_boost(&mut hw, now);
+    assert!(!power.gfx_boost_active(), "switching to a 60 Hz browser must release game boost");
     assert_eq!(power.profiles.workload_mask, 1 << 0);
+    assert_eq!(hw.smu.soft_min[&PPCLK_GFXCLK], 0);
 }
