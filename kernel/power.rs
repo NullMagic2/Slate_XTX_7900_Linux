@@ -275,12 +275,14 @@ impl Drop for AwakeGuard {
 }
 
 /// After interrupt service or a GFXOFF release, with the device lock held: arms
-/// `power_work` for the earliest pending GFXOFF or game-boost deadline.
+/// `power_work` only when a newly-pending GFXOFF delay does not yet have a timer
+/// armed. Calling `mod_delayed_work` on every 60 Hz vblank IRQ when a deadline is
+/// already armed would keep postponing GFXOFF entry indefinitely.
 pub(crate) fn poll(index: usize, device: &mut ProbedDevice) {
     if !SLOTS.get(index).is_some_and(|slot| slot.attached.load(Ordering::Acquire)) {
         return;
     }
-    if probe::gfxoff_delay_pending(device) {
+    if probe::gfxoff_delay_unarmed(device) {
         // SAFETY: reads the monotonic millisecond clock.
         let now_ms = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
         arm_power_work_locked(index, device, now_ms);
@@ -290,6 +292,9 @@ pub(crate) fn poll(index: usize, device: &mut ProbedDevice) {
 /// Sets or clears (`plan == 0`) a per-file power plan vote; called outside the memory lock.
 pub(crate) fn set_app_power(index: usize, file: u32, plan: u8) -> Result<()> {
     with_device(index, |bridge, device| {
+        if plan == 0 && !device.smu.manager.has_app_power_vote(file) {
+            return Ok(());
+        }
         let _active = AwakeGuard::if_active(index, bridge.pdev)?;
         let res = probe::set_app_power_plan(bridge, device, file, plan);
         poll(index, device);

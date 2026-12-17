@@ -2477,11 +2477,14 @@ pub fn set_app_power_plan<B: ProbeBridge>(
     file: u32,
     plan: u8,
 ) -> Result<(), Error> {
+    if !device.smu.manager.update_app_power_vote(file, plan)? {
+        return Ok(());
+    }
     let mut boost_held = device.gfx_boost_gfxoff_held;
     let res = with_power(bridge, device, |hw, power, gfxoff| {
         gfxoff.supported = power.supported & crate::ip::smu13::features::GFXOFF != 0;
         gfxoff.request(hw, &mut power.mailbox)?;
-        let res = power.set_app_power_plan(hw, file, plan);
+        let res = power.sync_app_power(hw);
         sync_gfx_boost_gfxoff(hw, power, gfxoff, &mut boost_held);
         let _ = gfxoff.release();
         res
@@ -2522,6 +2525,11 @@ pub fn next_power_work_delay_ms(device: &mut ProbedDevice, now_ms: u64) -> Optio
 /// True when a GFXOFF release left the delayed enable to be armed.
 pub fn gfxoff_delay_pending(device: &ProbedDevice) -> bool {
     device.gfxoff.delay_pending && device.gfxoff.req_count == 0 && !device.gfxoff.state
+}
+
+/// True when a GFXOFF release has not yet been stamped with a deadline and armed on `power_work`.
+pub fn gfxoff_delay_unarmed(device: &ProbedDevice) -> bool {
+    gfxoff_delay_pending(device) && device.gfxoff.delay_deadline_ms.is_none()
 }
 
 /// One GFXOFF request or release made outside the lifecycle (a register debugfs read,

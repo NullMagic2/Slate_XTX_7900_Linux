@@ -1070,3 +1070,45 @@ fn pp_features_lists_every_feature_and_writes_enable_and_disable_the_difference(
     assert!(!power.sysfs_visible(PowerSysfsAttr::OdClkVoltage));
     let _ = OdFanFile::FanCurve;
 }
+
+#[test]
+fn game_boost_sustain_keeps_active_boost_across_sub_30fps_heavy_scenes() {
+    let mut hw = PowerHw::new();
+    let mut block = bring_up(&mut hw);
+    let power = &mut block.manager;
+
+    // Below GFX_BOOST_MIN_SUBMITS (15) in 500 ms: desktop bursts must not enter boost.
+    for i in 0..10u64 {
+        assert!(!power.note_gfx_activity(1_000 + i * 40));
+    }
+    assert!(power.service_gfx_boost(&mut hw, 1_400).is_none());
+    assert!(!power.gfx_boost_active());
+
+    // A sustained 3D game burst (>= 15 submits in 500 ms) enters boost.
+    let mut triggered = false;
+    for i in 0..PowerManager::GFX_BOOST_MIN_SUBMITS as u64 {
+        triggered |= power.note_gfx_activity(2_000 + i * 16);
+    }
+    assert!(triggered);
+    assert!(power.service_gfx_boost(&mut hw, 2_300).is_some());
+    assert!(power.gfx_boost_active());
+    assert_eq!(power.profiles.workload_mask, (1 << 0) | (1 << 6));
+
+    // Heavy scene dips below 30 FPS (e.g. ~16 FPS -> 8 submits per 500 ms, which is
+    // >= GFX_BOOST_SUSTAIN_SUBMITS = 5 and < GFX_BOOST_MIN_SUBMITS = 15) for 7 seconds:
+    // boost must stay active instead of expiring at 5 s and dropping clocks mid-fight.
+    let mut t = 2_400u64;
+    while t < 9_500 {
+        let _ = power.note_gfx_activity(t);
+        t += 62;
+    }
+    assert!(power.service_gfx_boost(&mut hw, 9_500).is_some());
+    assert!(power.gfx_boost_active());
+    assert_eq!(power.profiles.workload_mask, (1 << 0) | (1 << 6));
+
+    // Once the game actually stops submitting for GFX_BOOST_IDLE_MS (5 s), boost drops cleanly.
+    let idle = t + PowerManager::GFX_BOOST_IDLE_MS;
+    assert!(power.service_gfx_boost(&mut hw, idle).is_none());
+    assert!(!power.gfx_boost_active());
+    assert_eq!(power.profiles.workload_mask, 1 << 0);
+}

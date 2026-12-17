@@ -34,6 +34,7 @@
 #include "../uapi/drm/amdgpu_drm.h"
 #include "dm.h"
 #include "inc/core_types.h"
+#include "inc/hw/clk_mgr.h"
 #include "inc/hw/timing_generator.h"
 #include "dc_dmub_srv.h"
 #include "inc/link_enc_cfg.h"
@@ -1341,6 +1342,24 @@ static void slate_dm_commit_tail(struct drm_atomic_state *state)
     slate_dm_commit_audio(dm, state);
     drm_atomic_helper_commit_hw_done(state);
     drm_atomic_helper_wait_for_flip_done(drm, state);
+
+    /* Lower DCN clocks and re-enable UCLK/FCLK P-state switching immediately after the
+     * flip completes (amdgpu_dm_atomic_commit_tail), rather than leaving clocks raised
+     * until a subsequent non-cursor flip if the desktop goes idle. */
+    if (!dm->lost && dm->hw_ready && dm->dc && READ_ONCE(dm->dc->optimized_required)) {
+        mutex_lock(&dm->dc_lock);
+        if (!dm->lost && dm->hw_ready && dm->dc && dm->dc->optimized_required)
+            dc_post_update_surfaces_to_stream(dm->dc);
+        if (modeset_needed && dm->dc->clk_mgr) {
+            const struct dc_clocks *clks = &dm->dc->clk_mgr->clks;
+
+            drm_info(drm, "DCN clocks post-commit: pstate=%d fclk_pstate=%d dramclk=%d kHz dcfclk=%d kHz dispclk=%d kHz\n",
+                     clks->p_state_change_support, clks->fclk_p_state_change_support,
+                     clks->dramclk_khz, clks->dcfclk_khz, clks->dispclk_khz);
+        }
+        mutex_unlock(&dm->dc_lock);
+    }
+
     drm_atomic_helper_cleanup_planes(drm, state);
 }
 

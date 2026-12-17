@@ -3496,3 +3496,61 @@ fn own_syncobj_same_queue_elides_cache_wipe_and_cross_entity_pipelines_on_same_r
     remove(&mut bridge, &mut bound);
     assert_no_live_owners();
 }
+
+#[test]
+fn idle_gfxoff_survives_noop_app_power_clear_and_unarmed_poll_check() {
+    use slate_xtx::device::probe::{
+        gfxoff_delay_pending, gfxoff_delay_unarmed, next_power_work_delay_ms, service_power_work,
+        set_app_power_plan,
+    };
+    use slate_xtx::power::gfxoff::GFXOFF_DELAY_MS;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+
+    // Initially a GFXOFF release is pending with no deadline stamped yet.
+    assert!(gfxoff_delay_pending(&bound));
+    assert!(gfxoff_delay_unarmed(&bound));
+
+    // Stamping the deadline marks it armed so 60 Hz vblank poll() won't keep pushing it back.
+    assert_eq!(next_power_work_delay_ms(&mut bound, 1_000), Some(GFXOFF_DELAY_MS));
+    assert!(gfxoff_delay_pending(&bound));
+    assert!(!gfxoff_delay_unarmed(&bound));
+
+    // After the 100 ms window expires, GFXOFF engages.
+    let (gfxoff_res, _) = service_power_work(&mut bridge, &mut bound, 1_000 + GFXOFF_DELAY_MS);
+    assert_eq!(gfxoff_res, Ok(true));
+    assert!(bound.gfxoff.state);
+
+    // Closing an unrelated DRM client (plan == 0 with no prior vote) must NOT wake GFXOFF.
+    let disallows_before = bound.gfxoff.disallow_count;
+    assert!(!bound.smu.manager.has_app_power_vote(99));
+    set_app_power_plan(&mut bridge, &mut bound, 99, 0).unwrap();
+    assert!(bound.gfxoff.state, "no-op app power clear must leave GFXOFF enabled");
+    assert_eq!(bound.gfxoff.disallow_count, disallows_before);
+
+    // Setting a real per-app override (Performance = 3) wakes GFXOFF and applies it;
+    // adding/removing a lower-priority vote (Power Saving = 1) that does not change the
+    // winning override must NOT wake GFXOFF once GFXOFF has re-entered.
+    set_app_power_plan(&mut bridge, &mut bound, 99, 3).unwrap();
+    assert!(bound.smu.manager.has_app_power_vote(99));
+    assert_eq!(bound.gfxoff.disallow_count, disallows_before + 1);
+    assert!(gfxoff_delay_unarmed(&bound));
+    assert_eq!(next_power_work_delay_ms(&mut bound, 2_000), Some(GFXOFF_DELAY_MS));
+    assert!(!gfxoff_delay_unarmed(&bound));
+    assert_eq!(service_power_work(&mut bridge, &mut bound, 2_000 + GFXOFF_DELAY_MS).0, Ok(true));
+    assert!(bound.gfxoff.state);
+
+    let disallows_mid = bound.gfxoff.disallow_count;
+    set_app_power_plan(&mut bridge, &mut bound, 100, 1).unwrap();
+    assert!(bound.gfxoff.state, "non-winning app power vote must not wake GFXOFF");
+    assert_eq!(bound.gfxoff.disallow_count, disallows_mid);
+    set_app_power_plan(&mut bridge, &mut bound, 100, 0).unwrap();
+    assert!(bound.gfxoff.state, "clearing non-winning app power vote must not wake GFXOFF");
+    assert_eq!(bound.gfxoff.disallow_count, disallows_mid);
+
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
+}

@@ -447,10 +447,17 @@ impl PowerManager {
     /// Fifteen submissions span 14 frame intervals, leaving room for jitter at 30 FPS.
     pub const GFX_BOOST_WINDOW_MS: u64 = 500;
     pub const GFX_BOOST_MIN_SUBMITS: u16 = 15;
+    /// Once boost is active, a lower sustain threshold prevents heavy scenes dipping below
+    /// 30 FPS from dropping out of boost mid-fight and spiraling into GFXOFF between frames.
+    pub const GFX_BOOST_SUSTAIN_SUBMITS: u16 = 5;
     pub const GFX_BOOST_IDLE_MS: u64 = 5_000;
 
     pub fn gfx_boost_active(&self) -> bool {
         self.gfx_boost_profile.is_some()
+    }
+
+    pub fn has_app_power_vote(&self, file: u32) -> bool {
+        file.checked_add(1).is_some_and(|key| self.app_power_votes.iter().any(|slot| slot.0 == key))
     }
 
     fn effective_app_plan(&self) -> u8 {
@@ -460,6 +467,16 @@ impl PowerManager {
             .map(|&(_, plan)| plan)
             .max()
             .unwrap_or(0)
+    }
+
+    fn target_app_override(&self) -> Option<usize> {
+        match self.effective_app_plan() {
+            1 => Some(profiles::PROFILE_POWERSAVING),
+            2 => Some(profiles::PROFILE_BOOTUP_DEFAULT),
+            3 => Some(profiles::PROFILE_FULLSCREEN3D),
+            4 => Some(profiles::PROFILE_COMPUTE),
+            _ => None,
+        }
     }
 
     fn effective_base_profile(&self) -> usize {
@@ -475,14 +492,36 @@ impl PowerManager {
             )
     }
 
-    fn sync_app_power<H: Hardware + GpuMemory + ?Sized>(&mut self, hw: &mut H) -> Result<()> {
-        let target = match self.effective_app_plan() {
-            1 => Some(profiles::PROFILE_POWERSAVING),
-            2 => Some(profiles::PROFILE_BOOTUP_DEFAULT),
-            3 => Some(profiles::PROFILE_FULLSCREEN3D),
-            4 => Some(profiles::PROFILE_COMPUTE),
-            _ => None,
-        };
+    /// Updates the in-memory per-application power vote without touching hardware.
+    /// Returns `true` when the effective profile override changed and `sync_app_power`
+    /// must apply the transition with GFX awake.
+    pub fn update_app_power_vote(&mut self, file: u32, plan: u8) -> Result<bool> {
+        let key = file.checked_add(1).ok_or(Error::InvalidArgument)?;
+        if plan > 4 {
+            return Err(Error::InvalidArgument);
+        }
+        if plan == 0 {
+            let mut cleared = false;
+            for slot in &mut self.app_power_votes {
+                if slot.0 == key {
+                    *slot = (0, 0);
+                    cleared = true;
+                }
+            }
+            return Ok(cleared && self.profiles.app_override != self.target_app_override());
+        }
+        if let Some(existing) = self.app_power_votes.iter_mut().find(|slot| slot.0 == key) {
+            existing.1 = plan;
+        } else if let Some(empty) = self.app_power_votes.iter_mut().find(|slot| slot.0 == 0) {
+            *empty = (key, plan);
+        } else {
+            return Err(Error::NoSpace);
+        }
+        Ok(self.profiles.app_override != self.target_app_override())
+    }
+
+    pub fn sync_app_power<H: Hardware + GpuMemory + ?Sized>(&mut self, hw: &mut H) -> Result<()> {
+        let target = self.target_app_override();
         if self.profiles.app_override == target {
             return Ok(());
         }
@@ -502,26 +541,10 @@ impl PowerManager {
         file: u32,
         plan: u8,
     ) -> Result<()> {
-        let key = file.checked_add(1).ok_or(Error::InvalidArgument)?;
-        if plan > 4 {
-            return Err(Error::InvalidArgument);
+        if self.update_app_power_vote(file, plan)? {
+            self.sync_app_power(hw)?;
         }
-        if plan == 0 {
-            for slot in &mut self.app_power_votes {
-                if slot.0 == key {
-                    *slot = (0, 0);
-                }
-            }
-            return self.sync_app_power(hw);
-        }
-        if let Some(existing) = self.app_power_votes.iter_mut().find(|slot| slot.0 == key) {
-            existing.1 = plan;
-        } else if let Some(empty) = self.app_power_votes.iter_mut().find(|slot| slot.0 == 0) {
-            *empty = (key, plan);
-        } else {
-            return Err(Error::NoSpace);
-        }
-        self.sync_app_power(hw)
+        Ok(())
     }
 
     /// A paced game can be idle between frames even when each frame is clock limited.
@@ -598,7 +621,12 @@ impl PowerManager {
         } else {
             self.gfx_boost_burst = self.gfx_boost_burst.saturating_add(1);
         }
-        if self.gfx_boost_burst < Self::GFX_BOOST_MIN_SUBMITS {
+        let threshold = if self.gfx_boost_active() || self.gfx_boost_wanted {
+            Self::GFX_BOOST_SUSTAIN_SUBMITS
+        } else {
+            Self::GFX_BOOST_MIN_SUBMITS
+        };
+        if self.gfx_boost_burst < threshold {
             return false;
         }
         self.gfx_boost_last_ms = now_ms;
