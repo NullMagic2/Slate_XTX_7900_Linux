@@ -140,6 +140,19 @@ pub struct MemoryStats {
     pub gtt_used_pages: u64,
 }
 
+/// The buffer a validation could not place, for the kernel log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusedBuffer {
+    pub error: Error,
+    pub mib: u64,
+    pub flags: u64,
+    pub domain: Domain,
+    pub preferred: u32,
+    pub allowed: u32,
+    /// Created by a desktop client.
+    pub desktop: bool,
+}
+
 /// (used, capacity) of each fixed table and the room in each domain; see table_use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TableUse {
@@ -208,6 +221,11 @@ pub struct MemoryManager<S: MemoryStorage> {
     pub(crate) validate_limit: u64,
     /// Set by evictions and pressure fallbacks; the restore work runs while it is set.
     pub(crate) restore_armed: bool,
+    /// The buffer whose validation last failed, for the kernel log.
+    pub(crate) last_refused: Option<RefusedBuffer>,
+    /// An eviction found only buffers of files whose user queues run and asked for
+    /// their suspension: the placement that failed can succeed once they are off.
+    pub(crate) suspension_requested: bool,
     /// VRAM pages currently held inside the scanout window.
     pub(crate) scanout_pages: u64,
     /// Set when restore skipped buffers only their owners' context may move back.
@@ -276,6 +294,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
             moved_bytes: 0,
             validate_limit: u64::MAX,
             restore_armed: false,
+            suspension_requested: false,
+            last_refused: None,
             scanout_pages: 0,
             owner_restore_pending: false,
             bo_hint: 0,
@@ -284,6 +304,32 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
     /// How full each fixed table and each memory domain is, for the log line of a
     /// submission that ran out of memory.
+    /// True once after an eviction asked user queues to suspend instead of moving a
+    /// buffer. TTM waits on the eviction fence there; the caller drops the memory lock,
+    /// waits and tries its placement again.
+    pub fn take_suspension_requested(&mut self) -> bool {
+        core::mem::take(&mut self.suspension_requested)
+    }
+
+    /// The buffer whose validation last failed.
+    pub fn peek_last_refused(&self) -> Option<RefusedBuffer> {
+        self.last_refused
+    }
+
+    pub(crate) fn note_refused_buffer(&mut self, id: BoId, error: Error) {
+        if let Ok(record) = self.record(id) {
+            self.last_refused = Some(RefusedBuffer {
+                error,
+                mib: record.size >> 20,
+                flags: record.flags,
+                domain: record.domain,
+                preferred: record.preferred,
+                allowed: record.allowed,
+                desktop: self.ledger.is_desktop(crate::reserve::ledger::ClientId::from_raw(record.client)),
+            });
+        }
+    }
+
     pub fn table_use(&self) -> TableUse {
         TableUse {
             bos: (self.bos.iter().filter(|record| record.state != BoState::Free).count() as u32, self.bos.len() as u32),

@@ -151,7 +151,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
                 // Suspend only the queues covering one candidate. A later attempt
                 // must check again before moving it, even if the queues just stopped.
                 if let Some(id) = deferred {
-                    self.user_queues_running(bridge, id, true);
+                    self.suspension_requested |= self.user_queues_running(bridge, id, true);
                 }
                 self.note_refused();
                 return Ok(false);
@@ -205,7 +205,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             let Some(gtt_victim) = candidate else {
                 if let Some(id) = deferred {
-                    self.user_queues_running(bridge, id, true);
+                    self.suspension_requested |= self.user_queues_running(bridge, id, true);
                 }
                 return Ok(());
             };

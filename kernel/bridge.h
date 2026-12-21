@@ -69,6 +69,7 @@ SLATE_RUST_EXPORT void slate_xtx_rust_memory_work(u64 cookie);
 SLATE_RUST_EXPORT int slate_xtx_rust_gem_pin_peer(u64 cookie, u64 id);
 SLATE_RUST_EXPORT int slate_xtx_rust_gem_export_run(u64 cookie, u64 id, u64 offset, u64 *bar_offset, u64 *bytes);
 SLATE_RUST_EXPORT int slate_xtx_rust_pm_prepare(u64 cookie);
+SLATE_RUST_EXPORT void slate_xtx_rust_pm_complete(u64 cookie);
 SLATE_RUST_EXPORT int slate_xtx_rust_pm_freeze(u64 cookie);
 SLATE_RUST_EXPORT void slate_xtx_rust_pm_thaw(u64 cookie);
 SLATE_RUST_EXPORT int slate_xtx_rust_gem_fault(u64 cookie, u64 id, u64 page, u64 vmf);
@@ -120,6 +121,8 @@ SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_log(u32 level, const u8 *message, u6
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_pci_set_cookie(u64 pdev, u64 cookie);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_pci_enable(u64 pdev, u64 *handle);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_pci_disable(u64 handle);
+SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_pci_save_state(u64 pdev);
+SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_pci_restore_state(u64 pdev);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_map_bar(u64 pdev, u32 bar, u32 write_combined, u64 *handle);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_unmap_bar(u64 handle);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_vram_bar_facts(u64 pdev, u64 *length, u64 *possible_sizes, u32 *root_window_above_4g);

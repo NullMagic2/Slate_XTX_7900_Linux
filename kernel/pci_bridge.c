@@ -125,6 +125,19 @@ void slate_xtx_bridge_pci_disable(u64 handle)
     pci_disable_device(slate_xtx_pdev(handle));
 }
 
+int slate_xtx_bridge_pci_save_state(u64 pdev)
+{
+    return pci_save_state(slate_xtx_pdev(pdev));
+}
+
+void slate_xtx_bridge_pci_restore_state(u64 pdev)
+{
+    struct pci_dev *device = slate_xtx_pdev(pdev);
+
+    pci_restore_state(device);
+    pci_set_master(device);
+}
+
 int slate_xtx_bridge_map_bar(u64 pdev, u32 bar, u32 write_combined, u64 *handle)
 {
     struct pci_dev *device = slate_xtx_pdev(pdev);
@@ -511,6 +524,11 @@ static int slate_xtx_pm_prepare(struct device *dev)
     return slate_xtx_rust_pm_prepare(slate_xtx_pm_cookie(dev));
 }
 
+static void slate_xtx_pm_complete(struct device *dev)
+{
+    slate_xtx_rust_pm_complete(slate_xtx_pm_cookie(dev));
+}
+
 static int slate_xtx_sleep(struct device *dev, const char *phase)
 {
     u64 cookie = slate_xtx_pm_cookie(dev);
@@ -606,6 +624,7 @@ static int slate_xtx_pm_runtime_resume(struct device *dev)
 /* Memory phases (MM10) and the hardware phases (PM06) in dev_pm_ops order. */
 static const struct dev_pm_ops slate_xtx_pm_ops = {
     .prepare = slate_xtx_pm_prepare,
+    .complete = slate_xtx_pm_complete,
     .suspend = slate_xtx_pm_suspend,
     .resume = slate_xtx_pm_resume,
     .freeze = slate_xtx_pm_freeze,

@@ -523,7 +523,9 @@ pub fn pin_scanout(cookie: u64, raw: u64, offset: &mut u64) -> i32 {
         _ => return Error::NoDevice.to_errno(),
     };
 
-    match with_memory(index, |state| state.manager.pin_scanout(&mut state.bridge, &mut state.fences, id)) {
+    match crate::memory::with_memory_placing(index, |state| {
+        state.manager.pin_scanout(&mut state.bridge, &mut state.fences, id)
+    }) {
         Some(Ok(at)) => {
             *offset = at;
             0

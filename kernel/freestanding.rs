@@ -104,6 +104,8 @@ extern "C" {
     fn slate_xtx_bridge_pci_set_cookie(pdev: u64, cookie: u64);
     fn slate_xtx_bridge_pci_enable(pdev: u64, handle: *mut u64) -> i32;
     fn slate_xtx_bridge_pci_disable(handle: u64);
+    fn slate_xtx_bridge_pci_save_state(pdev: u64) -> i32;
+    fn slate_xtx_bridge_pci_restore_state(pdev: u64);
     fn slate_xtx_bridge_map_bar(pdev: u64, bar: u32, write_combined: u32, handle: *mut u64) -> i32;
     fn slate_xtx_bridge_vram_bar_facts(
         pdev: u64,
@@ -836,6 +838,17 @@ impl ProbeBridge for KernelProbe {
 
     fn resuming_from_s3(&self) -> bool {
         power::resuming_from_s3(self.pdev)
+    }
+
+    fn pci_save_state(&mut self) -> Result<(), Error> {
+        // SAFETY: pdev is the live bound pci_dev during resume.
+        let status = unsafe { slate_xtx_bridge_pci_save_state(self.pdev) };
+        if status < 0 { Err(Error::from_errno(status as i64)) } else { Ok(()) }
+    }
+
+    fn pci_restore_state(&mut self) {
+        // SAFETY: pdev is the live bound pci_dev during resume.
+        unsafe { slate_xtx_bridge_pci_restore_state(self.pdev) };
     }
 
     fn vcnfw_log(&self) -> bool {
@@ -1804,6 +1817,11 @@ pub unsafe extern "C" fn slate_xtx_rust_gem_export_run(
 #[no_mangle]
 pub extern "C" fn slate_xtx_rust_pm_prepare(cookie: u64) -> i32 {
     memory::pm_prepare(cookie)
+}
+
+#[no_mangle]
+pub extern "C" fn slate_xtx_rust_pm_complete(cookie: u64) {
+    memory::pm_complete(cookie);
 }
 
 #[no_mangle]

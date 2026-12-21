@@ -383,11 +383,24 @@ pub struct Soc21Common {
     /// adev->cg_flags and adev->pg_flags: which gating features this part supports.
     pub cg_flags: u64,
     pub pg_flags: u32,
+    /// Set by `resume_blocks` after checking/resetting an active PSP on S3/s2idle wake
+    /// so `resume` skips a redundant 100 ms SOL sample.
+    pub reset_done_for_resume: bool,
 }
 
 impl Soc21Common {
     /// A block before early_init, usable in a static.
-    pub const EMPTY: Soc21Common = Soc21Common { rev_id: 0, external_rev_id: 0, cg_flags: 0, pg_flags: 0 };
+    pub const EMPTY: Soc21Common =
+        Soc21Common { rev_id: 0, external_rev_id: 0, cg_flags: 0, pg_flags: 0, reset_done_for_resume: false };
+
+    /// soc21_need_reset_on_resume: samples the PSP sign-of-life register twice, 100 ms
+    /// apart. A moving counter means PSP is still running (s2idle or aborted S3), so a
+    /// Mode1 reset is required before re-initializing IP blocks.
+    pub fn need_reset_on_resume<C: CommonContext + ?Sized>(hw: &mut C) -> Result<bool> {
+        let first = hw.read(MP0_SMN_C2PMSG_81)?;
+        hw.sleep_ms(SOL_SAMPLE_GAP_MS);
+        Ok(hw.read(MP0_SMN_C2PMSG_81)? != first)
+    }
 
     /// soc21_need_reset_on_resume: a dGPU whose S3 suspend was aborted still has the
     /// PSP running, so its sign-of-life register moves between two samples.
@@ -396,9 +409,7 @@ impl Soc21Common {
             return Ok(false);
         }
 
-        let first = hw.read(MP0_SMN_C2PMSG_81)?;
-        hw.sleep_ms(SOL_SAMPLE_GAP_MS);
-        Ok(hw.read(MP0_SMN_C2PMSG_81)? != first)
+        Self::need_reset_on_resume(hw)
     }
 }
 
@@ -454,7 +465,8 @@ impl<C: CommonContext> IpBlock<C> for Soc21Common {
     }
 
     fn resume(&mut self, hw: &mut C) -> Result<()> {
-        if Self::aborted_s3(hw)? {
+        let already_checked = core::mem::take(&mut self.reset_done_for_resume);
+        if !already_checked && Self::aborted_s3(hw)? {
             // Do not initialize blocks over a half-suspended running PSP.
             return Err(Error::NoDevice);
         }

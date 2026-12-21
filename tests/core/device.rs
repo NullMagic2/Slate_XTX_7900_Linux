@@ -219,6 +219,12 @@ struct FakeBridge {
     smu: smu_model::SmuModel,
     /// The vcnfw_log parameter this bridge reports.
     vcnfw_log: bool,
+    /// True while testing S3/s2idle resume checks.
+    in_s3: bool,
+    /// Optional sequence of MP0_SMN_C2PMSG_81 (PSP SOL) samples to return.
+    sol_ticks: Vec<u32>,
+    pci_saved: u32,
+    pci_restored: u32,
 }
 
 /// The SMU model keeps its tables in the PSP model's sparse VRAM.
@@ -408,6 +414,10 @@ impl FakeBridge {
             card: posted_card(),
             registers: HashMap::new(),
             vcnfw_log: false,
+            in_s3: false,
+            sol_ticks: Vec::new(),
+            pci_saved: 0,
+            pci_restored: 0,
             hdp_posts: 0,
             tlb_ready: tlb_ready_dwords(),
             fills: Vec::new(),
@@ -448,6 +458,19 @@ impl ProbeBridge for FakeBridge {
         self.vcnfw_log
     }
 
+    fn resuming_from_s3(&self) -> bool {
+        self.in_s3
+    }
+
+    fn pci_save_state(&mut self) -> Result<(), Error> {
+        self.pci_saved += 1;
+        Ok(())
+    }
+
+    fn pci_restore_state(&mut self) {
+        self.pci_restored += 1;
+    }
+
     fn enable_device(&mut self) -> Result<u64, Error> {
         self.step(ProbeStage::PciEnabled, 1, "enable".to_string())
     }
@@ -479,6 +502,14 @@ impl ProbeBridge for FakeBridge {
 
     fn mmio_read32(&mut self, bar: u64, dword: u32) -> Result<u32, Error> {
         assert_eq!(bar, BAR_HANDLE);
+
+        if !self.sol_ticks.is_empty() {
+            let mut map = IpMap::new();
+            parse(&reference_image(), &mut map).unwrap();
+            if resolve(&map, slate_xtx::regs::mp0_13_0_0::MP0_SMN_C2PMSG_81, 0) == Ok(dword) {
+                return Ok(self.sol_ticks.remove(0));
+            }
+        }
 
         if self.vram.is_some() {
             if let Some(value) = self.psp.read(dword) {
@@ -2246,6 +2277,51 @@ fn system_suspend_and_resume_repost_the_card_and_bring_every_ring_back() {
     assert!(bound.submit.accel_working);
     assert!(gfxoff_delay_pending(&bound), "late_init gated GFX again");
     assert_eq!(gated(&mut bridge), (3, 3));
+}
+
+#[test]
+fn s2idle_or_aborted_s3_resume_resets_active_psp_via_mode1_and_restores_all_rings() {
+    use slate_xtx::device::probe::{resume_blocks, suspend_blocks};
+    use slate_xtx::ip::smu13::DEBUGSMC_MSG_MODE1_RESET;
+    use slate_xtx::submit::state::{NUM_RINGS, RING_KIQ};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    take_events();
+    let mut bridge = FakeBridge::with_image(None);
+    let (mut bound, _) = recovery_device(&mut bridge);
+    let blocks = bound.ip_status.iter().filter(|status| status.hw).count();
+
+    suspend_blocks(&mut bridge, &mut bound).unwrap();
+    assert!(bound.ip_status.iter().all(|status| !status.hw));
+
+    // Simulate s2idle / aborted S3: PCIe power was never cut, BIOS scratch 7 still claims
+    // posted, and PSP sign-of-life (MP0_SMN_C2PMSG_81) is still ticking between samples.
+    let psp = resolve(&bound.ip_map, MP0_SMN_C2PMSG_35, 0).unwrap();
+    bridge.card.borrow_mut().insert(psp, PSP_BOOTLOADER_READY);
+    bridge.card.borrow_mut().remove(&(REG_HELPER as u32));
+    bridge.in_s3 = true;
+    bridge.sol_ticks = vec![100, 101];
+    bridge.smu.debug_messages.clear();
+
+    resume_blocks(&mut bridge, &mut bound).unwrap();
+
+    assert_eq!(bridge.pci_saved, 1, "PCI config space saved before Mode1 reset");
+    assert_eq!(bridge.pci_restored, 1, "PCI config space restored after Mode1 reset");
+    assert_eq!(
+        bridge.smu.debug_messages,
+        vec![(DEBUGSMC_MSG_MODE1_RESET, 0)],
+        "SMU debug mailbox received Mode1 reset"
+    );
+    assert_eq!(bridge.card.borrow()[&(REG_HELPER as u32)], HELPER_VALUE, "VBIOS asic_init ran unconditionally after Mode1");
+    assert_eq!(bound.ip_status.iter().filter(|status| status.hw).count(), blocks);
+    assert!(bound.smu.manager.dpm_enabled);
+    assert!(bound.submit.accel_working);
+    for id in 0..NUM_RINGS {
+        assert_eq!(bound.submit.is_ready(id), id != RING_KIQ, "ring {id} ready after Mode1 resume");
+    }
+
+    remove(&mut bridge, &mut bound);
+    assert_no_live_owners();
 }
 
 #[test]

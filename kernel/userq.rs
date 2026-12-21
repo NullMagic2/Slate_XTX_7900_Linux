@@ -123,6 +123,18 @@ impl FileBits {
             .is_some_and(|word| word.load(Ordering::Acquire) & (1 << (file.index() % 64)) != 0)
     }
 
+    /// Visits every set bit without clearing it.
+    fn for_each(&self, mut visit: impl FnMut(FileId)) {
+        for (word_index, word) in self.words.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                visit(FileId((word_index * 64 + bit) as u32));
+            }
+        }
+    }
+
     /// Takes every set bit, calling visit with each file.
     fn take_all(&self, mut visit: impl FnMut(FileId)) {
         for (word_index, word) in self.words.iter().enumerate() {
@@ -146,6 +158,9 @@ static EVICT_REQUESTED: [FileBits; MAX_DEVICES] = [const { FileBits::new() }; MA
 static RESTORE_NOW: [FileBits; MAX_DEVICES] = [const { FileBits::new() }; MAX_DEVICES];
 /// Per device: files with KFD SVM ranges to map again before their queues return (KF11).
 static SVM_STALE: [FileBits; MAX_DEVICES] = [const { FileBits::new() }; MAX_DEVICES];
+/// True from pm_prepare through pm_resume/pm_complete so background restore work cannot
+/// re-arm user queues while VRAM is being evicted for system sleep.
+static SUSPENDING: [AtomicBool; MAX_DEVICES] = [const { AtomicBool::new(false) }; MAX_DEVICES];
 
 /// A KFD SVM range's pages are about to change (svm_range_evict with XNACK off), maybe
 /// from reclaim: the file's queues come off before the notifier returns, and the resume
@@ -213,6 +228,9 @@ pub(crate) fn enable_works(index: usize) {
 /// right after; taking the memory lock here would put the GEM release path on remove's
 /// stack for nothing.
 pub fn detach(index: usize) {
+    if let Some(flag) = SUSPENDING.get(index) {
+        flag.store(false, Ordering::Release);
+    }
     if let Some(flag) = ATTACHED.get(index) {
         flag.store(false, Ordering::Release);
         // SAFETY: index is a device slot; no lock is held while the works are waited for.
@@ -1061,6 +1079,11 @@ pub fn fence_signaled(index: usize, fence: &FenceRef) -> Option<bool> {
 /// The eviction fence's suspend worker: the queues' last fences are waited for
 /// (bounded), the queues are unmapped, and the resume work brings them back later.
 pub fn evict_for_move(index: usize, file: FileId) -> Result<()> {
+    evict_for_move_inner(index, file, true)
+}
+
+#[inline(never)]
+fn evict_for_move_inner(index: usize, file: FileId, rearm_restore: bool) -> Result<()> {
     let mut last = [None; EVICT_FENCES];
     let armed = with_device(index, |_, device| {
         let armed = device.userq.process(file.0).is_some_and(|process| process.eviction.is_armed());
@@ -1115,7 +1138,9 @@ pub fn evict_for_move(index: usize, file: FileId) -> Result<()> {
     }
 
     sync_armed(index, file);
-    arm_resume(index, RESTORE_DELAY_MS);
+    if rearm_restore {
+        arm_resume(index, RESTORE_DELAY_MS);
+    }
     if failed {
         return Err(Error::Busy);
     }
@@ -1240,6 +1265,9 @@ fn hang_work_run(index: usize) {
 /// amdgpu_userq_restore_worker for every process evicted long enough ago, or at once
 /// for one that signals.
 fn resume_work_run(index: usize) {
+    if SUSPENDING.get(index).is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return;
+    }
     if let Some(bits) = EVICT_REQUESTED.get(index) {
         bits.take_all(|file| {
             let _ = evict_for_move(index, file);
@@ -1342,6 +1370,47 @@ pub fn file_close(cookie: u64, file: u32) {
     });
 }
 
+/// dev_pm_ops prepare: synchronously unmaps and disarms every running user/KFD queue
+/// before VRAM eviction starts, pausing background restore work until pm_resume or
+/// pm_complete so VRAM eviction never fails with EBUSY and aborts S3 deep sleep.
+#[inline(never)]
+pub fn prepare_suspend(index: usize) -> Result<()> {
+    if let Some(flag) = SUSPENDING.get(index) {
+        flag.store(true, Ordering::Release);
+    }
+    // SAFETY: index is a live device slot; cancels pending userq works outside driver locks.
+    unsafe { slate_xtx_bridge_userq_works_cancel(index as u32) };
+    if let Some(bits) = EVICT_REQUESTED.get(index) {
+        bits.take_all(|_| {});
+    }
+
+    let mut outcome = Ok(());
+    if let Some(bits) = ARMED.get(index) {
+        bits.for_each(|file| {
+            if outcome.is_ok() {
+                outcome = evict_for_move_inner(index, file, false);
+            }
+        });
+    }
+    if outcome.is_err() {
+        complete_suspend(index);
+    }
+    outcome
+}
+
+/// dev_pm_ops complete (and prepare error unwind): re-enables userq restore work and
+/// schedules restoration of any user/KFD processes evicted during prepare_suspend.
+pub fn complete_suspend(index: usize) {
+    if let Some(flag) = SUSPENDING.get(index) {
+        flag.store(false, Ordering::Release);
+    }
+    let has_pending =
+        with_device(index, |_, device| device.userq.restore_pending().next().is_some()).unwrap_or(false);
+    if has_pending {
+        arm_resume(index, 0);
+    }
+}
+
 /// amdgpu_userq_suspend, from the power code before the blocks suspend; KFD's SMI
 /// readers hear their queues leave (kgd2kfd_suspend).
 pub fn suspend(index: usize, s0ix: bool) -> Result<()> {
@@ -1364,6 +1433,7 @@ pub fn resume(index: usize, s0ix: bool) -> Result<()> {
     .unwrap_or(Ok(()));
     report_runtime(index);
     crate::kfd::note_suspend(index, false);
+    complete_suspend(index);
     resumed
 }
 

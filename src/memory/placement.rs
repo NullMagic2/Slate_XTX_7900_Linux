@@ -1063,7 +1063,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
         for entry in entries {
             result = self.validate_one(bridge, fences, entry.bo.id);
 
-            if result.is_err() {
+            if let Err(error) = result {
+                self.note_refused_buffer(entry.bo.id, error);
                 break;
             }
         }
@@ -1108,7 +1109,8 @@ impl<S: MemoryStorage> MemoryManager<S> {
             if record.state == BoState::Live && record.vm_owner == Some(file) {
                 let id = BoId { slot: slot as u32, generation: record.generation };
                 result = self.validate_one(bridge, fences, id);
-                if result.is_err() {
+                if let Err(error) = result {
+                    self.note_refused_buffer(id, error);
                     break;
                 }
             }

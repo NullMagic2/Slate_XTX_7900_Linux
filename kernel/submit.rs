@@ -646,7 +646,13 @@ fn note_no_memory(stage: &str, state: Option<&MemoryState>, error: Error) -> Err
 
         if count < 8 || count.is_multiple_of(256) {
             match state.map(|state| state.manager.table_use()) {
-                Some(tables) => log(LOG_INFO, format_args!("CS out of memory at {} (#{}): {:?}", stage, count + 1, tables)),
+                Some(tables) => {
+                    log(LOG_INFO, format_args!("CS out of memory at {} (#{}): {:?}", stage, count + 1, tables));
+                    // Its own line: the kernel log truncates long ones.
+                    if let Some(buffer) = state.and_then(|state| state.manager.peek_last_refused()) {
+                        log(LOG_INFO, format_args!("CS out of memory (#{}): {:?}", count + 1, buffer));
+                    }
+                }
                 None => log(LOG_INFO, format_args!("CS out of memory at {} (#{})", stage, count + 1)),
             }
         }
@@ -754,6 +760,8 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
         None => &mut entries_inline[..count],
     };
     let mut attempt = 0u8;
+    let mut queues_leaving = false;
+    let mut queues_deadline = 0u64;
     let leader = loop {
         if reservations.0 != 0 {
             // Every gang member needs an IB. A single-IB submission publishes just one fence.
@@ -783,11 +791,19 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
                     return Err(Error::Again);
                 }
             }
-            let reservation = cs::prepare_resolved_buffers(
+            state.manager.take_suspension_requested();
+            let reservation = match cs::prepare_resolved_buffers(
                 &mut state.manager, &mut state.bridge, &mut state.fences,
                 FileId(file), &parsed, entries, prepared,
-            )
-            .map_err(|error| note_no_memory("buffer validation", Some(state), error))?;
+            ) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    // The room this job needs is held by a process whose user queues are
+                    // being taken off the hardware: ttm_bo_validate waits for that.
+                    queues_leaving = error == Error::OutOfMemory && state.manager.take_suspension_requested();
+                    return Err(if queues_leaving { error } else { note_no_memory("buffer validation", Some(state), error) });
+                }
+            };
             let video = cs::prepare_video(&state.manager, &mut state.bridge, FileId(file), &parsed, &mut bufs, prepared);
             if let Err(error) = video {
                 state.manager.release(reservation);
@@ -812,6 +828,16 @@ fn cs_ioctl(index: usize, cookie: u64, file: u32, drm_file: u64, arg: &mut [u8])
                 // SAFETY: unlocks current reservations outside the memory mutex before relocking.
                 unsafe { crate::slate_xtx_bridge_cs_batch_unlock(reservations.0) };
                 attempt = 1;
+            }
+            Err(Error::OutOfMemory) if core::mem::take(&mut queues_leaving) => {
+                if !crate::memory::queues_wait(&mut queues_deadline) {
+                    break Err(note_no_memory("waiting for user queues to leave", None, Error::OutOfMemory))?;
+                }
+                if reservations.0 != 0 {
+                    // SAFETY: as above; the suspend work needs these reservations free.
+                    unsafe { crate::slate_xtx_bridge_cs_batch_unlock(reservations.0) };
+                }
+                crate::memory::queues_sleep();
             }
             other => break other?,
         }

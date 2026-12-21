@@ -211,6 +211,12 @@ pub trait ProbeBridge {
     fn resuming_from_s3(&self) -> bool {
         false
     }
+    /// Saves PCI config space before an ASIC Mode1 reset on resume.
+    fn pci_save_state(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Restores PCI config space and bus mastering after an ASIC Mode1 reset on resume.
+    fn pci_restore_state(&mut self) {}
     /// The vcnfw_log parameter (amdgpu_vcnfw_log): VCN firmware logging, off by default.
     fn vcnfw_log(&self) -> bool {
         false
@@ -2575,9 +2581,16 @@ pub fn shutdown_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice
 /// then the IB tests. Memory comes back after this (memory::resume_memory).
 pub fn resume_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) -> Result<(), Error> {
     let registers = device.objects.handle(ProbeStage::RegistersMapped).ok_or(Error::NoDevice)?;
-    bridge.trace_pm("resume POST check");
-    repost_if_needed(bridge, device, registers)
-        .inspect_err(|e| bridge.log_info(format_args!("resume POST: {:?}", e)))?;
+    let posted_via_reset = if bridge.resuming_from_s3() {
+        reset_if_psp_active_on_resume(bridge, device, registers)?
+    } else {
+        false
+    };
+    if !posted_via_reset {
+        bridge.trace_pm("resume POST check");
+        repost_if_needed(bridge, device, registers)
+            .inspect_err(|e| bridge.log_info(format_args!("resume POST: {:?}", e)))?;
+    }
 
     let mut parts = recovery_parts(device).ok_or(Error::NoDevice)?;
     bridge.trace_pm("resume IP blocks");
@@ -2614,6 +2627,56 @@ pub fn resume_blocks<B: ProbeBridge>(bridge: &mut B, device: &mut ProbedDevice) 
         s.accel_working = tested.is_ok();
         tested
     })?
+}
+
+/// soc21_need_reset_on_resume + Mode1 ASIC reset: when waking from s2idle or an aborted
+/// S3 where PCIe never lost power, PSP is still running over half-suspended IP blocks.
+/// Reset the ASIC via SMU Mode1 (with PCI state save/restore) and run VBIOS ASIC_INIT
+/// unconditionally so IP block resume starts from a clean hardware state instead of
+/// failing with ENODEV.
+#[inline(never)]
+fn reset_if_psp_active_on_resume<B: ProbeBridge>(
+    bridge: &mut B,
+    device: &mut ProbedDevice,
+    bar: u64,
+) -> Result<bool, Error> {
+    const PSP_MODE1_CMD_ID: u32 = 0x0007_0000;
+
+    let needs_reset = with_power(bridge, device, |hw, _, _| Soc21Common::need_reset_on_resume(hw))??;
+    if !needs_reset {
+        device.common.reset_done_for_resume = true;
+        return Ok(false);
+    }
+
+    bridge.log_info(format_args!(
+        "system wake: PSP still active (s2idle or aborted S3), performing Mode1 reset"
+    ));
+    bridge.pci_save_state()?;
+
+    let reset_res = with_power(bridge, device, |hw, _, _| -> Result<(), Error> {
+        if crate::ip::smu13::check_fw_status(hw).is_ok() {
+            crate::ip::smu13::send_debug_message(hw, crate::ip::smu13::DEBUGSMC_MSG_MODE1_RESET, 0)?;
+        } else {
+            hw.write(crate::regs::mp0_13_0_0::MP0_SMN_C2PMSG_64, PSP_MODE1_CMD_ID)?;
+        }
+        CommonContext::sleep_ms(hw, crate::ip::smu13::MODE1_RESET_WAIT_MS);
+        Ok(())
+    });
+    bridge.pci_restore_state();
+    reset_res??;
+
+    device.smu.manager.mailbox.restart();
+    device.submit.mes.sched_ready = false;
+    device.submit.ready = 0;
+
+    let image = device.vbios.ok_or(Error::NoDevice)?;
+    bridge.trace_pm("resume POST after Mode1");
+    post_card(bridge, &device.objects, image, &device.ip_map, bar).map_err(|failure| {
+        bridge.log_info(format_args!("resume Mode1 ASIC_INIT failed: {:?}", failure));
+        Error::from_errno(failure.to_errno() as i64)
+    })?;
+    device.common.reset_done_for_resume = true;
+    Ok(true)
 }
 
 /// amdgpu_device_need_post on resume: BIOS scratch 7 says asic_init has not run (the

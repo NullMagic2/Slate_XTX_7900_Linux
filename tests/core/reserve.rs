@@ -1165,6 +1165,47 @@ fn eviction_waits_for_a_requesters_own_running_queue() {
 }
 
 #[test]
+fn a_validation_blocked_by_running_queues_succeeds_once_they_are_suspended() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences) = manager_with(0, KernelFloor::default());
+    let desktop = open(&mut manager, &mut bridge, 1);
+    let compute = open(&mut manager, &mut bridge, 2);
+    // A buffer with no fallback domain: VRAM or nothing.
+    let vram_only = CreateRequest { flags: create::DISCARDABLE, ..request(16 * MIB, DOMAIN_VRAM) };
+    let (surface, _) = manager.create(&mut bridge, &mut fences, desktop, &vram_only).unwrap();
+    let model = CreateRequest { flags: create::VM_ALWAYS_VALID, ..request(24 * MIB, DOMAIN_VRAM) };
+    let mut weights = Vec::new();
+    while domain(&manager, surface) == Domain::Vram {
+        weights.push(manager.create(&mut bridge, &mut fences, compute, &model).unwrap().0);
+    }
+    bridge.running_queue = Some(compute);
+    bridge.now_ns += 10 * SECOND;
+
+    let entries = [ReserveEntry { bo: manager.bo_ref(surface).unwrap(), usage: Usage::Read }];
+    let reservation = manager.reserve(&entries).unwrap();
+    assert!(!manager.take_suspension_requested());
+    let refused = manager.validate(&mut bridge, &mut fences, &reservation, &entries);
+    manager.release(reservation);
+    // Nothing of the running process moved; its queues were asked to stop instead, and
+    // the caller is told that waiting will help.
+    assert_eq!(refused, Err(Error::OutOfMemory));
+    assert!(bridge.queue_suspensions >= 1);
+    assert!(manager.take_suspension_requested());
+    assert!(!manager.take_suspension_requested());
+    let buffer = manager.peek_last_refused().unwrap();
+    assert_eq!((buffer.mib, buffer.allowed, buffer.error), (16, DOMAIN_VRAM, Error::OutOfMemory));
+
+    bridge.running_queue = None;
+    validate(&mut manager, &mut bridge, &mut fences, surface);
+    assert_eq!(domain(&manager, surface), Domain::Vram);
+    assert!(!manager.take_suspension_requested());
+    assert!(weights.iter().any(|id| domain(&manager, *id) != Domain::Vram));
+    for file in [desktop, compute] {
+        manager.file_close(&mut bridge, &mut fences, file);
+    }
+}
+
+#[test]
 fn closing_an_exporter_does_not_transfer_old_charges_to_the_next_client() {
     let _guard = serial();
     let (mut manager, mut bridge, mut fences) = manager_with(20 * MIB, KernelFloor::default());

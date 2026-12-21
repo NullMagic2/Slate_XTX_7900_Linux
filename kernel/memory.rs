@@ -617,6 +617,54 @@ pub fn with_memory_lookup<R>(index: usize, f: impl FnOnce(&mut MemoryState) -> R
 }
 
 /// Runs f with the device's memory state under its lock; None when not attached.
+/// How long a placement waits for user queues to leave the hardware so their buffers
+/// can make room: the suspend work's own bound on the queues' last fences, and a margin.
+const QUEUES_LEAVING_MS: u64 = 12_000;
+const QUEUES_LEAVING_STEP_MS: u32 = 4;
+
+/// True while a placement may keep waiting for suspended queues; the first call starts
+/// the clock.
+pub fn queues_wait(deadline: &mut u64) -> bool {
+    // SAFETY: a plain clock read.
+    let now = unsafe { crate::slate_xtx_bridge_monotonic_ms() };
+
+    if *deadline == 0 {
+        *deadline = now.saturating_add(QUEUES_LEAVING_MS);
+    }
+
+    now < *deadline
+}
+
+/// One step of that wait, in process context without the memory lock.
+pub fn queues_sleep() {
+    // SAFETY: a plain sleep in process context.
+    unsafe { slate_xtx_bridge_sleep_ms(QUEUES_LEAVING_STEP_MS) };
+}
+
+/// with_memory for a placement that must not fail while waiting can help. An eviction
+/// that finds only buffers of a process with running user queues asks for their
+/// suspension and fails; TTM waits on the eviction fence at that point. Here the lock is
+/// dropped so the suspend work can run, and the placement is tried again.
+pub fn with_memory_placing<R>(index: usize, mut f: impl FnMut(&mut MemoryState) -> Result<R>) -> Option<Result<R>> {
+    let mut deadline = 0;
+
+    loop {
+        let (result, leaving) = with_memory(index, |state| {
+            state.manager.take_suspension_requested();
+            let result = f(state);
+            let leaving = matches!(result, Err(Error::OutOfMemory)) && state.manager.take_suspension_requested();
+
+            (result, leaving)
+        })?;
+
+        if !leaving || !queues_wait(&mut deadline) {
+            return Some(result);
+        }
+
+        queues_sleep();
+    }
+}
+
 pub fn with_memory<R>(index: usize, f: impl FnOnce(&mut MemoryState) -> R) -> Option<R> {
     let slot = SLOTS.get(index)?;
 
@@ -1081,16 +1129,23 @@ fn gem_va_remove(index: usize, file: FileId, (va, size): (u64, u64), argument: &
 }
 
 /// prepare_suspend for the power code (PM06): sizes the move of VRAM to system RAM,
-/// refuses with ENOMEM when RAM is short instead of swapping, then evicts.
+/// refuses with ENOMEM when RAM is short instead of swapping, synchronously evicts
+/// running user/KFD queues so they cannot reject VRAM moves with EBUSY, then evicts VRAM.
 pub fn prepare_suspend(index: usize) -> Result<()> {
     // SAFETY: a plain read of the kernel's estimate of available memory.
     let available = unsafe { slate_xtx_bridge_available_ram_bytes() };
 
-    with_memory(index, |state| {
-        state.manager.plan_suspend(available)?;
+    with_memory(index, |state| state.manager.plan_suspend(available).map(|_| ())).unwrap_or(Ok(()))?;
+    crate::userq::prepare_suspend(index)?;
+
+    let evicted = with_memory(index, |state| {
         state.manager.evict_for_suspend(&mut state.bridge, &mut state.fences).map(|_| ())
     })
-    .unwrap_or(Ok(()))
+    .unwrap_or(Ok(()));
+    if evicted.is_err() {
+        crate::userq::complete_suspend(index);
+    }
+    evicted
 }
 
 /// Rebuild GART bindings and VM page tables after GMC reinitialization.
@@ -1131,10 +1186,22 @@ pub fn pm_prepare(cookie: u64) -> i32 {
 
     match prepare_suspend(index) {
         Ok(()) => 0,
+        Err(Error::OutOfMemory) => {
+            crate::log(crate::LOG_WARNING, format_args!("suspend refused: OutOfMemory (VRAM must fit in free RAM)"));
+            Error::OutOfMemory.to_errno()
+        }
         Err(error) => {
-            crate::log(crate::LOG_WARNING, format_args!("suspend refused: {:?} (VRAM must fit in free RAM)", error));
+            crate::log(crate::LOG_WARNING, format_args!("suspend refused: {:?}", error));
             error.to_errno()
         }
+    }
+}
+
+/// dev_pm_ops complete: restores any user/KFD queues evicted during pm_prepare
+/// (both after normal resume and if another device aborted system sleep).
+pub fn pm_complete(cookie: u64) {
+    if let Some((index, _)) = slot_of(cookie) {
+        crate::userq::complete_suspend(index);
     }
 }
 
