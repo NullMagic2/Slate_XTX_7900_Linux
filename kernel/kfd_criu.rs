@@ -107,17 +107,34 @@ fn set_paused_locked(kfd: &mut KfdState, process: ProcessRef, pause: Option<u32>
     let file = bound.file.0;
     super::criu_queues_line(bound.index, bound.file, pause);
 
-    with_device(bound.index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, userq, _, _| {
-            if pause.is_some() {
-                userq.kfd_pause(hw, s, file)
-            } else {
-                userq.kfd_unpause(hw, s, file)
-            }
+    let mut defer_resume = false;
+    let result = {
+        let _hmm = if pause.is_some() { None } else { Some(super::HmmReadGuard::lock(bound.index)) };
+        let stale = pause.is_none() && crate::userq::is_svm_stale(bound.index, bound.file);
+        with_device(bound.index, |bridge, device| {
+            with_user_queues(bridge, device, |hw, s, userq, _, _| {
+                if pause.is_some() {
+                    userq.kfd_pause(hw, s, file)
+                } else {
+                    if stale {
+                        if let Some(process) = userq.process_mut(file) {
+                            process.restore_pending = true;
+                            let _ = process.eviction.signal();
+                            defer_resume = true;
+                        }
+                    }
+                    userq.kfd_unpause(hw, s, file)
+                }
+            })
         })
-    })
-    .ok_or(Error::NoDevice)?
-    .and_then(|result| result)
+        .ok_or(Error::NoDevice)?
+        .and_then(|result| result)
+    };
+    if defer_resume {
+        crate::userq::sync_armed(bound.index, bound.file);
+        crate::userq::arm_resume(bound.index, 0);
+    }
+    result
 }
 
 /// criu_process_info: the queues are paused once (UNPAUSE restores them once), then the

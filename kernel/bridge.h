@@ -584,7 +584,7 @@ SLATE_RUST_EXPORT void slate_xtx_rust_kfd_irq_work(u32 index);
 SLATE_RUST_EXPORT void slate_xtx_rust_kfd_attach_work(u32 index);
 SLATE_RUST_EXPORT s64 slate_xtx_rust_kfd_create_process(u64 handle, u64 mm);
 SLATE_RUST_EXPORT void slate_xtx_rust_kfd_svm_unmapped(u64 owner, u64 notifier, u64 start, u64 last);
-SLATE_RUST_EXPORT void slate_xtx_rust_kfd_svm_invalidate(u32 device, u32 file, u32 userptr);
+SLATE_RUST_EXPORT void slate_xtx_rust_kfd_svm_invalidate(u32 device, u32 file, u32 userptr, u32 release);
 SLATE_RUST_EXPORT void slate_xtx_rust_kfd_svm_page_get(u32 device, u32 slot);
 SLATE_RUST_EXPORT void slate_xtx_rust_kfd_svm_page_free(u32 device, u32 slot);
 SLATE_RUST_EXPORT int slate_xtx_rust_kfd_svm_cpu_fault(u32 device, u64 fault, u64 address, u64 vma_start, u64 vma_end,
@@ -628,6 +628,8 @@ SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_kfd_event_file_write(u64 filp);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_kfd_svm_notifier_insert(u64 owner, u64 tgid, u32 device, u32 file, u64 start,
                                                                    u64 last, u64 *out);
 SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_kfd_svm_stale(u64 notifier, u64 seq);
+SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_kfd_hmm_read_lock(u32 index);
+SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_kfd_hmm_read_unlock(u32 index);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device, u64 notifier, u64 user, u64 size,
                                                        struct slate_kfd_hmm *out);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_kfd_pgmap_register(u32 index, u64 drm, u64 bytes, u64 *base_pfn);
@@ -655,6 +657,7 @@ struct mm_struct *slate_xtx_kfd_mm_get(u64 tgid);
 /* The interval notifier of an SVM range, for HMM faults (kfd_bridge.c, for memory_bridge.c). */
 struct mmu_interval_notifier;
 struct mmu_interval_notifier *slate_xtx_kfd_svm_mni(u64 handle);
+u32 slate_xtx_kfd_svm_device(u64 handle);
 /* The system pages of a KFD SVM migration as a DMA-mapped page array (memory_bridge.c). */
 struct drm_device;
 struct page;

@@ -68,9 +68,34 @@ use crate::{
 use crate::{slate_xtx_bridge_kfd_current_comm, slate_xtx_bridge_kfd_smi_emit, slate_xtx_bridge_kfd_smi_open};
 use crate::{
     slate_xtx_bridge_kfd_dmabuf_export, slate_xtx_bridge_kfd_dmabuf_import, slate_xtx_bridge_kfd_dmabuf_info,
-    slate_xtx_bridge_kfd_mmio_pin, slate_xtx_bridge_kfd_userptr_abort, slate_xtx_bridge_kfd_userptr_publish,
+    slate_xtx_bridge_kfd_hmm_read_lock, slate_xtx_bridge_kfd_hmm_read_unlock, slate_xtx_bridge_kfd_mmio_pin,
+    slate_xtx_bridge_kfd_userptr_abort, slate_xtx_bridge_kfd_userptr_publish,
 };
 use slate_xtx::kfd::smi::{self, Line};
+
+/// Read-side guard on the per-device HMM notifier rwsem (`slate_kfd_hmm_rwsem`).
+/// Serializes PTE installation and user-queue mapping/restoration against
+/// `slate_kfd_svm_invalidate()` (which takes the write lock around
+/// `mmu_interval_set_seq()` and queue eviction).
+///
+/// Lock order: `mmap_lock` -> `slate_kfd_mutex` -> `memory_mutex` -> `hmm_rwsem` -> `device_mutex`.
+/// Never allocate with `GFP_KERNEL` or acquire higher locks while holding this guard.
+pub(crate) struct HmmReadGuard(u32);
+
+impl HmmReadGuard {
+    pub(crate) fn lock(index: usize) -> Self {
+        // SAFETY: index is validated in C (< SLATE_KFD_DEVICES); paired with Drop.
+        unsafe { slate_xtx_bridge_kfd_hmm_read_lock(index as u32) };
+        Self(index as u32)
+    }
+}
+
+impl Drop for HmmReadGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with lock() above.
+        unsafe { slate_xtx_bridge_kfd_hmm_read_unlock(self.0) };
+    }
+}
 
 /// struct slate_kfd_mapping in bridge.h.
 #[repr(C)]
@@ -673,13 +698,16 @@ fn release_device_locked(kfd: &mut KfdState, slot: usize) {
     let index = pdd.device;
 
     if let Some(file) = pdd.file {
-        // SVM ranges go first: their buffers are not in the allocation table.
-        kfd.processes.processes[slot].pdd = Some(pdd);
-        svm::release_locked(kfd, slot);
-        kfd.processes.processes[slot].pdd = None;
+        // Destroy all hardware queues FIRST so no running queue can DMA into
+        // SVM or allocation pages while their mappings and buffers are torn down.
         for queue in kfd.queues[slot].entries.iter().filter(|queue| queue.used) {
             let _ = crate::userq::destroy(index, file, queue.userq_id);
         }
+
+        // SVM ranges go next: their buffers are not in the allocation table.
+        kfd.processes.processes[slot].pdd = Some(pdd);
+        svm::release_locked(kfd, slot);
+        kfd.processes.processes[slot].pdd = None;
 
         if let Some(table) = kfd.allocations[slot].as_mut() {
             for entry in table.iter_mut().filter(|entry| entry.used) {
@@ -776,7 +804,7 @@ fn release_allocation(index: usize, file: FileId, drm_file: u64, entry: &Allocat
     });
 
     if entry.mapped {
-        flush_user_tlbs(index);
+        let _ = flush_user_tlbs(index);
     }
 
     if !shared_doorbell {
@@ -1589,59 +1617,91 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
     let bytes = args.n_devices as usize * 4;
     KernelUser.copy_from_user(args.device_ids, &mut ids[..bytes])?;
 
-    let (done, flush_device) = with_kfd(|kfd| -> Result<(u32, Option<(usize, u32)>)> {
-        let gpu_id = handle_gpu_id(args.handle);
-        for id in 0..args.n_devices as usize {
-            if read_u32(&ids, id * 4)? != gpu_id {
-                return Err(Error::InvalidArgument);
+    let mut result = Err(Error::Busy);
+    for _ in 0..4 {
+        enum Step {
+            Done(u32, Option<(usize, u32)>),
+            Revalidate(usize, usize),
+        }
+
+        let step = with_kfd(|kfd| -> Result<Step> {
+            let gpu_id = handle_gpu_id(args.handle);
+            for id in 0..args.n_devices as usize {
+                if read_u32(&ids, id * 4)? != gpu_id {
+                    return Err(Error::InvalidArgument);
+                }
+            }
+
+            let bound = process.bound(kfd, gpu_id)?;
+            let entry_index = handle_index(args.handle) as usize;
+            let table = kfd.allocations[process.slot].as_mut().ok_or(Error::NoProcess)?;
+            let entry = table.get_mut(entry_index).filter(|entry| entry.used).ok_or(Error::InvalidArgument)?;
+
+            let mut flush = None;
+            if entry.mapped != map {
+                let held = *entry;
+                let is_userptr = map && held.flags & alloc_flags::USERPTR != 0 && held.notifier != 0;
+                let mapped = with_memory(bound.index, |state| {
+                    if is_userptr {
+                        let _hmm = HmmReadGuard::lock(bound.index);
+                        if userptr::stale(held.notifier, held.seq) {
+                            return Err(Error::Again);
+                        }
+                        map_allocation(state, bound.file, &held, true)
+                    } else {
+                        map_allocation(state, bound.file, &held, map)
+                    }
+                })
+                .ok_or(Error::NoDevice)?;
+                match mapped {
+                    Ok(()) => {
+                        entry.mapped = map;
+                        let flush_type = if map {
+                            slate_xtx::ip::gmc11::FLUSH_TYPE_LEGACY
+                        } else {
+                            TLB_FLUSH_HEAVYWEIGHT
+                        };
+                        flush = Some((bound.index, flush_type));
+                    }
+                    Err(Error::Again) if is_userptr => return Ok(Step::Revalidate(bound.index, entry_index)),
+                    Err(error) => return Err(error),
+                }
+            }
+
+            Ok(Step::Done(args.n_devices, flush))
+        })?;
+
+        match step {
+            Step::Done(done, flush_device) => {
+                if let Some((index, flush_type)) = flush_device {
+                    let _ = flush_user_tlbs_with(index, flush_type);
+                }
+                result = uapi::write_n_success(arg, done);
+                break;
+            }
+            Step::Revalidate(index, entry_index) => {
+                userptr::revalidate_entry(process, index, entry_index)?;
             }
         }
-
-        let bound = process.bound(kfd, gpu_id)?;
-        let table = kfd.allocations[process.slot].as_mut().ok_or(Error::NoProcess)?;
-        let entry = table
-            .get_mut(handle_index(args.handle) as usize)
-            .filter(|entry| entry.used)
-            .ok_or(Error::InvalidArgument)?;
-
-        let mut flush = None;
-        if entry.mapped != map {
-            let held = *entry;
-            with_memory(bound.index, |state| map_allocation(state, bound.file, &held, map))
-                .ok_or(Error::NoDevice)??;
-            entry.mapped = map;
-
-            let flush_type = if map {
-                slate_xtx::ip::gmc11::FLUSH_TYPE_LEGACY
-            } else {
-                TLB_FLUSH_HEAVYWEIGHT
-            };
-            flush = Some((bound.index, flush_type));
-        }
-
-        Ok((args.n_devices, flush))
-    })?;
-
-    if let Some((index, flush_type)) = flush_device {
-        flush_user_tlbs_with(index, flush_type);
     }
-
-    uapi::write_n_success(arg, done)
+    result
 }
 
 /// MES assigns user VMIDs dynamically. Invalidate both hubs through MES,
 /// avoiding direct register polling while GFXOFF is allowed. Skips flushing
 /// when no user queues are active or while MES is in timeout backoff so
 /// teardown unmaps never starve the desktop on the device lock.
+/// Returns true if the flush completed (or no queues were active), false if
+/// skipped due to MES backoff or a flush error.
 #[inline(never)]
-fn flush_user_tlbs(index: usize) {
-    flush_user_tlbs_with(index, TLB_FLUSH_HEAVYWEIGHT);
+fn flush_user_tlbs(index: usize) -> bool {
+    flush_user_tlbs_with(index, TLB_FLUSH_HEAVYWEIGHT)
 }
 
 #[inline(never)]
-fn flush_user_tlbs_with(index: usize, flush_type: u32) {
+fn flush_user_tlbs_with(index: usize, flush_type: u32) -> bool {
     if crate::recovery::mes_backoff_active(index) {
-        return;
+        return false;
     }
     let result = with_device(index, |bridge, device| {
         with_user_queues(bridge, device, |hw, s, userq, _, _| {
@@ -1657,11 +1717,16 @@ fn flush_user_tlbs_with(index: usize, flush_type: u32) {
             Ok(())
         }).flatten()
     });
-    if let Some(Err(error)) = result {
-        if error == Error::TimedOut {
-            crate::recovery::note_mes_timeout(index);
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            if error == Error::TimedOut {
+                crate::recovery::note_mes_timeout(index);
+            }
+            log(LOG_WARNING, format_args!("KFD TLB flush failed: {:?}", error));
+            false
         }
-        log(LOG_WARNING, format_args!("KFD TLB flush failed: {:?}", error));
+        None => false,
     }
 }
 
@@ -1823,7 +1888,7 @@ fn create_queue_hw(
     let file = bound.file;
     let index = bound.index;
 
-    let created = with_memory(index, |state| -> Result<u32> {
+    let created = with_memory(index, |state| -> Result<(u32, bool)> {
         let manager = &state.manager;
         // kfd_queue_buffer_get: the pointers' pages, the ring, the EOP and the save area;
         // its pr_debug on a mismatch is a warning here.
@@ -1885,87 +1950,28 @@ fn create_queue_hw(
             }
         };
 
-        let mqd = MqdQueue {
-            aql: args.format == QueueFormat::Aql,
-            queue_address: args.queue_address,
-            queue_size: args.queue_size,
-            read_ptr: args.read_ptr,
-            write_ptr: args.write_ptr,
-            doorbell_index,
-            eop_address: args.eop_address,
-            eop_size: args.eop_size,
-            ctx_save_restore_address: args.ctx_save_restore_address,
-            ctx_save_restore_size: args.ctx_save_restore_size,
-            ctl_stack_size: args.ctl_stack_size,
-            priority: args.priority,
-            se_mask: ALL_CUS,
-            sdma_engine_id: sdma.map_or(0, |(engine, _)| engine),
-            sdma_queue_id: sdma.map_or(0, |(_, queue)| queue),
-            perfcount: device.profiler.is_some(),
-        };
-        log(
-            LOG_INFO,
-            format_args!(
-                "kfd: queue doorbell {:#x} ring {:#x}+{:#x} wptr {:#x} (mc {:#x}) rptr {:#x} eop {:#x}",
-                doorbell_index, args.queue_address, args.queue_size, args.write_ptr, wptr_mc, args.read_ptr, args.eop_address
-            ),
-        );
-        let desc = QueueDesc {
-            file: file.0,
+        let inserted = insert_kfd_queue(
+            index,
+            file,
             hw_ip,
-            priority: 0,
-            secure: false,
-            queue_va: args.queue_address,
-            queue_size: args.queue_size,
-            rptr_va: args.read_ptr,
-            wptr_va: args.write_ptr,
-            doorbell_index,
-            doorbell_offset: 0,
             doorbell_bo,
-            mqd: mqd_page,
+            doorbell_index,
+            mqd_page,
             gang_ctx,
             wptr_bo,
-            wptr_mc_addr: wptr_mc,
+            wptr_mc,
             vas,
-            eop_va: args.eop_address,
-            shadow_va: 0,
-            csa_va: args.ctx_save_restore_address,
-            // SAFETY: reads the current task's tgid for KFD queue ownership tracking.
-            owner_pid: unsafe { crate::slate_xtx_bridge_current_tgid() },
-            kfd: Some(KfdQueueDesc {
-                mqd,
-                tba_addr: trap.0,
-                tma_addr: trap.1,
-                mec_fw_version: device.mec_fw_version,
-                gws: false,
-                trap_en: !dbg::CWSR_WORKAROUND,
-                suspended: false,
-                dbg_wa,
-                reset: false,
-            }),
-        };
-
-        let inserted = with_device(index, |bridge, device| {
-            with_user_queues(bridge, device, |hw, s, userq, _, objects| {
-                userq.max_pfn = max_pfn;
-                if let Some(process) = userq.process_mut(file.0) {
-                    process.pd_addr = pd_addr;
-                }
-                let inserted = userq.insert(hw, s, objects, desc);
-                if let (Err(err), Some((step, error))) = (&inserted, userq.stats.last_insert_failure) {
-                    if *err == Error::TimedOut || error == Error::TimedOut {
-                        crate::recovery::note_mes_timeout(index);
-                    }
-                    log(LOG_WARNING, format_args!("kfd: user queue insert failed at {}: {:?}", step, error));
-                }
-                inserted
-            })
-        })
-        .ok_or(Error::NoDevice)?
-        .and_then(|inserted| inserted);
+            trap,
+            device,
+            args,
+            sdma,
+            dbg_wa,
+            max_pfn,
+            pd_addr,
+        );
 
         match inserted {
-            Ok((_, queue_id)) => Ok(queue_id),
+            Ok(outcome) => Ok(outcome),
             Err(error) => {
                 crate::userq::recycle_mes_page(index, crate::userq::MesPageKind::Mqd, mqd_page);
                 crate::userq::recycle_mes_page(index, crate::userq::MesPageKind::GangCtx, gang_ctx);
@@ -1975,9 +1981,129 @@ fn create_queue_hw(
     })
     .ok_or(Error::NoDevice)??;
 
+    let (created, defer_resume) = created;
     crate::userq::sync_armed(index, file);
+    if defer_resume {
+        crate::userq::arm_resume(index, 0);
+    }
     crate::userq::report_runtime(index);
     Ok(created)
+}
+
+/// Out-of-line queue descriptor build and MES insert so `QueueDesc`/`MqdQueue` stay off
+/// `create_queue_hw`'s stack while `ensure_proc_ctx` and `mes_page` run.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn insert_kfd_queue(
+    index: usize,
+    file: FileId,
+    hw_ip: u32,
+    doorbell_bo: BoId,
+    doorbell_index: u32,
+    mqd_page: KernelPage,
+    gang_ctx: KernelPage,
+    wptr_bo: BoId,
+    wptr_mc: u64,
+    vas: QueueVas,
+    trap: (u64, u64),
+    device: &KfdDevice,
+    args: &QueueArgs,
+    sdma: Option<(u32, u32)>,
+    dbg_wa: bool,
+    max_pfn: u64,
+    pd_addr: u64,
+) -> Result<(u32, bool)> {
+    let mqd = MqdQueue {
+        aql: args.format == QueueFormat::Aql,
+        queue_address: args.queue_address,
+        queue_size: args.queue_size,
+        read_ptr: args.read_ptr,
+        write_ptr: args.write_ptr,
+        doorbell_index,
+        eop_address: args.eop_address,
+        eop_size: args.eop_size,
+        ctx_save_restore_address: args.ctx_save_restore_address,
+        ctx_save_restore_size: args.ctx_save_restore_size,
+        ctl_stack_size: args.ctl_stack_size,
+        priority: args.priority,
+        se_mask: ALL_CUS,
+        sdma_engine_id: sdma.map_or(0, |(engine, _)| engine),
+        sdma_queue_id: sdma.map_or(0, |(_, queue)| queue),
+        perfcount: device.profiler.is_some(),
+    };
+    log(
+        LOG_INFO,
+        format_args!(
+            "kfd: queue doorbell {:#x} ring {:#x}+{:#x} wptr {:#x} (mc {:#x}) rptr {:#x} eop {:#x}",
+            doorbell_index, args.queue_address, args.queue_size, args.write_ptr, wptr_mc, args.read_ptr, args.eop_address
+        ),
+    );
+    let desc = QueueDesc {
+        file: file.0,
+        hw_ip,
+        priority: 0,
+        secure: false,
+        queue_va: args.queue_address,
+        queue_size: args.queue_size,
+        rptr_va: args.read_ptr,
+        wptr_va: args.write_ptr,
+        doorbell_index,
+        doorbell_offset: 0,
+        doorbell_bo,
+        mqd: mqd_page,
+        gang_ctx,
+        wptr_bo,
+        wptr_mc_addr: wptr_mc,
+        vas,
+        eop_va: args.eop_address,
+        shadow_va: 0,
+        csa_va: args.ctx_save_restore_address,
+        // SAFETY: reads the current task's tgid for KFD queue ownership tracking.
+        owner_pid: unsafe { crate::slate_xtx_bridge_current_tgid() },
+        kfd: Some(KfdQueueDesc {
+            mqd,
+            tba_addr: trap.0,
+            tma_addr: trap.1,
+            mec_fw_version: device.mec_fw_version,
+            gws: false,
+            trap_en: !dbg::CWSR_WORKAROUND,
+            suspended: false,
+            dbg_wa,
+            reset: false,
+        }),
+    };
+
+    let mut defer_resume = false;
+    let _hmm = HmmReadGuard::lock(index);
+    if crate::userq::is_mm_released(index, file) {
+        return Err(Error::NoProcess);
+    }
+    let stale = crate::userq::is_svm_stale(index, file);
+    let (_, queue_id) = with_device(index, |bridge, device| {
+        with_user_queues(bridge, device, |hw, s, userq, _, objects| {
+            userq.max_pfn = max_pfn;
+            if let Some(process) = userq.process_mut(file.0) {
+                process.pd_addr = pd_addr;
+                if stale {
+                    process.restore_pending = true;
+                    let _ = process.eviction.signal();
+                    defer_resume = true;
+                }
+            }
+            let inserted = userq.insert(hw, s, objects, desc);
+            if let (Err(err), Some((step, error))) = (&inserted, userq.stats.last_insert_failure) {
+                if *err == Error::TimedOut || error == Error::TimedOut {
+                    crate::recovery::note_mes_timeout(index);
+                }
+                log(LOG_WARNING, format_args!("kfd: user queue insert failed at {}: {:?}", step, error));
+            }
+            inserted
+        })
+    })
+    .ok_or(Error::NoDevice)?
+    .and_then(|inserted| inserted)?;
+
+    Ok((queue_id, defer_resume))
 }
 
 /// kfd_ioctl_destroy_queue: MES removes the queue; ids and GWS go back.
@@ -2020,11 +2146,34 @@ fn destroy_queue(process: ProcessRef, arg: &mut [u8]) -> Result<()> {
 /// Unmaps a KFD queue from MES, lets change edit its MQD inputs and rewrites the MQD,
 /// then maps it again (dqm update_queue under MES: remove, update, add).
 fn remap_queue(bound: &Bound, userq_id: u32, change: impl FnOnce(&mut QueueDesc) -> Result<()>) -> Result<()> {
-    with_device(bound.index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, userq, _, _| userq.kfd_update(hw, s, bound.file.0, userq_id, change))
-    })
-    .ok_or(Error::NoDevice)?
-    .and_then(|result| result)
+    let mut defer_resume = false;
+    let result = {
+        let _hmm = HmmReadGuard::lock(bound.index);
+        if crate::userq::is_mm_released(bound.index, bound.file) {
+            Err(Error::NoProcess)
+        } else {
+            let stale = crate::userq::is_svm_stale(bound.index, bound.file);
+            with_device(bound.index, |bridge, device| {
+                with_user_queues(bridge, device, |hw, s, userq, _, _| {
+                    if stale {
+                        if let Some(process) = userq.process_mut(bound.file.0) {
+                            process.restore_pending = true;
+                            let _ = process.eviction.signal();
+                            defer_resume = true;
+                        }
+                    }
+                    userq.kfd_update(hw, s, bound.file.0, userq_id, change)
+                })
+            })
+            .ok_or(Error::NoDevice)?
+            .and_then(|result| result)
+        }
+    };
+    if defer_resume {
+        crate::userq::sync_armed(bound.index, bound.file);
+        crate::userq::arm_resume(bound.index, 0);
+    }
+    result
 }
 
 /// kfd_ioctl_update_queue: a new ring, percentage or priority.
@@ -2864,13 +3013,13 @@ pub fn topology_count(kind: u32, node: u32) -> u32 {
 
 /// The notifier of an SVM range or a userptr buffer saw its pages change, maybe in
 /// reclaim: no KFD lock here. The eviction's SMI line names which (quiesce_mm's trigger).
-pub fn svm_invalidate(index: usize, file: FileId, userptr: bool) {
+pub fn svm_invalidate(index: usize, file: FileId, userptr: bool, release: bool) {
     let trigger = if userptr { smi::EVICTION_TRIGGER_USERPTR } else { smi::EVICTION_TRIGGER_SVM };
     let cell = trigger_cell(index, file);
     if let Some(cell) = cell {
         cell.store(trigger + 1, Ordering::Release);
     }
-    crate::userq::svm_invalidated(index, file);
+    crate::userq::svm_invalidated(index, file, release);
     // Queues already off took no line; the cause must not reach a later eviction.
     if let Some(cell) = cell {
         cell.store(0, Ordering::Release);

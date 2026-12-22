@@ -306,17 +306,34 @@ fn deactivate(kfd: &mut KfdState, process: ProcessRef, unwind: bool) {
 
 /// The MES half of a queue's suspend or resume.
 fn queue_on_mes(bound: &Bound, queue: &ProcessQueue, suspend: bool) -> Result<()> {
-    with_device(bound.index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, userq, _, _| {
-            if suspend {
-                userq.kfd_suspend(hw, s, bound.file.0, queue.userq_id)
-            } else {
-                userq.kfd_resume(hw, s, bound.file.0, queue.userq_id)
-            }
+    let mut defer_resume = false;
+    let result = {
+        let _hmm = if suspend { None } else { Some(super::HmmReadGuard::lock(bound.index)) };
+        let stale = !suspend && crate::userq::is_svm_stale(bound.index, bound.file);
+        with_device(bound.index, |bridge, device| {
+            with_user_queues(bridge, device, |hw, s, userq, _, _| {
+                if suspend {
+                    userq.kfd_suspend(hw, s, bound.file.0, queue.userq_id)
+                } else {
+                    if stale {
+                        if let Some(process) = userq.process_mut(bound.file.0) {
+                            process.restore_pending = true;
+                            let _ = process.eviction.signal();
+                            defer_resume = true;
+                        }
+                    }
+                    userq.kfd_resume(hw, s, bound.file.0, queue.userq_id)
+                }
+            })
         })
-    })
-    .ok_or(Error::NoDevice)?
-    .and_then(|result| result)
+        .ok_or(Error::NoDevice)?
+        .and_then(|result| result)
+    };
+    if defer_resume {
+        crate::userq::sync_armed(bound.index, bound.file);
+        crate::userq::arm_resume(bound.index, 0);
+    }
+    result
 }
 
 /// resume_queues(p, 0, NULL): every suspended queue goes back on MES.
@@ -1017,7 +1034,7 @@ fn suspend(kfd: &mut KfdState, process: ProcessRef, arg: &[u8], ids: &mut [u32])
     let total =
         dbg::suspend_queues(&mut kfd.queues[process.slot], ids, clear, |queue| queue_on_mes(&bound, queue, true));
     if total > 0 {
-        flush_user_tlbs(bound.index);
+        let _ = flush_user_tlbs(bound.index);
     }
 
     let mut copy = KernelSlice::<u32>::new(ids.len().max(1))?;

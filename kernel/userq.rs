@@ -158,19 +158,129 @@ static EVICT_REQUESTED: [FileBits; MAX_DEVICES] = [const { FileBits::new() }; MA
 static RESTORE_NOW: [FileBits; MAX_DEVICES] = [const { FileBits::new() }; MAX_DEVICES];
 /// Per device: files with KFD SVM ranges to map again before their queues return (KF11).
 static SVM_STALE: [FileBits; MAX_DEVICES] = [const { FileBits::new() }; MAX_DEVICES];
+/// Per device: files whose mm received MMU_NOTIFY_RELEASE (exiting before /dev/kfd closes).
+static MM_RELEASED: [FileBits; MAX_DEVICES] = [const { FileBits::new() }; MAX_DEVICES];
 /// True from pm_prepare through pm_resume/pm_complete so background restore work cannot
 /// re-arm user queues while VRAM is being evicted for system sleep.
 static SUSPENDING: [AtomicBool; MAX_DEVICES] = [const { AtomicBool::new(false) }; MAX_DEVICES];
 
-/// A KFD SVM range's pages are about to change (svm_range_evict with XNACK off), maybe
-/// from reclaim: the file's queues come off before the notifier returns, and the resume
-/// work maps the range again before they come back. Takes only the device lock.
-pub fn svm_invalidated(index: usize, file: FileId) {
+/// Maximum time an MMU notifier waits for MES/recovery to confirm queues left hardware.
+const HMM_EVICT_TIMEOUT_MS: u64 = 5_000;
+const HMM_EVICT_STEP_MS: u32 = 10;
+
+pub(crate) fn is_svm_stale(index: usize, file: FileId) -> bool {
+    SVM_STALE.get(index).is_some_and(|bits| bits.test(file))
+}
+
+pub(crate) fn is_mm_released(index: usize, file: FileId) -> bool {
+    MM_RELEASED.get(index).is_some_and(|bits| bits.test(file))
+}
+
+/// A KFD SVM/userptr range's pages are about to change (svm_range_evict with XNACK off)
+/// or the process's mm is being released (MMU_NOTIFY_RELEASE): called under write lock of
+/// slate_kfd_hmm_rwsem[index]. Takes only the device lock and waits until hardware queues
+/// of this file are confirmed off MES before returning to the kernel MM subsystem.
+pub fn svm_invalidated(index: usize, file: FileId, release: bool) {
     if let Some(bits) = SVM_STALE.get(index) {
         bits.set(file, true);
     }
-    let _ = evict_for_move(index, file);
-    arm_resume(index, RESTORE_DELAY_MS);
+    if release {
+        if let Some(bits) = MM_RELEASED.get(index) {
+            bits.set(file, true);
+        }
+    }
+    evict_for_hmm(index, file, release);
+    if !release {
+        arm_resume(index, RESTORE_DELAY_MS);
+    }
+}
+
+/// Waits until every queue of `file` is off hardware (evicted or reset) before letting
+/// an MMU notifier return `true` and free unpinned user pages back to the kernel.
+#[inline(never)]
+fn evict_for_hmm(index: usize, file: FileId, release: bool) {
+    let deadline = now_ms().saturating_add(HMM_EVICT_TIMEOUT_MS);
+    loop {
+        let evicted = if release {
+            evict_for_mm_release(index, file)
+        } else {
+            evict_for_move_inner(index, file, true)
+        };
+        let still_live = with_device(index, |_, device| device.userq.file_has_live_hw_queues(file.0)).unwrap_or(false);
+        if evicted.is_ok() && !still_live {
+            return;
+        }
+        if !attached(index) || crate::recovery::is_device_lost(index) {
+            return;
+        }
+        if now_ms() >= deadline {
+            crate::log(
+                crate::LOG_ERROR,
+                format_args!(
+                    "device {}: timed out waiting for user queues of file {} to leave hardware during MMU invalidation (release={}, err={:?})",
+                    index, file.0, release, evicted
+                ),
+            );
+            return;
+        }
+        // SAFETY: blockable MMU notifier context; no spinlock or device lock is held here.
+        unsafe { crate::slate_xtx_bridge_sleep_ms(HMM_EVICT_STEP_MS) };
+    }
+}
+
+/// Permanently stops every user/KFD queue of `file` when MMU_NOTIFY_RELEASE fires.
+#[inline(never)]
+fn evict_for_mm_release(index: usize, file: FileId) -> Result<()> {
+    let mut last = [None; EVICT_FENCES];
+    let _ = with_device(index, |_, device| {
+        if device.userq.process(file.0).is_some_and(|p| p.eviction.is_armed()) {
+            device.userq.last_fences(file.0, &mut last);
+        }
+    });
+    for (driver, seqno) in last.iter().flatten() {
+        let _ = wait_user_fence(index, *driver, *seqno, LAST_FENCE_WAIT_MS);
+    }
+
+    let failed = with_device(index, |bridge, device| {
+        if device.userq.process(file.0).is_none() {
+            return Ok(false);
+        }
+        if !device.submit.mes.sched_ready
+            || device.submit.wb.in_use() as usize == slate_xtx::submit::wb::MAX_WB
+        {
+            if let Some(process) = device.userq.process_mut(file.0) {
+                process.kfd_mm_released = true;
+                process.restore_pending = false;
+            }
+            return Err(Error::Busy);
+        }
+        with_user_queues(bridge, device, |hw, s, userq, _, objects| {
+            userq.kfd_release_mm(hw, s, objects, file.0)
+        })
+    })
+    .ok_or(Error::NoDevice)??;
+
+    if failed {
+        let failure = with_device(index, |_, device| device.userq.last_evict_failure).flatten();
+        crate::log(
+            crate::LOG_WARNING,
+            format_args!("user queues of file {} would not leave the hardware on mm release: {:?}", file.0, failure),
+        );
+        match with_device(index, |_, device| device.userq.kfd_hung_doorbell(file.0)).flatten() {
+            Some(doorbell) => {
+                crate::recovery::request_kfd_queue_reset(index, doorbell, crate::kfd::file_tgid(index, file))
+            }
+            None => crate::recovery::request_userq_reset(index, 0, 0),
+        }
+    }
+
+    sync_armed(index, file);
+    if failed {
+        return Err(Error::Busy);
+    }
+    crate::kfd::note_queues(index, file, true);
+    report_runtime(index);
+    Ok(())
 }
 
 /// A munmap split a mapped SVM range: the rest is mapped again by the resume work.
@@ -243,6 +353,11 @@ pub fn detach(index: usize) {
         while device.userq.teardown(&mut objects, &mut released) > 0 {}
         let _ = device.userq.fences.take_area();
     });
+    for bits in [&ARMED, &EVICT_REQUESTED, &RESTORE_NOW, &SVM_STALE, &MM_RELEASED] {
+        if let Some(bits) = bits.get(index) {
+            bits.take_all(|_| {});
+        }
+    }
     SEQ64_PAGE.forget(index);
     MES_PAGE_POOL.forget(index);
 }
@@ -1173,26 +1288,43 @@ pub fn before_va_unmap(index: usize, file: FileId, va: u64, size: u64) -> Result
 }
 
 /// amdgpu_userq_vm_validate_and_restore_queue for one evicted process, memory lock held.
-fn restore_locked(index: usize, state: &mut MemoryState, file: FileId) {
+/// Returns true if the process's queues were restored, false if skipped or deferred.
+fn restore_locked(index: usize, state: &mut MemoryState, file: FileId) -> bool {
+    if is_mm_released(index, file) {
+        let _ = with_device(index, |_, device| {
+            if let Some(process) = device.userq.process_mut(file.0) {
+                process.kfd_mm_released = true;
+                process.restore_pending = false;
+                process.eviction.shutdown();
+            }
+        });
+        return false;
+    }
+    if is_svm_stale(index, file) || crate::recovery::mes_backoff_active(index) {
+        return false;
+    }
+
     let pending = with_device(index, |_, device| {
         !device.recovery.device_lost && !device.contexts.counters.in_reset
-            && device.userq.process(file.0).is_some_and(|p| p.restore_pending && p.eviction.is_signaled())
+            && device.userq.process(file.0).is_some_and(|p| {
+                p.restore_pending && !p.kfd_mm_released && p.eviction.is_signaled()
+            })
     })
     .unwrap_or(false);
     if !pending {
-        return;
+        return false;
     }
 
     let pd_addr = match state.manager.userq_validate_vm(&mut state.bridge, &mut state.fences, file) {
         Ok(address) => address,
-        Err(_) => return,
+        Err(_) => return false,
     };
 
     let manager = &mut state.manager;
     let bridge = &mut state.bridge;
     let fences = &mut state.fences;
     let Ok(mut wptr) = KernelSlice::<(BoId, Option<u64>, bool)>::new(MAX_USER_QUEUES) else {
-        return;
+        return false;
     };
     let mut wptrs = 0;
     let _ = with_device(index, |_, device| {
@@ -1211,16 +1343,38 @@ fn restore_locked(index: usize, state: &mut MemoryState, file: FileId) {
         };
     }
 
-    let _ = with_device(index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, userq, _, _| {
-            let mut mapped = |va: u64| manager.userq_va_mapped(file, va);
-            let mut lookup = |bo: BoId| wptr[..wptrs].iter().find(|entry| entry.0 == bo).and_then(|entry| entry.1);
-            userq.restore_process(hw, s, file.0, pd_addr, &mut mapped, &mut lookup)
-        })
-    });
+    // Hold hmm_rwsem for read across the final stale/mm-release check and MES map so no
+    // concurrent MMU invalidation can slip past between revalidation and queue restore.
+    let restored = {
+        let _hmm = crate::kfd::HmmReadGuard::lock(index);
+        if is_mm_released(index, file) {
+            let _ = with_device(index, |_, device| {
+                if let Some(process) = device.userq.process_mut(file.0) {
+                    process.kfd_mm_released = true;
+                    process.restore_pending = false;
+                    process.eviction.shutdown();
+                }
+            });
+            false
+        } else if is_svm_stale(index, file) {
+            false
+        } else {
+            let _ = with_device(index, |bridge, device| {
+                with_user_queues(bridge, device, |hw, s, userq, _, _| {
+                    let mut mapped = |va: u64| manager.userq_va_mapped(file, va);
+                    let mut lookup = |bo: BoId| wptr[..wptrs].iter().find(|entry| entry.0 == bo).and_then(|entry| entry.1);
+                    userq.restore_process(hw, s, file.0, pd_addr, &mut mapped, &mut lookup)
+                })
+            });
+            true
+        }
+    };
 
-    sync_armed(index, file);
-    report_runtime(index);
+    if restored {
+        sync_armed(index, file);
+        report_runtime(index);
+    }
+    restored
 }
 
 // ---- work
@@ -1279,6 +1433,9 @@ fn resume_work_run(index: usize) {
     if let Some(bits) = SVM_STALE.get(index) {
         let failed = FileBits::new();
         bits.take_all(|file| {
+            if is_mm_released(index, file) {
+                return;
+            }
             if !crate::kfd::svm_revalidate(index, file) {
                 failed.set(file, true);
                 crate::kfd::note_rescheduled(index, file);
@@ -1302,17 +1459,26 @@ fn resume_work_run(index: usize) {
     let now = now_ms();
     let mut next: Option<u64> = None;
     for (file, evicted) in &pending[..count] {
-        let forced = RESTORE_NOW.get(index).is_some_and(|bits| bits.test(FileId(*file)));
-        let svm_pending = SVM_STALE.get(index).is_some_and(|bits| bits.test(FileId(*file)));
+        let fid = FileId(*file);
+        if is_mm_released(index, fid) {
+            continue;
+        }
+        let forced = RESTORE_NOW.get(index).is_some_and(|bits| bits.test(fid));
+        let svm_pending = SVM_STALE.get(index).is_some_and(|bits| bits.test(fid));
         let due =
             if svm_pending { now.saturating_add(RESTORE_DELAY_MS) } else { evicted.saturating_add(RESTORE_DELAY_MS) };
 
         if !svm_pending && (forced || now >= due) {
             if let Some(bits) = RESTORE_NOW.get(index) {
-                bits.set(FileId(*file), false);
+                bits.set(fid, false);
             }
-            let _ = with_memory(index, |state| restore_locked(index, state, FileId(*file)));
-            crate::kfd::note_queues(index, FileId(*file), false);
+            let restored = with_memory(index, |state| restore_locked(index, state, fid)).unwrap_or(false);
+            if restored {
+                crate::kfd::note_queues(index, fid, false);
+            } else if !is_mm_released(index, fid) {
+                let retry_due = now.saturating_add(RESTORE_DELAY_MS);
+                next = Some(next.map_or(retry_due, |held| held.min(retry_due)));
+            }
         } else {
             next = Some(next.map_or(due, |held| held.min(due)));
         }
@@ -1332,7 +1498,7 @@ pub fn file_close(cookie: u64, file: u32) {
         return;
     };
 
-    for bits in [&ARMED, &EVICT_REQUESTED, &RESTORE_NOW] {
+    for bits in [&ARMED, &EVICT_REQUESTED, &RESTORE_NOW, &SVM_STALE, &MM_RELEASED] {
         if let Some(bits) = bits.get(index) {
             bits.set(FileId(file), false);
         }
@@ -1426,11 +1592,14 @@ pub fn suspend(index: usize, s0ix: bool) -> Result<()> {
 
 /// amdgpu_userq_resume, from the power code after the blocks resumed (kgd2kfd_resume).
 pub fn resume(index: usize, s0ix: bool) -> Result<()> {
-    let resumed = with_device(index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, userq, _, _| userq.resume(hw, s, s0ix))
-    })
-    .map(|result| result.and_then(|inner| inner))
-    .unwrap_or(Ok(()));
+    let resumed = {
+        let _hmm = crate::kfd::HmmReadGuard::lock(index);
+        with_device(index, |bridge, device| {
+            with_user_queues(bridge, device, |hw, s, userq, _, _| userq.resume(hw, s, s0ix))
+        })
+        .map(|result| result.and_then(|inner| inner))
+        .unwrap_or(Ok(()))
+    };
     report_runtime(index);
     crate::kfd::note_suspend(index, false);
     complete_suspend(index);

@@ -22,6 +22,14 @@ use crate::owners::BridgeObject;
 /// Default job timeout on every ring class (RC01): 2,000 ms.
 pub const DEFAULT_LOCKUP_TIMEOUT_MS: u64 = 2_000;
 
+/// A graphics job that kept desktop work waiting this long makes its program take turns.
+pub const SLOW_JOB_MS: u64 = 50;
+/// How long such a program then runs one graphics job at a time, desktop work between.
+pub const TAKE_TURNS_MS: u64 = 5_000;
+/// Last resort: a running job cannot be paused, so past this wait it is cancelled.
+/// Until then everything on screen stands still.
+pub const DESKTOP_WAIT_MS: u64 = 1_000;
+
 /// Sample twice via the timer, never by sleeping with the device lock held.
 const CONFIRM_MS: u64 = 20;
 /// A live graphics IB may advance while its outer ring pointer stays fixed.
@@ -173,6 +181,8 @@ struct Job {
     deadline_ms: Option<u64>,
     /// Per-dispatch high water marks. No sample survives replay or a new head.
     watchdog: Option<WatchdogSample>,
+    /// When desktop work started waiting behind this job at the head of the ring.
+    held_desktop_ms: Option<u64>,
     /// True if this job triggered a hang or fault recovery (RC12).
     guilty: bool,
 }
@@ -194,6 +204,10 @@ struct Entity {
     fence_context: u64,
     /// Destroyed while jobs still ran; the slot frees when the last one retires.
     closing: bool,
+    /// Draws the desktop, so other programs' graphics jobs must not hold it up.
+    desktop: bool,
+    /// Until then a program that held up the desktop runs one graphics job at a time.
+    turns_until_ms: u64,
 }
 
 /// One VMID of the GFXHUB (struct amdgpu_vmid).
@@ -265,6 +279,8 @@ const EMPTY_ENTITY: Entity = Entity {
     error: None,
     fence_context: 0,
     closing: false,
+    desktop: false,
+    turns_until_ms: 0,
 };
 
 const EMPTY_VMIDS: [Vmid; LAST_VMID + 1] =
@@ -295,6 +311,7 @@ const EMPTY_JOB: Job = Job {
     fault: None,
     deadline_ms: None,
     watchdog: None,
+    held_desktop_ms: None,
     guilty: false,
 };
 
@@ -403,6 +420,62 @@ impl Scheduler {
     pub fn set_priority(&mut self, entity: usize, priority: Priority) {
         if let Some(entity) = self.entities.get_mut(entity) {
             entity.priority = priority;
+        }
+    }
+
+    /// The display owner (DRM master or CAP_SYS_NICE) submitted here: its work goes first.
+    /// It keeps the mark after a VT switch takes master away.
+    pub fn mark_desktop(&mut self, entity: usize) {
+        if let Some(entity) = self.entities.get_mut(entity) {
+            entity.desktop = true;
+            if matches!(entity.priority, Priority::Normal | Priority::Low) {
+                entity.priority = Priority::High;
+            }
+        }
+    }
+
+    pub fn is_desktop(&self, entity: usize) -> bool {
+        self.entities.get(entity).is_some_and(|entity| entity.in_use && entity.desktop)
+    }
+
+    /// Whether desktop work sits behind the head of the graphics ring, either on the
+    /// ring already or queued because the ring has no room.
+    fn desktop_waits(&self, s: &SubmitState, head: &TimedOutJob) -> bool {
+        if head.ring != RING_GFX0 || head.is_kernel || self.is_desktop(head.entity) {
+            return false;
+        }
+        let ring = &self.inflight[RING_GFX0 as usize];
+        let observed = s.observed_seq(RING_GFX0);
+        if ring.iter().flatten().any(|&slot| {
+            let job = &self.jobs[slot as usize];
+            self.is_desktop(job.entity as usize) && job.hw.is_some_and(|(_, seq)| !seq_passed(observed, seq))
+        }) {
+            return true;
+        }
+        ring.iter().all(Option::is_some)
+            && self
+                .entities
+                .iter()
+                .any(|entity| entity.in_use && entity.desktop && entity.len != 0 && entity.ring == Some(RING_GFX0))
+    }
+
+    /// Bounds the program holding the graphics ring once the desktop waits for it. The
+    /// first limit stands: later submissions never move it back.
+    fn limit_gfx_holder(&mut self, s: &SubmitState, now_ms: u64) {
+        let Some(head) = self.oldest_inflight(s, RING_GFX0).filter(|head| self.desktop_waits(s, head)) else { return };
+        let job = &mut self.jobs[head.slot];
+        if job.held_desktop_ms.is_none() {
+            job.held_desktop_ms = Some(now_ms);
+            job.deadline_ms = job.deadline_ms.map(|old| old.min(now_ms.saturating_add(DESKTOP_WAIT_MS)));
+        }
+    }
+
+    /// A finished or cancelled job that kept the desktop waiting costs its program the
+    /// right to line up several at once.
+    fn note_holder(&mut self, slot: usize, now_ms: u64) {
+        let job = &self.jobs[slot];
+        if job.held_desktop_ms.is_some_and(|since| now_ms.saturating_sub(since) >= SLOW_JOB_MS) {
+            self.entities[job.entity as usize].turns_until_ms = now_ms.saturating_add(TAKE_TURNS_MS);
         }
     }
 
@@ -568,6 +641,7 @@ impl Scheduler {
         job.fault = None;
         job.deadline_ms = None;
         job.watchdog = None;
+        job.held_desktop_ms = None;
         job.guilty = false;
         for (target, dep) in job.deps.iter_mut().zip(deps.iter_mut().filter(|dep| dep.is_some())) {
             *target = dep.take();
@@ -808,7 +882,7 @@ impl Scheduler {
                     continue;
                 }
 
-                if let Some((entity, binding)) = self.select(bridge, s, ring) {
+                if let Some((entity, binding)) = self.select(bridge, s, ring, now_ms) {
                     // begin_use: a gated video instance is ungated by the device first.
                     if s.is_power_gated(ring) {
                         s.wants_ungate |= 1 << ring;
@@ -823,12 +897,19 @@ impl Scheduler {
             }
 
             if !progressed {
+                self.limit_gfx_holder(s, now_ms);
                 return Ok(started);
             }
         }
     }
 
-    fn select<B: ObjectBridge>(&mut self, bridge: &mut B, s: &SubmitState, ring: u32) -> Option<(usize, (u32, bool))> {
+    fn select<B: ObjectBridge>(
+        &mut self,
+        bridge: &mut B,
+        s: &SubmitState,
+        ring: u32,
+        now_ms: u64,
+    ) -> Option<(usize, (u32, bool))> {
         for (level, priority) in PRIORITIES.iter().enumerate() {
             let start = self.round_robin[ring as usize][level];
 
@@ -843,6 +924,10 @@ impl Scheduler {
                     continue;
                 }
                 if entity.ring.is_some_and(|bound| bound != ring) {
+                    continue;
+                }
+                // Its next job waits for this one, which lets desktop work in between.
+                if ring == RING_GFX0 && entity.turns_until_ms > now_ms && self.has_running(index) {
                     continue;
                 }
                 if entity.ring.is_none() && self.bind_ring(index, self.ready_rings) != Some(ring) {
@@ -1015,6 +1100,7 @@ impl Scheduler {
                 }
             }
             let fault = self.jobs[slot].fault.take();
+            self.note_holder(slot, now_ms);
             self.finish(bridge, slot, fault, done);
             retired += 1;
         }
@@ -1031,6 +1117,9 @@ impl Scheduler {
                     job.deadline_ms = Some(old.max(now_ms.saturating_add(ms)));
                     job.watchdog = None;
                 }
+            }
+            if ring == RING_GFX0 as usize {
+                self.limit_gfx_holder(s, now_ms);
             }
         }
         retired
@@ -1468,6 +1557,8 @@ impl Scheduler {
             (address != 0 && base == address && size > 0 && size <= ib.length_dw).then_some(size)
         });
         let ring = s.ring(due.ring)?;
+        // Progress earns more time only while nothing on screen waits for it.
+        let desktop_waits = self.desktop_waits(s, &due);
         let head = &mut self.jobs[due.slot];
         let offset = |dw: u32| dw.wrapping_sub(head.dispatch.start_dw) & ring.buf_mask;
         let cursor = if s.is_power_gated(due.ring) {
@@ -1486,7 +1577,7 @@ impl Scheduler {
             let advanced = old.ring_dw.zip(cursor).is_some_and(|(a, b)| b > a)
                 || old.ib_remaining.zip(remaining).is_some_and(|(a, b)| b < a)
                 || (!old.flush_done && flush_done);
-            if head.guilty || head.fault.is_some() || !advanced {
+            if head.guilty || head.fault.is_some() || !advanced || desktop_waits {
                 return Some(due);
             }
             // Backtracking on one counter while another advances must never
@@ -1738,6 +1829,7 @@ impl Scheduler {
             if is_guilty(slot, self.jobs[slot].entity as usize) {
                 self.inflight[ring_id as usize][place] = None;
                 self.jobs[slot].guilty = true;
+                self.note_holder(slot, now_ms);
                 self.finish(bridge, slot, Some(Error::TimedOut), done);
             } else if let Some(error) = self.jobs[slot].fault {
                 // A memory fault is independent of the timeout. Never issue
@@ -1781,10 +1873,14 @@ impl Scheduler {
             }
             self.record_vmid(slot, desc.vmid, ring_id, seq);
             self.jobs[slot].watchdog = None;
+            self.jobs[slot].held_desktop_ms = None;
             self.jobs[slot].dispatch = dispatch;
             self.jobs[slot].hw = Some((ring_id, seq));
             self.jobs[slot].deadline_ms = self.timeouts.for_ring_type(ring_type).map(|ms| now_ms.saturating_add(ms));
             reemitted += 1;
+        }
+        if ring_id == RING_GFX0 {
+            self.limit_gfx_holder(s, now_ms);
         }
 
         Ok(reemitted)

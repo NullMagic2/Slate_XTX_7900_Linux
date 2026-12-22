@@ -335,6 +335,8 @@ extern "C" {
         out: *mut u64,
     ) -> i32;
     fn slate_xtx_bridge_kfd_svm_stale(notifier: u64, seq: u64) -> u32;
+    fn slate_xtx_bridge_kfd_hmm_read_lock(index: u32);
+    fn slate_xtx_bridge_kfd_hmm_read_unlock(index: u32);
     fn slate_xtx_bridge_kfd_hmm_get(
         drm: u64,
         tgid: u64,
@@ -1632,8 +1634,8 @@ pub extern "C" fn slate_xtx_rust_kfd_svm_unmapped(owner: u64, notifier: u64, sta
 
 /// An SVM range's notifier (kernel/kfd_bridge.c): the file's queues come off now.
 #[no_mangle]
-pub extern "C" fn slate_xtx_rust_kfd_svm_invalidate(device: u32, file: u32, userptr: u32) {
-    kfd::svm_invalidate(device as usize, slate_xtx::uapi::file::FileId(file), userptr != 0);
+pub extern "C" fn slate_xtx_rust_kfd_svm_invalidate(device: u32, file: u32, userptr: u32, release: u32) {
+    kfd::svm_invalidate(device as usize, slate_xtx::uapi::file::FileId(file), userptr != 0, release != 0);
 }
 
 /// SVM VRAM page and buffer events (kernel/kfd_bridge.c, M15 KF11).

@@ -273,6 +273,9 @@ pub struct RecoveryState {
     pub killed_processes: u64,
 }
 
+/// Rapid hangs after which a program loses the context that keeps hanging the graphics
+/// ring. Earlier ones cost it only the job; the desktop's own contexts always resume.
+pub const CONTEXT_BLOCK_HANGS: u32 = 3;
 /// Consecutive rapid hangs from one non-desktop process within RAPID_HANG_WINDOW_MS
 /// before true last-resort termination frees its queues and VRAM.
 pub const PROCESS_KILL_HANGS: u32 = 12;
@@ -497,7 +500,11 @@ where
             }
             if !terminated {
                 if let Some(entity) = resume_gfx {
-                    contexts.resume_gfx_context(sched, entity);
+                    if sched.is_desktop(entity) || recovery.consecutive_guilty_hangs < CONTEXT_BLOCK_HANGS {
+                        contexts.resume_gfx_context(sched, entity);
+                    } else {
+                        ops.trace(format_args!("pid {} keeps hanging graphics: context stays blocked", guilty_pid));
+                    }
                 }
             }
         }

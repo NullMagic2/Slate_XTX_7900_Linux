@@ -1351,3 +1351,76 @@ fn failed_unmap_retains_mqd_gang_and_proc_ctx_pages() {
     let closed = rig.userq.close_process(FILE).unwrap();
     assert_eq!(closed.pages.iter().flatten().count(), 0);
 }
+
+#[test]
+fn kfd_mm_release_unmaps_queues_and_blocks_all_remaps() {
+    use slate_xtx::userq::manager::KfdQueueDesc;
+
+    let _guard = serial();
+    let mut rig = Rig::new();
+    rig.open();
+    let mut desc = rig.desc(HW_IP_COMPUTE, 0x420);
+    desc.kfd = Some(KfdQueueDesc { trap_en: true, ..KfdQueueDesc::default() });
+    let (slot, queue_id) = rig.userq.insert(&mut rig.hw, &mut rig.s, &mut rig.objects, desc).unwrap();
+    assert_eq!(rig.userq.queue(slot).unwrap().state, QueueState::Mapped);
+    assert!(rig.userq.file_has_live_hw_queues(FILE));
+
+    // MMU_NOTIFY_RELEASE: queues come off MES immediately and eviction shuts down.
+    rig.hw.frames.clear();
+    let failed = rig.userq.kfd_release_mm(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE);
+    assert!(!failed);
+    assert_eq!(rig.hw.opcodes(), vec![3]);
+    assert_eq!(rig.userq.queue(slot).unwrap().state, QueueState::Unmapped);
+    assert!(!rig.userq.file_has_live_hw_queues(FILE));
+    assert!(rig.userq.process(FILE).unwrap().kfd_mm_released);
+    assert!(rig.userq.process(FILE).unwrap().eviction.is_shutdown());
+    assert!(rig.userq.restore_pending().next().is_none());
+
+    // No path may ever map or restore queues of a process whose mm was released.
+    rig.hw.frames.clear();
+    let mut mapped = |_va: u64| true;
+    let mut wptr = |_bo: BoId| Some(0x4000_2000);
+    rig.userq.restore_process(&mut rig.hw, &mut rig.s, FILE, 0x7_0000_0001, &mut mapped, &mut wptr).unwrap();
+    rig.userq.map(&mut rig.hw, &mut rig.s, slot).unwrap();
+    rig.userq.kfd_unpause(&mut rig.hw, &mut rig.s, FILE).unwrap();
+    rig.userq.resume(&mut rig.hw, &mut rig.s, false).unwrap();
+    rig.userq.post_reset(&mut rig.hw, &mut rig.s, false).unwrap();
+    assert_eq!(rig.hw.opcodes(), Vec::<u32>::new());
+    assert_eq!(rig.userq.queue(slot).unwrap().state, QueueState::Unmapped);
+    assert_eq!(rig.userq.kfd_update(&mut rig.hw, &mut rig.s, FILE, queue_id, |_| Ok(())), Err(Error::NoProcess));
+
+    let mut second = rig.desc(HW_IP_COMPUTE, 0x422);
+    second.kfd = Some(KfdQueueDesc { trap_en: true, ..KfdQueueDesc::default() });
+    assert_eq!(rig.userq.insert(&mut rig.hw, &mut rig.s, &mut rig.objects, second), Err(Error::NoProcess));
+}
+
+#[test]
+fn kfd_mm_release_failed_unmap_stays_off_after_post_reset() {
+    use slate_xtx::userq::manager::KfdQueueDesc;
+
+    let _guard = serial();
+    let mut rig = Rig::new();
+    rig.open();
+    let mut desc = rig.desc(HW_IP_COMPUTE, 0x424);
+    desc.kfd = Some(KfdQueueDesc { trap_en: true, ..KfdQueueDesc::default() });
+    let (_slot, _) = rig.userq.insert(&mut rig.hw, &mut rig.s, &mut rig.objects, desc).unwrap();
+
+    // MES refuses REMOVE_QUEUE during MMU_NOTIFY_RELEASE: queue stays release_pending
+    // so the caller knows hardware has not confirmed release yet.
+    rig.hw.frames.clear();
+    rig.hw.refuse.insert(3);
+    let failed = rig.userq.kfd_release_mm(&mut rig.hw, &mut rig.s, &mut rig.objects, FILE);
+    rig.hw.refuse.clear();
+    assert!(failed);
+    assert!(rig.userq.file_has_live_hw_queues(FILE));
+    assert!(rig.userq.process(FILE).unwrap().kfd_mm_released);
+
+    // Full GPU reset completes: post_reset confirms release, shuts down eviction, and
+    // MUST NOT remap the released process's queue back onto MES.
+    rig.hw.frames.clear();
+    rig.userq.post_reset(&mut rig.hw, &mut rig.s, false).unwrap();
+    assert_eq!(rig.hw.opcodes(), Vec::<u32>::new());
+    assert!(!rig.userq.file_has_live_hw_queues(FILE));
+    assert!(rig.userq.process(FILE).unwrap().eviction.is_shutdown());
+    assert!(rig.userq.restore_pending().next().is_none());
+}

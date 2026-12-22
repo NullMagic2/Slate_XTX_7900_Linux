@@ -185,6 +185,10 @@ pub struct Process {
     /// A KFD process CRIU paused (queues_paused) or is restoring: its KFD queues stay
     /// off MES, through eviction and restore too, until UNPAUSE or RESUME.
     pub kfd_paused: bool,
+    /// True once MMU_NOTIFY_RELEASE fired for this process's mm: its userptr/SVM pages
+    /// are being freed by exit_mm() before /dev/kfd closes, so its queues must stay off
+    /// hardware permanently and never be mapped or restored again.
+    pub kfd_mm_released: bool,
     /// True once a queue unmap failed; keep proc_ctx pinned so live MES cannot DMA
     /// into a recycled VRAM page before a full GPU reset.
     pub ctx_pinned: bool,
@@ -289,6 +293,7 @@ const EMPTY_PROCESS: Process = Process {
     queues: 0,
     kfd_skip_ctx_clear: false,
     kfd_paused: false,
+    kfd_mm_released: false,
     ctx_pinned: false,
 };
 
@@ -424,8 +429,17 @@ impl UserQueues {
     /// Processes that wait for the resume work.
     pub fn restore_pending(&self) -> impl Iterator<Item = u32> + '_ {
         self.processes.iter()
-            .filter(|p| p.used && p.restore_pending && p.eviction.is_signaled())
+            .filter(|p| p.used && p.restore_pending && !p.kfd_mm_released && p.eviction.is_signaled())
             .map(|p| p.file)
+    }
+
+    /// True if any queue of `file` may still be active on hardware or awaiting MES release.
+    pub fn file_has_live_hw_queues(&self, file: u32) -> bool {
+        self.queues.iter().any(|q| {
+            q.used
+                && q.desc.file == file
+                && (matches!(q.state, QueueState::Mapped | QueueState::Preempted) || q.release_pending)
+        })
     }
 
     // ---- queues
@@ -534,7 +548,11 @@ impl UserQueues {
         *step = "slot";
         let (slot, queue_id) = self.reserve_slot(desc.file)?;
         *step = "process context";
-        self.process(desc.file).ok_or(Error::NoEntry)?.proc_ctx.ok_or(Error::NoDevice)?;
+        let process = self.process(desc.file).ok_or(Error::NoEntry)?;
+        if process.kfd_mm_released {
+            return Err(Error::NoProcess);
+        }
+        process.proc_ctx.ok_or(Error::NoDevice)?;
         // KFD queues signal through events, so they take no fence driver.
         let driver = if desc.kfd.is_some() { NO_DRIVER } else { self.fences.alloc(hw, bridge)? };
 
@@ -631,8 +649,11 @@ impl UserQueues {
             return Ok(());
         }
         // QUEUE_IS_ACTIVE: a queue the debugger suspended or MES reset stays off MES, and
-        // so do the queues of a process CRIU paused.
+        // so do the queues of a process CRIU paused or whose mm has been released.
         if queue.desc.kfd.is_some_and(|kfd| kfd.suspended || kfd.reset) {
+            return Ok(());
+        }
+        if self.process(queue.desc.file).is_some_and(|process| process.kfd_mm_released) {
             return Ok(());
         }
         if queue.desc.kfd.is_some() && self.process(queue.desc.file).is_some_and(|process| process.kfd_paused) {
@@ -785,6 +806,9 @@ impl UserQueues {
         queue_id: u32,
         change: impl FnOnce(&mut QueueDesc) -> Result<()>,
     ) -> Result<()> {
+        if self.process(file).is_some_and(|process| process.kfd_mm_released) {
+            return Err(Error::NoProcess);
+        }
         let slot = self.kfd_slot(file, queue_id)?;
         let was_mapped = self.queues[slot].state == QueueState::Mapped;
 
@@ -794,7 +818,7 @@ impl UserQueues {
         self.write_mqd(hw, &desc, self.queues[slot].driver)?;
         self.queues[slot].desc = desc;
 
-        let evicted = self.process(file).is_some_and(|process| process.restore_pending);
+        let evicted = self.process(file).is_some_and(|process| process.restore_pending || process.kfd_mm_released);
         if was_mapped && !evicted {
             self.map(hw, s, slot)?;
         }
@@ -857,7 +881,7 @@ impl UserQueues {
 
         kfd.suspended = false;
         self.queues[slot].desc = desc;
-        let evicted = self.process(file).is_some_and(|process| process.restore_pending);
+        let evicted = self.process(file).is_some_and(|process| process.restore_pending || process.kfd_mm_released);
         if evicted {
             return Ok(());
         }
@@ -900,7 +924,7 @@ impl UserQueues {
     pub fn kfd_unpause<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState, file: u32) -> Result<()> {
         let process = self.process_mut(file).ok_or(Error::NoEntry)?;
         process.kfd_paused = false;
-        if process.restore_pending {
+        if process.restore_pending || process.kfd_mm_released {
             return Ok(());
         }
 
@@ -1361,10 +1385,62 @@ impl UserQueues {
         self.queues[slot].release_pending = false;
         let file = self.queues[slot].desc.file;
         if !self.slots_of(file).any(|i| self.queues[i].release_pending) {
-            if let Some(process) = self.process_mut(file).filter(|p| p.restore_pending) {
-                process.restore_pending = process.eviction.signal();
+            if let Some(process) = self.process_mut(file) {
+                if process.kfd_mm_released {
+                    process.restore_pending = false;
+                    process.eviction.shutdown();
+                } else if process.restore_pending {
+                    process.restore_pending = process.eviction.signal();
+                }
             }
         }
+    }
+
+    /// MMU_NOTIFY_RELEASE: the process's address space is being torn down before /dev/kfd
+    /// closes. Permanently block restore/map and synchronously unmap every queue of `file`
+    /// so no GPU DMA can write into unpinned userptr/SVM pages Linux is about to free.
+    /// Returns true if any queue could not be removed from MES and needs recovery.
+    pub fn kfd_release_mm<H: Hardware + GpuMemory, B: ObjectBridge>(
+        &mut self,
+        hw: &mut H,
+        s: &mut SubmitState,
+        bridge: &mut B,
+        file: u32,
+    ) -> bool {
+        let Some(process) = self.process_mut(file) else {
+            return false;
+        };
+        process.kfd_mm_released = true;
+        process.restore_pending = false;
+
+        let mut failed = false;
+        for slot in 0..MAX_USER_QUEUES {
+            if !self.queues[slot].used || self.queues[slot].desc.file != file {
+                continue;
+            }
+            if let Err(error) = self.unmap(hw, s, slot) {
+                if self.queues[slot].desc.kfd.is_none() && mes11::health_check(hw, s).is_ok()
+                    && self.reset_on_mes(hw, s, slot).is_ok()
+                {
+                    self.force_completion(hw, bridge, slot);
+                    self.stats.queue_resets += 1;
+                    continue;
+                }
+                self.queues[slot].release_pending = true;
+                self.last_evict_failure = Some((self.queues[slot].desc.doorbell_index, error));
+                failed = true;
+            }
+        }
+
+        if let Some(process) = self.process_mut(file) {
+            if !failed {
+                process.eviction.shutdown();
+            }
+        }
+        if !failed {
+            self.stats.evictions += 1;
+        }
+        failed
     }
 
     /// Try a local reset for a DRM queue MES could not unmap. KFD has
@@ -1444,6 +1520,10 @@ impl UserQueues {
         }
 
         if let Some(process) = self.process_mut(file) {
+            if process.kfd_mm_released {
+                process.restore_pending = false;
+                return Ok(());
+            }
             if process.eviction.is_armed() {
                 return Err(Error::Busy);
             }
@@ -1524,7 +1604,7 @@ impl UserQueues {
             let slot = parked.trailing_zeros() as usize;
             parked &= parked - 1;
             let queue = self.queue(slot).ok_or(Error::NoEntry)?;
-            if self.process(queue.desc.file).is_some_and(|p| p.restore_pending) {
+            if self.process(queue.desc.file).is_some_and(|p| p.restore_pending || p.kfd_mm_released) {
                 continue;
             }
             if let Err(error) = self.map(hw, s, slot) {
@@ -1559,7 +1639,9 @@ impl UserQueues {
     pub fn resume<H: Hardware + GpuMemory>(&mut self, hw: &mut H, s: &mut SubmitState, s0ix: bool) -> Result<()> {
         for slot in 0..MAX_USER_QUEUES {
             let queue = self.queues[slot];
-            if !queue.used || self.process(queue.desc.file).is_some_and(|process| process.restore_pending) {
+            if !queue.used
+                || self.process(queue.desc.file).is_some_and(|process| process.restore_pending || process.kfd_mm_released)
+            {
                 continue;
             }
 
@@ -1624,8 +1706,16 @@ impl UserQueues {
             if !self.queues[slot].used || self.queues[slot].state != QueueState::Hung {
                 continue;
             }
-            // A KFD queue reset on its own stays off (is_reset).
-            if self.queues[slot].desc.kfd.is_some_and(|kfd| kfd.reset) {
+            // A KFD queue reset on its own or suspended by the debugger stays off.
+            if self.queues[slot].desc.kfd.is_some_and(|kfd| kfd.reset || kfd.suspended) {
+                continue;
+            }
+            // Never remap queues of a process whose mm was released, is evicted for
+            // validation, or is CRIU-paused.
+            if self
+                .process(self.queues[slot].desc.file)
+                .is_some_and(|p| p.kfd_mm_released || p.restore_pending || p.kfd_paused)
+            {
                 continue;
             }
 

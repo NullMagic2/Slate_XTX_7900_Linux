@@ -33,6 +33,7 @@
 #include <linux/refcount.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/pci.h>
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
@@ -1165,6 +1166,35 @@ void slate_xtx_bridge_kfd_fd_commit(u32 fd, u64 file, u32 install)
 /* ---- SVM (KF11) and userptr (KF08): interval notifiers and munmap reports */
 
 /*
+ * Per-device HMM notifier rwsem (Documentation/mm/hmm.rst driver lock):
+ *   - Taken for WRITE in slate_kfd_svm_invalidate() around mmu_interval_set_seq()
+ *     and queue eviction, so no DMA-map, PTE install, or queue restore can observe
+ *     a stale sequence or map freed pages concurrently with invalidation.
+ *   - Taken for READ in HMM DMA-map, userptr/SVM PTE installation, and user-queue
+ *     map/restore paths (strictly without GFP_KERNEL allocation, mmap_lock,
+ *     slate_kfd_mutex, or memory_mutex acquisition inside the read section).
+ * Lock order: mmap_lock -> slate_kfd_mutex -> memory_mutex -> hmm_rwsem -> device_mutex.
+ */
+static struct rw_semaphore slate_kfd_hmm_rwsem[SLATE_KFD_DEVICES] = {
+    __RWSEM_INITIALIZER(slate_kfd_hmm_rwsem[0]),
+    __RWSEM_INITIALIZER(slate_kfd_hmm_rwsem[1]),
+    __RWSEM_INITIALIZER(slate_kfd_hmm_rwsem[2]),
+    __RWSEM_INITIALIZER(slate_kfd_hmm_rwsem[3]),
+};
+
+void slate_xtx_bridge_kfd_hmm_read_lock(u32 index)
+{
+    if (index < SLATE_KFD_DEVICES)
+        down_read(&slate_kfd_hmm_rwsem[index]);
+}
+
+void slate_xtx_bridge_kfd_hmm_read_unlock(u32 index)
+{
+    if (index < SLATE_KFD_DEVICES)
+        up_read(&slate_kfd_hmm_rwsem[index]);
+}
+
+/*
  * One notifier per mapped SVM range or userptr buffer (HMM pages, unpinned). Invalidation
  * bumps the sequence and has Rust take the queues off first (svm_range_evict, XNACK off);
  * an SVM munmap is reported from a work, never taking the KFD lock here. The notifier and
@@ -1214,20 +1244,31 @@ static bool slate_kfd_svm_invalidate(struct mmu_interval_notifier *mni, const st
                                      unsigned long cur_seq)
 {
     struct slate_kfd_svm_notifier *notifier = container_of(mni, struct slate_kfd_svm_notifier, mni);
+    bool release = range->event == MMU_NOTIFY_RELEASE;
     u64 low, high;
 
-    /* The address space is going; teardown releases the range. */
-    if (range->event == MMU_NOTIFY_RELEASE)
-        return true;
     /* Taking the queues off sleeps; only the OOM reaper asks without blocking. */
     if (!mmu_notifier_range_blockable(range))
         return false;
 
+    /*
+     * Hold hmm_rwsem for write across mmu_interval_set_seq() and queue eviction
+     * (including MMU_NOTIFY_RELEASE, which runs in exit_mm() BEFORE exit_files()
+     * closes /dev/kfd). This ensures no DMA-map, PTE write, or queue restore can
+     * race with invalidation and leaves all queues off hardware before Linux frees
+     * the unpinned user pages.
+     */
+    if (notifier->device < SLATE_KFD_DEVICES)
+        down_write(&slate_kfd_hmm_rwsem[notifier->device]);
+
     mmu_interval_set_seq(mni, cur_seq);
     /* A userptr buffer's notifier has no SVM owner. */
-    slate_xtx_rust_kfd_svm_invalidate(notifier->device, notifier->file, notifier->owner == 0);
+    slate_xtx_rust_kfd_svm_invalidate(notifier->device, notifier->file, notifier->owner == 0, release ? 1 : 0);
 
-    if (range->event != MMU_NOTIFY_UNMAP)
+    if (notifier->device < SLATE_KFD_DEVICES)
+        up_write(&slate_kfd_hmm_rwsem[notifier->device]);
+
+    if (release || range->event != MMU_NOTIFY_UNMAP)
         return true;
 
     low = max_t(u64, range->start >> PAGE_SHIFT, notifier->start);
@@ -1309,6 +1350,12 @@ u32 slate_xtx_bridge_kfd_svm_stale(u64 handle, u64 seq)
 struct mmu_interval_notifier *slate_xtx_kfd_svm_mni(u64 handle)
 {
     return &((struct slate_kfd_svm_notifier *)(uintptr_t)handle)->mni;
+}
+
+/* The device slot whose hmm_rwsem guards this notifier (memory_bridge.c). */
+u32 slate_xtx_kfd_svm_device(u64 handle)
+{
+    return ((struct slate_kfd_svm_notifier *)(uintptr_t)handle)->device;
 }
 
 /* The range's notifier goes; a queued work keeps it alive until it has run. */

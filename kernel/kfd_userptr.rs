@@ -80,9 +80,40 @@ pub(super) fn release(notifier: u64) {
 }
 
 /// Whether a buffer's pages may have changed since they were faulted at seq.
-fn stale(notifier: u64, seq: u64) -> bool {
+pub(super) fn stale(notifier: u64, seq: u64) -> bool {
     // SAFETY: the notifier is live while its allocation holds it.
     unsafe { slate_xtx_bridge_kfd_svm_stale(notifier, seq) != 0 }
+}
+
+/// Revalidates one userptr allocation before `map_memory` installs its PTEs.
+#[inline(never)]
+pub(super) fn revalidate_entry(process: ProcessRef, index: usize, entry_index: usize) -> Result<()> {
+    let target = with_kfd(|kfd| {
+        let entry_proc = kfd.processes.get(process.slot, process.generation)?;
+        let drm = kfd.devices[index]?.drm;
+        let table = kfd.allocations[process.slot].as_ref()?;
+        let alloc = table.get(entry_index).filter(|e| e.used && e.flags & alloc_flags::USERPTR != 0 && e.notifier != 0)?;
+        Some((
+            entry_proc.tgid,
+            drm,
+            Invalid { index: entry_index, notifier: alloc.notifier, address: alloc.user_addr, size: alloc.size, bo: alloc.bo },
+        ))
+    });
+    let Some((tgid, drm, invalid)) = target else {
+        return Err(Error::InvalidArgument);
+    };
+
+    for _ in 0..4 {
+        let out = fault(drm, tgid, invalid.notifier, invalid.address, invalid.size, false)?;
+        if stale(invalid.notifier, out.seq) {
+            drop_pages(out.pages);
+            continue;
+        }
+        if with_kfd(|kfd| install(kfd, process, index, &invalid, Some(out))) {
+            return Ok(());
+        }
+    }
+    Err(Error::Busy)
 }
 
 /// One stale buffer: its allocation index, notifier, address, size and buffer.
@@ -173,32 +204,36 @@ fn install(kfd: &mut KfdState, process: ProcessRef, index: usize, invalid: &Inva
         return true;
     };
 
-    if let Some(out) = pages {
-        if stale(invalid.notifier, out.seq) {
-            drop_pages(out.pages);
-            return false;
-        }
-    }
-    let handle = pages.map(|out| out.pages);
+    let mut handle = pages.map(|out| out.pages);
     let replaced = with_memory(index, |state| {
-        state.manager.kfd_replace_pages(&mut state.bridge, &mut state.fences, invalid.bo, handle)
-    });
-    let Some(replaced) = replaced else {
-        if let Some(handle) = handle {
-            drop_pages(handle);
+        let _hmm = super::HmmReadGuard::lock(index);
+        if let Some(out) = pages {
+            if stale(invalid.notifier, out.seq) {
+                return Err(Error::Again);
+            }
         }
+        state.manager.kfd_replace_pages(&mut state.bridge, &mut state.fences, invalid.bo, handle.take())
+    });
+    if let Some(left) = handle {
+        drop_pages(left);
+    }
+    let Some(replaced) = replaced else {
         return false;
     };
-    flush_user_tlbs(index);
+    if replaced.is_err() {
+        return false;
+    }
+    if !flush_user_tlbs(index) {
+        return false;
+    }
 
-    match (replaced, pages) {
-        (Ok(()), Some(out)) => {
+    match pages {
+        Some(out) => {
             entry.seq = out.seq;
             true
         }
         // The range is gone (-EFAULT): the buffer stays invalid until it is touched again.
-        (Ok(()), None) => true,
-        (Err(_), _) => false,
+        None => true,
     }
 }
 

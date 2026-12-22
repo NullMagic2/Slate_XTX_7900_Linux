@@ -299,6 +299,8 @@ every contract.
   signals, and dma_fence export through syncobjs and sync_files. Every job fence
   signals with ENODEV at remove. Lock order is memory, then device; user copies
   happen before either lock.
+  Desktop work goes first on the graphics ring. A program whose jobs keep it waiting
+  then runs one job at a time, and a job that keeps it waiting a full second is cancelled.
 - The memory manager (M05) is implementation-complete: buddy VRAM with
   cleared-page tracking; GTT with a NUMA-local page pool and shrinker; GEM
   ioctls including the doorbell domain and INFO memory queries; an O(1) LRU in

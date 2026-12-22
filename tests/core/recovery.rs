@@ -47,7 +47,7 @@ use slate_xtx::submit::ctx::{
 use slate_xtx::submit::ib::{IbPool, JobDesc};
 use slate_xtx::submit::irq::{RasFault, RasSource};
 use slate_xtx::submit::ring::{IbRef, RingPlace, DEFAULT_HW_SUBMISSION};
-use slate_xtx::submit::sched::{Scheduler, TimeoutConfig, DEFAULT_LOCKUP_TIMEOUT_MS};
+use slate_xtx::submit::sched::{Scheduler, TimeoutConfig, DEFAULT_LOCKUP_TIMEOUT_MS, DESKTOP_WAIT_MS, SLOW_JOB_MS, TAKE_TURNS_MS};
 use slate_xtx::submit::state::{
     SubmitState, NUM_RINGS, RING_COMPUTE0, RING_GFX0, RING_KIQ, RING_MES, RING_SDMA0, RING_TABLE, RING_VCN0,
 };
@@ -896,6 +896,139 @@ fn check_late_completion(during_dump: bool) {
 }
 
 #[test]
+fn a_program_cannot_hold_graphics_while_the_desktop_waits() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_, _, app) = rig.alloc_user_context(101, HW_IP_GFX);
+    let (_, _, shell) = rig.alloc_user_context(102, HW_IP_GFX);
+    rig.sched.mark_desktop(shell);
+    let (_, seq) = rig.submit_user_job(app, RING_GFX0, 100);
+    // Nothing on screen waits yet, so the job keeps the ordinary limit.
+    assert_eq!(rig.sched.next_deadline(), Some(2100));
+
+    rig.submit_user_job(shell, RING_GFX0, 1000);
+    assert_eq!(rig.sched.next_deadline(), Some(1000 + DESKTOP_WAIT_MS));
+    // More desktop work must not move the limit back.
+    rig.submit_user_job(shell, RING_GFX0, 1400);
+    let limit = 1000 + DESKTOP_WAIT_MS;
+    assert_eq!(rig.sched.next_deadline(), Some(limit));
+
+    // Progress does not buy more time, unlike on an idle screen.
+    let head = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+    let start = rig.sched.dispatch_trace(&head.fence).unwrap().start_dw;
+    let offset = rig.submit.ring(RING_GFX0).unwrap().rptr_vram;
+    write_vram32(&mut rig.hw, offset, start).unwrap();
+    assert!(rig.sched.watchdog_timeout(&mut rig.hw, &rig.submit, limit, None).is_none());
+    write_vram32(&mut rig.hw, offset, start + 2).unwrap();
+    let held = rig.sched.watchdog_timeout(&mut rig.hw, &rig.submit, limit + 20, None).unwrap();
+    assert_eq!((held.entity, held.hw_seq), (app, seq));
+
+    // The desktop's jobs replay, under the ordinary limit of their own.
+    rig.ops.clock_ms = limit + 20;
+    let source =
+        ResetSource::JobTimeout { ring: RING_GFX0, slot: held.slot, hw_seq: seq, entity: app, is_kernel: false };
+    let outcome = recover(
+        &mut rig.recovery,
+        &mut rig.hw,
+        &mut rig.submit,
+        &mut rig.sched,
+        &mut rig.contexts,
+        &mut rig.objects,
+        &mut rig.ops,
+        source,
+        &mut |_| {},
+    );
+    assert_eq!(outcome, Ok(ResetOutcome::QueueReset { ring: Some(RING_GFX0), reemitted: 2 }));
+    assert_eq!(rig.sched.entity_error(shell), None);
+    let head = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+    assert_eq!(head.entity, shell);
+    assert!(rig.sched.next_deadline().unwrap() >= limit + 20 + DEFAULT_LOCKUP_TIMEOUT_MS);
+}
+
+#[test]
+fn desktop_wait_limit_spares_quick_programs_and_the_desktop_itself() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_, _, app) = rig.alloc_user_context(101, HW_IP_GFX);
+    let (_, _, shell) = rig.alloc_user_context(102, HW_IP_GFX);
+    rig.sched.mark_desktop(shell);
+    let wb = rig.fence_vram_offset(RING_GFX0);
+
+    // A slow desktop job ahead of a program is nobody's fault but its own.
+    let (_, first) = rig.submit_user_job(shell, RING_GFX0, 100);
+    rig.submit_user_job(app, RING_GFX0, 100);
+    assert_eq!(rig.sched.next_deadline(), Some(2100));
+    let queued = rig.submit.gfx[0].fence.sync_seq();
+    rig.submit_user_job(shell, RING_GFX0, 200);
+    assert_eq!(rig.sched.next_deadline(), Some(2100));
+
+    // Once the program reaches the head, its limit starts from that moment.
+    write_vram32(&mut rig.hw, wb, first).unwrap();
+    rig.submit.gfx[0].fence.signaled(&mut rig.hw, first).unwrap();
+    assert_eq!(rig.sched.retire_at(&rig.submit, &mut rig.objects, 900, &mut |_| {}), 1);
+    assert_eq!(rig.sched.next_deadline(), Some(900 + DESKTOP_WAIT_MS));
+
+    // Finishing in time costs it nothing, and the desktop job behind gets a full limit.
+    write_vram32(&mut rig.hw, wb, queued).unwrap();
+    rig.submit.gfx[0].fence.signaled(&mut rig.hw, queued).unwrap();
+    assert_eq!(rig.sched.retire_at(&rig.submit, &mut rig.objects, 940, &mut |_| {}), 1);
+    assert_eq!(rig.sched.entity_error(app), None);
+    assert_eq!(rig.sched.next_deadline(), Some(2940));
+}
+
+#[test]
+fn a_program_that_held_up_the_desktop_takes_turns_with_it() {
+    let _guard = serial();
+    let mut rig = TestRig::new();
+    let (_, _, app) = rig.alloc_user_context(101, HW_IP_GFX);
+    let (_, _, shell) = rig.alloc_user_context(102, HW_IP_GFX);
+    rig.sched.mark_desktop(shell);
+    let wb = rig.fence_vram_offset(RING_GFX0);
+    let desc = JobDesc::direct(IbRef { gpu_address: VRAM_BASE + 0x4000, length_dw: 4, flags: 0 });
+    let finish_head = |rig: &mut TestRig, now_ms: u64| {
+        let head = rig.sched.oldest_inflight(&rig.submit, RING_GFX0).unwrap();
+        write_vram32(&mut rig.hw, wb, head.hw_seq).unwrap();
+        rig.submit.gfx[0].fence.signaled(&mut rig.hw, head.hw_seq).unwrap();
+        assert_eq!(rig.sched.retire_at(&rig.submit, &mut rig.objects, now_ms, &mut |_| {}), 1);
+        rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, now_ms).unwrap();
+        head.entity
+    };
+
+    // A quick job behind which the desktop waits briefly changes nothing.
+    rig.submit_user_job(app, RING_GFX0, 100);
+    rig.submit_user_job(shell, RING_GFX0, 100);
+    assert_eq!(finish_head(&mut rig, 100 + SLOW_JOB_MS - 1), app);
+    assert_eq!(finish_head(&mut rig, 150), shell);
+    for _ in 0..3 {
+        rig.sched.push(&mut rig.objects, app, &desc, None, &mut [], 0).unwrap();
+    }
+    assert_eq!(rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 200).unwrap(), 3);
+
+    // Now its jobs are slow while the desktop waits behind all three.
+    rig.submit_user_job(shell, RING_GFX0, 200);
+    assert_eq!([400, 600, 800].map(|now| finish_head(&mut rig, now)), [app; 3]);
+    assert_eq!(finish_head(&mut rig, 801), shell);
+
+    // From here one job of it runs at a time, and a desktop frame gets in between.
+    for _ in 0..3 {
+        rig.sched.push(&mut rig.objects, app, &desc, None, &mut [], 0).unwrap();
+    }
+    assert_eq!(rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, 810).unwrap(), 1);
+    rig.submit_user_job(shell, RING_GFX0, 820);
+    let order = [900, 901, 1000, 1100].map(|now| finish_head(&mut rig, now));
+    assert_eq!(order, [app, shell, app, app]);
+    assert_eq!(rig.sched.entity_error(app), None);
+    assert_eq!(rig.sched.jobs_in_use(), 0);
+
+    // The penalty ends by itself.
+    for _ in 0..3 {
+        rig.sched.push(&mut rig.objects, app, &desc, None, &mut [], 0).unwrap();
+    }
+    let later = 1100 + TAKE_TURNS_MS;
+    assert_eq!(rig.sched.run_at(&mut rig.hw, &mut rig.submit, &mut rig.objects, later).unwrap(), 3);
+}
+
+#[test]
 fn watchdog_requires_stalled_head_and_ignores_progress_past_its_frame() {
     let _guard = serial();
     for (first, second, progress) in [(1, 1, false), (2, 1, false), (0, 2, true), (0, u32::MAX, false)] {
@@ -1189,6 +1322,7 @@ fn desktop_recovery_with_43_or_zero_intervening_frames() {
     for progress in [43, 0] {
         let mut rig = TestRig::new();
         let (file, ctx, entity) = rig.alloc_user_context(5782, HW_IP_GFX);
+        rig.sched.mark_desktop(entity);
         let wb = rig.fence_vram_offset(RING_GFX0);
         // Replay the observed intervals, then repeat inside the same minute.
         for (pass, elapsed, jobs) in [(1, 0, 0), (2, 79_487, 255), (3, 2_749, progress), (4, 2_749, progress)] {
@@ -1214,6 +1348,7 @@ fn desktop_can_submit_repeatedly_when_the_recovered_queue_ran_another_client() {
     let _guard = serial();
     let mut rig = TestRig::new();
     let (file, ctx, desktop) = rig.alloc_user_context(5780, HW_IP_GFX);
+    rig.sched.mark_desktop(desktop);
     let (_, _, other) = rig.alloc_user_context(5781, HW_IP_GFX);
     let wb = rig.fence_vram_offset(RING_GFX0);
     // The compositor's first fresh frame also stalls. Between timeouts the
@@ -1260,6 +1395,7 @@ fn other_clients_faults_do_not_limit_desktop_recovery() {
     for (ip, ring) in [(HW_IP_COMPUTE, RING_COMPUTE0 + 1), (HW_IP_GFX, RING_GFX0)] {
         let mut rig = TestRig::new();
         let (file, ctx, desktop) = rig.alloc_user_context(101, HW_IP_GFX);
+        rig.sched.mark_desktop(desktop);
         let (_, _, other) = rig.alloc_user_context(102, ip);
         let (slot, hw_seq) = rig.submit_user_job(desktop, RING_GFX0, 100);
         reset_gfx(
@@ -1883,6 +2019,7 @@ fn rc03_repeated_clean_gfx_timeouts_preserve_context_and_fresh_preamble() {
     let mut rig = TestRig::new();
     let (file, ctx, entity) = rig.alloc_user_context(55, HW_IP_GFX);
     assert!(rig.contexts.first_preamble(file, ctx));
+    rig.sched.mark_desktop(entity);
     // One desktop may live for days. Preserve its hang count across recoveries.
     for hang in 1..=32 {
         let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, rig.ops.clock_ms);
@@ -2616,10 +2753,10 @@ fn late_gfx_release_with_pending_reset_cannot_reuse_the_ring() {
 
 #[test]
 fn last_resort_kill_targets_only_runaway_or_unrecoverable_non_desktop_processes() {
-    use slate_xtx::recovery::ladder::{PROCESS_KILL_HANGS, RAPID_HANG_WINDOW_MS};
+    use slate_xtx::recovery::ladder::{CONTEXT_BLOCK_HANGS, PROCESS_KILL_HANGS, RAPID_HANG_WINDOW_MS};
     let _guard = serial();
     let mut rig = TestRig::new();
-    let (file, ctx, entity) = rig.alloc_user_context(4242, HW_IP_GFX);
+    let (mut file, mut ctx, mut entity) = rig.alloc_user_context(4242, HW_IP_GFX);
     rig.ops.killable_pids.push(4242);
 
     // Spaced-out hangs beyond the rapid window never trigger last-resort termination.
@@ -2639,9 +2776,14 @@ fn last_resort_kill_targets_only_runaway_or_unrecoverable_non_desktop_processes(
         rig.ops.clock_ms += 2_000;
         let (slot, hw_seq) = rig.submit_user_job(entity, RING_GFX0, rig.ops.clock_ms);
         reset_gfx(&mut rig, ResetSource::JobTimeout { ring: RING_GFX0, slot, hw_seq, entity, is_kernel: false });
-        if pass < PROCESS_KILL_HANGS {
+        if pass < CONTEXT_BLOCK_HANGS {
             assert!(rig.ops.killed_pids.is_empty());
             assert_eq!(rig.contexts.check_submit(file, ctx), Ok(()));
+        } else if pass < PROCESS_KILL_HANGS {
+            // The context is gone, yet the program lives and may open another.
+            assert!(rig.ops.killed_pids.is_empty());
+            assert_eq!(rig.contexts.check_submit(file, ctx), Err(Error::Canceled));
+            (file, ctx, entity) = rig.alloc_user_context(4242, HW_IP_GFX);
         } else {
             assert_eq!(rig.ops.killed_pids, [4242]);
             assert_eq!(rig.recovery.killed_processes, 1);

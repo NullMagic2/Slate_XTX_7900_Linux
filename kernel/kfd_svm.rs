@@ -459,13 +459,35 @@ fn install(kfd: &mut KfdState, process: ProcessRef, items: &mut [ToMap]) -> Inst
             }
         };
         item.faulted = None;
-        if let Some(old) = old {
-            gpu_unmap(&bound, item.start, item.pages(), old);
-            release_buffer(&bound, old);
+
+        // Hold hmm_rwsem for read while re-checking stale() and writing the new GPU PTEs
+        // so no concurrent MMU invalidation can free the pages before PTEs are installed.
+        let mut unmapped_old = false;
+        let mapped = with_memory(bound.index, |state| {
+            let _hmm = super::HmmReadGuard::lock(bound.index);
+            if stale(item.notifier, faulted.seq) {
+                return Err(Error::Again);
+            }
+            if let Some(old) = old {
+                gpu_unmap_locked(state, bound.file, item.start, item.pages(), old);
+                unmapped_old = true;
+            }
+            gpu_map_locked(state, bound.file, item.start, item.pages(), &backing, flags)
+        })
+        .ok_or(Error::NoDevice)
+        .and_then(|mapped| mapped);
+
+        // Flush GPU TLBs BEFORE releasing the old backing so no active queue can still
+        // translate stale TLB entries into freed/unmapped pages.
+        let mut flushed = true;
+        if unmapped_old {
+            flushed = flush_user_tlbs(bound.index);
+            if let Some(old) = old {
+                release_buffer(&bound, old);
+            }
             replaced = true;
         }
 
-        let mapped = gpu_map(&bound, item.start, item.pages(), &backing, flags);
         let Some(table) = kfd.svm[process.slot].as_mut() else {
             release_buffer(&bound, backing);
             break;
@@ -475,8 +497,15 @@ fn install(kfd: &mut KfdState, process: ProcessRef, items: &mut [ToMap]) -> Inst
             Ok(()) => {
                 range.backing = Some(backing);
                 range.mapped = true;
-                range.needs_map = false;
+                range.needs_map = !flushed;
                 item.new_notifier = false;
+                if !flushed {
+                    result = Err(Error::Busy);
+                }
+            }
+            Err(Error::Again) if !unmapped_old => {
+                release_buffer(&bound, backing);
+                result = Err(Error::Again);
             }
             Err(error) => {
                 result = Err(error);
@@ -492,7 +521,7 @@ fn install(kfd: &mut KfdState, process: ProcessRef, items: &mut [ToMap]) -> Inst
         }
     }
     if replaced {
-        flush_user_tlbs(bound.index);
+        let _ = flush_user_tlbs(bound.index);
     }
     Installed { result, rescan }
 }
@@ -548,35 +577,49 @@ fn adopt(kfd: &KfdState, bound: &Bound, item: &ToMap, faulted: Faulted) -> Resul
     }
 }
 
-/// Maps a backing at the range's address: a whole system-pages buffer, or the range's
-/// run of its VRAM buffer.
-#[inline(never)]
-fn gpu_map(bound: &Bound, start: u64, pages: u64, backing: &SvmBacking, flags: u32) -> Result<()> {
+/// Maps a backing at the range's address under an already-held memory lock.
+fn gpu_map_locked(
+    state: &mut crate::memory::MemoryState,
+    file: FileId,
+    start: u64,
+    pages: u64,
+    backing: &SvmBacking,
+    flags: u32,
+) -> Result<()> {
     let va = start << svm::PAGE_SHIFT;
-    let (bo, file) = (backing.bo, bound.file);
-    with_memory(bound.index, |state| match backing.vram {
+    let bo = backing.bo;
+    match backing.vram {
         None => state.manager.kfd_map(&mut state.bridge, &mut state.fences, file, bo, va, flags),
         Some(vram) => {
             let (offset, size) = (vram.first_page << svm::PAGE_SHIFT, pages << svm::PAGE_SHIFT);
             state.manager.kfd_map_range(&mut state.bridge, &mut state.fences, file, bo, va, offset, size, flags)
         }
-    })
-    .ok_or(Error::NoDevice)
-    .and_then(|mapped| mapped)
+    }
 }
 
-/// Unmaps a backing from the GPU at the range's address.
-#[inline(never)]
-fn gpu_unmap(bound: &Bound, start: u64, pages: u64, backing: SvmBacking) {
+/// Unmaps a backing from the GPU at the range's address under an already-held memory lock.
+fn gpu_unmap_locked(
+    state: &mut crate::memory::MemoryState,
+    file: FileId,
+    start: u64,
+    pages: u64,
+    backing: SvmBacking,
+) {
     let va = start << svm::PAGE_SHIFT;
-    let (bo, file) = (backing.bo, bound.file);
-    let _ = with_memory(bound.index, |state| match backing.vram {
+    let bo = backing.bo;
+    let _ = match backing.vram {
         None => state.manager.kfd_unmap(&mut state.bridge, &mut state.fences, file, bo, va),
         Some(vram) => {
             let (offset, size) = (vram.first_page << svm::PAGE_SHIFT, pages << svm::PAGE_SHIFT);
             state.manager.kfd_unmap_range(&mut state.bridge, &mut state.fences, file, bo, va, offset, size)
         }
-    });
+    };
+}
+
+/// Unmaps a backing from the GPU at the range's address.
+#[inline(never)]
+fn gpu_unmap(bound: &Bound, start: u64, pages: u64, backing: SvmBacking) {
+    let _ = with_memory(bound.index, |state| gpu_unmap_locked(state, bound.file, start, pages, backing));
 }
 
 /// Lets go of a backing's buffer (its notifier stays): a system-pages buffer's handle
@@ -597,7 +640,6 @@ fn release_span(kfd: &mut KfdState, process: ProcessRef, bound: &Bound, start: u
     let Some(table) = kfd.svm[process.slot].as_mut() else {
         return;
     };
-    let mut released = false;
     for index in 0..table.len() {
         if !table[index].used {
             break;
@@ -611,18 +653,15 @@ fn release_span(kfd: &mut KfdState, process: ProcessRef, bound: &Bound, start: u
             table[index].backing = None;
             table[index].mapped = false;
             table[index].needs_map = true;
-            released = true;
         }
-    }
-    if released {
-        flush_user_tlbs(bound.index);
     }
 }
 
-/// One range's backing: unmapped at the range's address, its buffer let go and its
-/// notifier removed.
+/// One range's backing: unmapped at the range's address, GPU TLBs flushed before its
+/// buffer is released, and its notifier removed.
 fn unmap_range(bound: &Bound, range: &SvmRange, backing: SvmBacking) {
     gpu_unmap(bound, range.start, range.pages(), backing);
+    let _ = flush_user_tlbs(bound.index);
     release_buffer(bound, backing);
     // SAFETY: the notifier belongs to this backing alone.
     unsafe { slate_xtx_bridge_kfd_svm_notifier_remove(backing.notifier) };
@@ -657,7 +696,6 @@ pub(super) fn unmapped(owner: u64, notifier: u64, start: u64, last: u64) {
             // No room to split: the whole range goes.
             view.remove_at(index);
         }
-        flush_user_tlbs(bound.index);
 
         // svm_range_unmap_from_gpus's SMI line.
         let tgid = kfd.processes.processes[slot].tgid;
@@ -679,15 +717,10 @@ pub(super) fn release_locked(kfd: &mut KfdState, slot: usize) {
     let process = ProcessRef { slot, generation };
     if let Ok(bound) = process.bound_any(kfd) {
         if let Some(table) = kfd.svm[slot].as_mut() {
-            let mut any = false;
             for range in table.iter_mut().take_while(|range| range.used) {
                 if let Some(backing) = range.backing.take() {
                     unmap_range(&bound, range, backing);
-                    any = true;
                 }
-            }
-            if any {
-                flush_user_tlbs(bound.index);
             }
         }
     }

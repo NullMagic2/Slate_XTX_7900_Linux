@@ -1308,6 +1308,7 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
 #ifdef CONFIG_HMM_MIRROR
     struct drm_device *device = (struct drm_device *)(uintptr_t)drm;
     struct mmu_interval_notifier *mni = slate_xtx_kfd_svm_mni(notifier);
+    u32 hmm_dev = slate_xtx_kfd_svm_device(notifier);
     struct hmm_range range = { 0 };
     struct slate_xtx_pages *pages = NULL;
     struct slate_xtx_ugem *bo = NULL;
@@ -1388,78 +1389,116 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
             cond_resched();
             continue;
         }
-        if (!error) {
+        if (error)
+            break;
+
+        /*
+         * Inspect pfns[] under hmm_rwsem after verifying mmu_interval_read_retry(),
+         * so no concurrent invalidation can free or split the pages while we inspect them.
+         */
+        slate_xtx_bridge_kfd_hmm_read_lock(hmm_dev);
+        if (mmu_interval_read_retry(mni, seq)) {
+            slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
+            error = -EBUSY;
+            cond_resched();
+            continue;
+        }
+
+        device_pages = 0;
+        slot = 0;
+        first = 0;
+        for (i = 0; i < count; i++) {
+            if (!slate_xtx_kfd_svm_page_info(device_index, hmm_pfn_to_page(pfns[i]), &page_slot, &index))
+                continue;
+            if (device_pages == 0) {
+                slot = page_slot;
+                first = index - i;
+            }
+            if (page_slot != slot || index != first + i)
+                device_pages = count + 1;
+            device_pages++;
+        }
+        if (device_pages == count) {
+            slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
             out->seq = seq;
             out->writable = write;
-        }
-        break;
-    }
-    if (error)
-        goto out;
-
-    /* The device's own pages: one run of one buffer, or the range is mixed. */
-    for (i = 0; i < count; i++) {
-        if (!slate_xtx_kfd_svm_page_info(device_index, hmm_pfn_to_page(pfns[i]), &page_slot, &index))
-            continue;
-        if (device_pages == 0) {
-            slot = page_slot;
-            first = index - i;
-        }
-        if (page_slot != slot || index != first + i)
-            device_pages = count + 1;
-        device_pages++;
-    }
-    if (device_pages == count) {
-        out->kind = SLATE_KFD_HMM_VRAM;
-        out->vram_slot = slot;
-        out->vram_first = first;
-        error = 0;
-        goto out;
-    }
-    if (device_pages) {
-        out->kind = SLATE_KFD_HMM_MIXED;
-        out->first_run = slate_kfd_hmm_first_run(device_index, pfns, count);
-        error = 0;
-        goto out;
-    }
-
-    error = -ENOMEM;
-    pages = kzalloc(sizeof(*pages), GFP_KERNEL);
-    bo = kzalloc(sizeof(*bo), GFP_KERNEL);
-    if (!pages || !bo)
-        goto out;
-    pages->dma = kvcalloc(count, sizeof(*pages->dma), GFP_KERNEL);
-    pages->pages = kvcalloc(count, sizeof(*pages->pages), GFP_KERNEL);
-    if (!pages->dma || !pages->pages)
-        goto out;
-
-    pages->dev = device->dev;
-    pages->cookie = (u64)(uintptr_t)device->dev_private;
-    pages->count = count;
-    pages->cached = true;
-    pages->hmm = true;
-    for (i = 0; i < count; i++) {
-        pages->pages[i] = hmm_pfn_to_page(pfns[i]);
-        pages->dma[i] = dma_map_page(pages->dev, pages->pages[i], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        if (dma_mapping_error(pages->dev, pages->dma[i])) {
-            pages->filled = i;
-            slate_xtx_bridge_pages_drain((u64)(uintptr_t)pages, NULL, 0);
+            out->kind = SLATE_KFD_HMM_VRAM;
+            out->vram_slot = slot;
+            out->vram_first = first;
+            error = 0;
             goto out;
         }
+        if (device_pages) {
+            u32 first_run = slate_kfd_hmm_first_run(device_index, pfns, count);
+            slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
+            out->seq = seq;
+            out->writable = write;
+            out->kind = SLATE_KFD_HMM_MIXED;
+            out->first_run = first_run;
+            error = 0;
+            goto out;
+        }
+        slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
+
+        /* Allocate metadata outside hmm_rwsem so direct reclaim cannot deadlock. */
+        if (!pages) {
+            error = -ENOMEM;
+            pages = kzalloc(sizeof(*pages), GFP_KERNEL);
+            bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+            if (!pages || !bo)
+                goto out;
+            pages->dma = kvcalloc(count, sizeof(*pages->dma), GFP_KERNEL);
+            pages->pages = kvcalloc(count, sizeof(*pages->pages), GFP_KERNEL);
+            if (!pages->dma || !pages->pages)
+                goto out;
+            pages->dev = device->dev;
+            pages->cookie = (u64)(uintptr_t)device->dev_private;
+            pages->count = count;
+            pages->cached = true;
+            pages->hmm = true;
+        }
+
+        /*
+         * Re-check mmu_interval_read_retry() under hmm_rwsem and DMA-map every page
+         * while invalidation is blocked, ensuring no freed or reallocated struct page
+         * is ever passed to dma_map_page().
+         */
+        slate_xtx_bridge_kfd_hmm_read_lock(hmm_dev);
+        if (mmu_interval_read_retry(mni, seq)) {
+            slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
+            error = -EBUSY;
+            cond_resched();
+            continue;
+        }
+        for (i = 0; i < count; i++) {
+            pages->pages[i] = hmm_pfn_to_page(pfns[i]);
+            pages->dma[i] = dma_map_page(pages->dev, pages->pages[i], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+            if (dma_mapping_error(pages->dev, pages->dma[i])) {
+                pages->filled = i;
+                slate_xtx_bridge_pages_drain((u64)(uintptr_t)pages, NULL, 0);
+                slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
+                error = -ENOMEM;
+                goto out;
+            }
+        }
+        pages->filled = count;
+        slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
+
+        bo->cookie = pages->cookie;
+        atomic_set(&bo->state, 0);
+        bo->base.funcs = &slate_xtx_ugem_funcs;
+        drm_gem_private_object_init(device, &bo->base, size);
+
+        out->seq = seq;
+        out->writable = write;
+        out->kind = SLATE_KFD_HMM_SYSTEM;
+        out->gem = (u64)(uintptr_t)bo;
+        out->pages = (u64)(uintptr_t)pages;
+        pages = NULL;
+        bo = NULL;
+        error = 0;
+        break;
     }
-    pages->filled = count;
-
-    bo->cookie = pages->cookie;
-    atomic_set(&bo->state, 0);
-    bo->base.funcs = &slate_xtx_ugem_funcs;
-    drm_gem_private_object_init(device, &bo->base, size);
-
-    out->kind = SLATE_KFD_HMM_SYSTEM;
-    out->gem = (u64)(uintptr_t)bo;
-    out->pages = (u64)(uintptr_t)pages;
-    pages = NULL;
-    bo = NULL;
-    error = 0;
 
 out:
     if (pages) {

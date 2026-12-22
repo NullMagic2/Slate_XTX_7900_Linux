@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-41"
+deb_version="$version~$target-43"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -83,6 +83,7 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Fix KFD HMM/userptr/SVM use-after-free DMA memory corruption: handle MMU_NOTIFY_RELEASE by synchronously evicting and permanently blocking queue remap before exit_mm frees unpinned user pages, serialize mmu_interval_notifier invalidations against HMM DMA-map, PTE install, and user-queue map/restore with a per-device rwsem and mmu_interval_read_retry, wait for queue release instead of ignoring eviction errors, flush GPU TLBs before releasing SVM backings, and destroy KFD queues before tearing down SVM ranges.' \
         'Fix system suspend and resume hangs: synchronously evict user/KFD queues during pm_prepare (and restore on pm_complete) so S3 deep sleep is never refused with EBUSY, and perform an SMU Mode1 reset with PCI config save/restore plus VBIOS POST when waking from s2idle or an aborted S3 instead of failing resume with ENODEV.' \
         'Replace submit-count-only game boost with a hardware-measured SMU workload classifier (GPU/memory utilization and clock-normalized busy MHz with 2-sample confirmation and 1 s recheck) so simple desktop apps never spin up clocks or wake GFXOFF while heavy 3D workflows boost cleanly.' \
         'Fix idle power and GFXOFF entry: stop 60 Hz vblank polling from re-arming pending GFXOFF timers, stop no-op per-client power clears on DRM file close from waking GFXOFF, lower DCN clocks and re-enable P-state switching immediately after flip completion via dc_post_update_surfaces_to_stream, and add a sub-30 FPS game-boost sustain threshold.' \

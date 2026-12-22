@@ -1122,6 +1122,9 @@ pub fn push_submit_with_fences<B: ObjectBridge>(
         if !sched.can_accept(entity, jobs) {
             return Err(Error::Busy);
         }
+        if caller.may_raise_priority {
+            sched.mark_desktop(entity);
+        }
     }
 
     if let Some(entity) = plan.vcn_limit {
