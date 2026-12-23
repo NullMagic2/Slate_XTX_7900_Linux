@@ -17,8 +17,10 @@ use slate_xtx::uapi::kfd::alloc_flags;
 
 use super::{flush_user_tlbs, status, with_kfd, Bound, KfdHmm, KfdState, Pinned, ProcessRef};
 use crate::memory::with_memory;
-use crate::{slate_xtx_bridge_kfd_svm_notifier_insert, slate_xtx_bridge_kfd_svm_notifier_remove};
-use crate::{slate_xtx_bridge_kfd_svm_stale, slate_xtx_bridge_kfd_userptr_get};
+use crate::{
+    slate_xtx_bridge_kfd_svm_notifier_insert, slate_xtx_bridge_kfd_svm_notifier_remove,
+    slate_xtx_bridge_kfd_svm_notifier_retire, slate_xtx_bridge_kfd_svm_stale, slate_xtx_bridge_kfd_userptr_get,
+};
 
 /// The notifier owner of a userptr buffer: no SVM range, so a munmap report finds none.
 const NO_SVM_OWNER: u64 = 0;
@@ -71,11 +73,20 @@ fn fault(drm: u64, tgid: u64, notifier: u64, address: u64, size: u64, with_gem: 
     Ok(out)
 }
 
-/// The notifier of a userptr buffer goes with it (0: none).
+/// The notifier of a userptr buffer goes with it (0: none), called outside slate_kfd_mutex.
 pub(super) fn release(notifier: u64) {
     if notifier != 0 {
         // SAFETY: the notifier belonged to this buffer alone.
         unsafe { slate_xtx_bridge_kfd_svm_notifier_remove(notifier) };
+    }
+}
+
+/// Retires a userptr buffer's notifier asynchronously when slate_kfd_mutex is held,
+/// avoiding mmap_lock -> slate_kfd_mutex lock-order inversion.
+pub(super) fn retire(notifier: u64) {
+    if notifier != 0 {
+        // SAFETY: the notifier belonged to this buffer alone.
+        unsafe { slate_xtx_bridge_kfd_svm_notifier_retire(notifier) };
     }
 }
 
@@ -217,13 +228,14 @@ fn install(kfd: &mut KfdState, process: ProcessRef, index: usize, invalid: &Inva
     if let Some(left) = handle {
         drop_pages(left);
     }
-    let Some(replaced) = replaced else {
+    let Some(Ok(old_pages)) = replaced else {
         return false;
     };
-    if replaced.is_err() {
-        return false;
-    }
-    if !flush_user_tlbs(index) {
+    let flushed = flush_user_tlbs(index);
+    // Drop the old SystemPages (which calls dma_unmap_page) ONLY AFTER GPU TLBs have
+    // been invalidated across all user VMIDs so no queue can DMA through stale entries.
+    drop(old_pages);
+    if !flushed {
         return false;
     }
 

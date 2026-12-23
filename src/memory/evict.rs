@@ -290,9 +290,13 @@ impl<S: MemoryStorage> MemoryManager<S> {
             bridge.gem_unmap_cpu(gem.handle());
         }
 
+        let old_domain = self.bos[id.slot as usize].domain;
+        self.bos[id.slot as usize].domain = Domain::None;
+        self.bos[id.slot as usize].moves += 1;
+        let remapped = self.remap_bo(bridge, id);
+        self.bos[id.slot as usize].domain = old_domain;
         self.free_backing(bridge, id);
-        self.record_mut(id)?.moves += 1;
-        self.remap_bo(bridge, id)
+        remapped
     }
 
     /// True when a VM mapping the buffer, or its VM_ALWAYS_VALID owner, belongs to a file
@@ -314,7 +318,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
     }
 
     /// Bumps the eviction counter of every VM mapping the buffer, so CS retries.
-    fn note_eviction(&mut self, id: BoId) {
+    pub(crate) fn note_eviction(&mut self, id: BoId) {
         let (mut cursor, owner) = match self.record(id) {
             Ok(record) => (record.mappings, record.vm_owner),
             Err(_) => return,

@@ -296,6 +296,19 @@ impl MemoryBridge for KernelMemory {
                 crate::recovery::note_mes_timeout(index);
             }
         }
+        if let Ok(Some(result)) = crate::try_with_device(index, |bridge, device| {
+            let _ = slate_xtx::device::probe::gfxoff_control(bridge, device, false);
+            let direct = slate_xtx::device::probe::with_submission(bridge, device, |hw, _, _, _, _| {
+                flush_tlb(hw, &MMHUB_REGS, 0, FLUSH_TYPE_LEGACY)?;
+                flush_tlb(hw, &GFXHUB_REGS, 0, FLUSH_TYPE_LEGACY)
+            })
+            .flatten();
+            let _ = slate_xtx::device::probe::gfxoff_control(bridge, device, true);
+            crate::power::poll(index, device);
+            direct
+        }) {
+            return result;
+        }
         let mut registers = self.registers();
         flush_tlb(&mut registers, &MMHUB_REGS, 0, FLUSH_TYPE_LEGACY)?;
         flush_tlb(&mut registers, &GFXHUB_REGS, 0, FLUSH_TYPE_LEGACY)
@@ -1135,7 +1148,11 @@ pub fn prepare_suspend(index: usize) -> Result<()> {
     // SAFETY: a plain read of the kernel's estimate of available memory.
     let available = unsafe { slate_xtx_bridge_available_ram_bytes() };
 
-    with_memory(index, |state| state.manager.plan_suspend(available).map(|_| ())).unwrap_or(Ok(()))?;
+    with_memory(index, |state| {
+        state.manager.reap(&mut state.bridge, &mut state.fences);
+        state.manager.plan_suspend(available).map(|_| ())
+    })
+    .unwrap_or(Ok(()))?;
     crate::userq::prepare_suspend(index)?;
 
     let evicted = with_memory(index, |state| {
@@ -1153,14 +1170,20 @@ pub fn restore_page_tables(index: usize) -> Result<()> {
     with_memory(index, |state| state.manager.rebuild_after_vram_loss(&mut state.bridge)).unwrap_or(Ok(()))
 }
 
-/// System sleep: saves pinned VRAM (scanout and other pinned buffers) to RAM
-/// after prepare evicted the rest, refusing with ENOMEM when RAM cannot hold it.
+/// System sleep: after userspace is frozen, re-evicts any unpinned VRAM allocated or
+/// promoted back between pm_prepare and freeze_processes() (as amdgpu_device_suspend
+/// does), then saves pinned VRAM (scanout, SVM buffers) to RAM.
 pub fn freeze_pinned(index: usize) -> Result<()> {
     // SAFETY: as in prepare_suspend.
     let available = unsafe { slate_xtx_bridge_available_ram_bytes() };
 
+    // Evict any user/KFD queues created between pm_prepare and freeze_processes().
+    crate::userq::prepare_suspend(index)?;
+
     with_memory(index, |state| {
+        state.manager.reap(&mut state.bridge, &mut state.fences);
         state.manager.plan_hibernate(available)?;
+        state.manager.evict_for_suspend(&mut state.bridge, &mut state.fences)?;
         state.manager.backup_pinned(&mut state.bridge, &mut state.fences).map(|_| ())
     })
     .unwrap_or(Ok(()))

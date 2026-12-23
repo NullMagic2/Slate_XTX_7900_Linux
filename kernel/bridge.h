@@ -639,6 +639,7 @@ SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_kfd_svm_gc_cancel(u32 index);
 SLATE_BRIDGE_CALLBACK long slate_xtx_bridge_kfd_migrate(u32 index, u64 tgid, u64 fault, u64 start, u64 count, u64 *vram,
                                                         u32 slot, u64 first, u32 to_vram);
 SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_kfd_svm_notifier_remove(u64 handle);
+SLATE_BRIDGE_CALLBACK void slate_xtx_bridge_kfd_svm_notifier_retire(u64 handle);
 SLATE_BRIDGE_CALLBACK int slate_xtx_bridge_kfd_remote_access(u64 tgid, u64 address, u8 *buffer, u32 length, u32 write);
 SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_kfd_traced_by_current(u64 tgid);
 SLATE_BRIDGE_CALLBACK u32 slate_xtx_bridge_kfd_checkpoint_capable(void);

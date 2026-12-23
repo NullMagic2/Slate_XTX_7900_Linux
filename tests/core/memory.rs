@@ -1399,6 +1399,44 @@ fn suspend_is_sized_first_refused_when_ram_is_short_and_tables_rebuild() {
 }
 
 #[test]
+fn suspend_eviction_marks_vm_always_valid_buffers_so_post_resume_cs_restores_them() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let (shader, _) =
+        manager.create(&mut bridge, &mut fences, file, &request(PAGE, DOMAIN_VRAM, create::VM_ALWAYS_VALID)).unwrap();
+    let va = 0x80_0000;
+    map(&mut manager, &mut bridge, &mut fences, file, shader, (va, 0, PAGE)).unwrap();
+
+    let offset = manager.bo_ref(shader).unwrap().placement().offset as usize;
+    bridge.vram[offset] = 0x5a;
+    bridge.vram[offset + PAGE as usize - 1] = 0xa5;
+
+    assert_eq!(manager.evict_for_suspend(&mut bridge, &mut fences).unwrap(), 1);
+    assert_eq!(manager.bo_ref(shader).unwrap().placement().domain, Domain::Cpu);
+    assert!(
+        manager.vm(file).unwrap().always_valid_evicted > 0,
+        "suspend eviction must mark always_valid_evicted so validate_vm promotes unlisted per-VM buffers after S3"
+    );
+
+    // Simulate S3 VRAM loss and page-table rebuild.
+    let root = manager.vm(file).unwrap().root_physical;
+    bridge.vram.iter_mut().for_each(|byte| *byte = 0);
+    manager.rebuild_after_vram_loss(&mut bridge).unwrap();
+    assert_eq!(bridge.walk(root, va >> 12), Some(0));
+
+    // First post-resume CS validates unlisted VM_ALWAYS_VALID buffers via validate_vm().
+    manager.validate_vm(&mut bridge, &mut fences, file).unwrap();
+    assert_eq!(manager.bo_ref(shader).unwrap().placement().domain, Domain::Vram);
+    assert_eq!(manager.vm(file).unwrap().always_valid_evicted, 0);
+    let pte = bridge.walk(root, va >> 12).unwrap();
+    assert_ne!(pte & PTE_VALID, 0);
+    let restored = manager.bo_ref(shader).unwrap().placement().offset as usize;
+    assert_eq!((bridge.vram[restored], bridge.vram[restored + PAGE as usize - 1]), (0x5a, 0xa5));
+
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
 fn aligned_buffer_copies_stop_at_the_end_of_the_system_backing() {
     let _guard = serial();
     for engine in [true, false] {
@@ -1572,8 +1610,47 @@ fn userptr_pages_are_replaced_and_every_mapping_rewritten() {
     // Only imports are replaced; the pages offered are given back.
     let (own, _) = manager.create(&mut bridge, &mut fences, file, &request(2 * PAGE, DOMAIN_GTT, 0)).unwrap();
     let offered = bridge.pages_alloc(2, true).unwrap();
-    assert_eq!(manager.kfd_replace_pages(&mut bridge, &mut fences, own, Some(offered)), Err(Error::InvalidArgument));
+    assert_eq!(manager.kfd_replace_pages(&mut bridge, &mut fences, own, Some(offered)).err(), Some(Error::InvalidArgument));
     assert!(RELEASED.lock().unwrap().contains(&(OwnerKind::SystemPages, offered)));
+
+    manager.kfd_unmap(&mut bridge, &mut fences, file, id, va).unwrap();
+    manager.gem_released(&mut bridge, &mut fences, id);
+    manager.reap(&mut bridge, &mut fences);
+    manager.file_close(&mut bridge, &mut fences, file);
+}
+
+#[test]
+fn userptr_replace_defers_old_page_release_and_unbinds_gart() {
+    let _guard = serial();
+    let (mut manager, mut bridge, mut fences, file) = setup();
+    let gem = bridge.gem_create(PAGE, 0).unwrap();
+    let first = bridge.pages_alloc(1, true).unwrap();
+    let id = manager.import(&mut bridge, gem, first, PAGE).unwrap();
+    let va = 0x2_0000_0000;
+    manager.kfd_map(&mut bridge, &mut fences, file, id, va, VM_PAGE_READABLE | VM_PAGE_WRITEABLE).unwrap();
+
+    // Bind into GART like a KFD queue write-pointer buffer.
+    let first_mc = manager.kfd_wptr_address(&mut bridge, &mut fences, id).unwrap();
+    assert_ne!(first_mc, 0);
+
+    // Replace pages: PTEs must already point to the new pages, GART must be unbound,
+    // and old pages must stay live until the caller drops the returned guard (post-TLB flush).
+    RELEASED.lock().unwrap().clear();
+    let second = bridge.pages_alloc(1, true).unwrap();
+    let old = manager.kfd_replace_pages(&mut bridge, &mut fences, id, Some(second)).unwrap();
+    assert!(old.is_some());
+    let root = manager.vm(file).unwrap().root_physical;
+    assert_eq!(bridge.walk(root, va >> 12).unwrap() & PTE_ADDR_MASK, bridge.bus_address(second, 0));
+    assert!(
+        !RELEASED.lock().unwrap().contains(&(OwnerKind::SystemPages, first)),
+        "old userptr pages must not be unmapped before the caller flushes GPU TLBs"
+    );
+    drop(old);
+    assert!(RELEASED.lock().unwrap().contains(&(OwnerKind::SystemPages, first)));
+
+    // Subsequent queue restore rebinds the fresh pages into GART cleanly.
+    let second_mc = manager.kfd_wptr_address(&mut bridge, &mut fences, id).unwrap();
+    assert_ne!(second_mc, 0);
 
     manager.kfd_unmap(&mut bridge, &mut fences, file, id, va).unwrap();
     manager.gem_released(&mut bridge, &mut fences, id);

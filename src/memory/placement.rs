@@ -787,6 +787,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
             return Err(error);
         }
 
+        // Rewrite every VM mapping to the new backing BEFORE releasing the old
+        // backing so GPU PTEs never transiently point at freed VRAM or unmapped RAM.
+        let remapped = self.after_move(bridge, id);
+
         let mut old_vram = old_vram;
         if !old_vram.is_empty() {
             self.vram_detached(id, &old_vram);
@@ -801,7 +805,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         }
 
         drop(old_pages);
-        self.after_move(bridge, id)
+        remapped
     }
 
     /// Moves a live GTT buffer to CPU without copying pages or recursing into eviction.

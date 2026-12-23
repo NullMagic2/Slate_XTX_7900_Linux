@@ -1408,7 +1408,18 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
         slot = 0;
         first = 0;
         for (i = 0; i < count; i++) {
-            if (!slate_xtx_kfd_svm_page_info(device_index, hmm_pfn_to_page(pfns[i]), &page_slot, &index))
+            unsigned long pfn = pfns[i];
+
+            if ((pfn & HMM_PFN_ERROR) || !(pfn & HMM_PFN_VALID)) {
+                slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
+                error = -EFAULT;
+                goto out;
+            }
+            if (write && !(pfn & HMM_PFN_WRITE))
+                write = false;
+            if ((i & 0x3fff) == 0x3fff)
+                cond_resched();
+            if (!slate_xtx_kfd_svm_page_info(device_index, hmm_pfn_to_page(pfn), &page_slot, &index))
                 continue;
             if (device_pages == 0) {
                 slot = page_slot;
@@ -1471,7 +1482,16 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
             continue;
         }
         for (i = 0; i < count; i++) {
-            pages->pages[i] = hmm_pfn_to_page(pfns[i]);
+            unsigned long pfn = pfns[i];
+
+            if ((pfn & HMM_PFN_ERROR) || !(pfn & HMM_PFN_VALID)) {
+                pages->filled = i;
+                slate_xtx_bridge_pages_drain((u64)(uintptr_t)pages, NULL, 0);
+                slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);
+                error = -EFAULT;
+                goto out;
+            }
+            pages->pages[i] = hmm_pfn_to_page(pfn);
             pages->dma[i] = dma_map_page(pages->dev, pages->pages[i], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
             if (dma_mapping_error(pages->dev, pages->dma[i])) {
                 pages->filled = i;
@@ -1480,6 +1500,8 @@ int slate_xtx_bridge_kfd_hmm_get(u64 drm, u64 tgid, u32 device_index, u64 notifi
                 error = -ENOMEM;
                 goto out;
             }
+            if ((i & 0x3fff) == 0x3fff)
+                cond_resched();
         }
         pages->filled = count;
         slate_xtx_bridge_kfd_hmm_read_unlock(hmm_dev);

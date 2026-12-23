@@ -23,6 +23,7 @@
 #include <linux/kfifo.h>
 #include <linux/ioport.h>
 #include <linux/kobject.h>
+#include <linux/llist.h>
 #include <linux/mm.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
@@ -502,10 +503,12 @@ static int slate_kfd_open(struct inode *inode, struct file *filp)
 /* SVM munmap works still queued; a release waits for them (the module may go next). */
 static atomic_t slate_kfd_svm_pending = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(slate_kfd_svm_idle);
+static struct work_struct slate_kfd_retire_work;
 
 static int slate_kfd_release(struct inode *inode, struct file *filp)
 {
     slate_xtx_rust_kfd_release((u64)(uintptr_t)filp->private_data);
+    flush_work(&slate_kfd_retire_work);
     wait_event(slate_kfd_svm_idle, atomic_read(&slate_kfd_svm_pending) == 0);
     return 0;
 }
@@ -659,6 +662,8 @@ void slate_xtx_bridge_kfd_unregister(void)
     if (slate_kfd_major < 0)
         return;
 
+    flush_work(&slate_kfd_retire_work);
+    wait_event(slate_kfd_svm_idle, atomic_read(&slate_kfd_svm_pending) == 0);
     slate_kfd_proc_shutdown();
     slate_kfd_topology_remove();
     device_destroy(slate_kfd_class, MKDEV(slate_kfd_major, 0));
@@ -785,6 +790,7 @@ void slate_xtx_kfd_pgmaps_fini(void)
 
     for (index = 0; index < SLATE_KFD_DEVICES; index++)
         slate_xtx_bridge_kfd_pgmap_unregister(index);
+    flush_work(&slate_kfd_retire_work);
     for (index = 0; index < SLATE_KFD_DEVICES; index++)
         cancel_work_sync(&slate_kfd_gc_works[index].work);
 }
@@ -1203,8 +1209,10 @@ void slate_xtx_bridge_kfd_hmm_read_unlock(u32 index)
 struct slate_kfd_svm_notifier {
     struct mmu_interval_notifier mni;
     struct work_struct work;
+    struct llist_node retire;
     refcount_t refs;
     spinlock_t lock;
+    bool retired;
     u64 owner;
     u32 device;
     u32 file;
@@ -1214,11 +1222,26 @@ struct slate_kfd_svm_notifier {
     u64 high;
 };
 
+static LLIST_HEAD(slate_kfd_retired_notifiers);
+
 static void slate_kfd_svm_put(struct slate_kfd_svm_notifier *notifier)
 {
     if (refcount_dec_and_test(&notifier->refs))
         kfree(notifier);
 }
+
+static void slate_kfd_retire_run(struct work_struct *work)
+{
+    struct llist_node *list = llist_del_all(&slate_kfd_retired_notifiers);
+    struct slate_kfd_svm_notifier *notifier, *next;
+
+    llist_for_each_entry_safe(notifier, next, list, retire) {
+        mmu_interval_notifier_remove(&notifier->mni);
+        slate_kfd_svm_put(notifier);
+    }
+}
+
+static DECLARE_WORK(slate_kfd_retire_work, slate_kfd_retire_run);
 
 static void slate_kfd_svm_work(struct work_struct *work)
 {
@@ -1246,6 +1269,13 @@ static bool slate_kfd_svm_invalidate(struct mmu_interval_notifier *mni, const st
     struct slate_kfd_svm_notifier *notifier = container_of(mni, struct slate_kfd_svm_notifier, mni);
     bool release = range->event == MMU_NOTIFY_RELEASE;
     u64 low, high;
+
+    /* Retired notifiers already had their GPU PTEs cleared and TLBs flushed; do not
+     * take hmm_rwsem or schedule munmap work while async removal is in flight. */
+    if (READ_ONCE(notifier->retired)) {
+        mmu_interval_set_seq(mni, cur_seq);
+        return true;
+    }
 
     /* Taking the queues off sleeps; only the OOM reaper asks without blocking. */
     if (!mmu_notifier_range_blockable(range))
@@ -1363,8 +1393,26 @@ void slate_xtx_bridge_kfd_svm_notifier_remove(u64 handle)
 {
     struct slate_kfd_svm_notifier *notifier = (struct slate_kfd_svm_notifier *)(uintptr_t)handle;
 
+    WRITE_ONCE(notifier->retired, true);
     mmu_interval_notifier_remove(&notifier->mni);
     slate_kfd_svm_put(notifier);
+}
+
+/*
+ * Retires a notifier safely while holding slate_kfd_mutex: calling
+ * mmu_interval_notifier_remove() synchronously under slate_kfd_mutex would invert
+ * lock order against mmap_lock (which holds mmu_notifier invalidation while
+ * slate_kfd_mmap takes slate_kfd_mutex). Defer removal to system_unbound_wq.
+ */
+void slate_xtx_bridge_kfd_svm_notifier_retire(u64 handle)
+{
+    struct slate_kfd_svm_notifier *notifier = (struct slate_kfd_svm_notifier *)(uintptr_t)handle;
+
+    if (!notifier)
+        return;
+    WRITE_ONCE(notifier->retired, true);
+    llist_add(&notifier->retire, &slate_kfd_retired_notifiers);
+    queue_work(system_unbound_wq, &slate_kfd_retire_work);
 }
 
 /* ---- SVM VRAM migration (KF11): device-private pages over VRAM */

@@ -187,6 +187,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
 
             let id = BoId { slot: slot as u32, generation: record.generation };
             self.move_with::<false, B, F>(bridge, fences, id, Domain::Cpu, MoveMode::NORMAL)?;
+            // Notify owning and mapping VMs (especially VM_ALWAYS_VALID buffers, which
+            // are not in CS BO lists) so the first CS after resume promotes them back
+            // out of Domain::Cpu instead of executing against zeroed/invalid GPU PTEs.
+            self.note_eviction(id);
             moved += 1;
         }
 

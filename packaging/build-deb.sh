@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-43"
+deb_version="$version~$target-46"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -83,6 +83,9 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Fix post-S3 graphics hang and desktop crash after suspend/resume: record VM eviction counters (including always_valid_evicted) during evict_for_suspend so validate_vm promotes unlisted VM_ALWAYS_VALID buffers back out of Domain::Cpu on the first post-resume CS, and re-evict late unpinned VRAM buffers and user/KFD queues inside freeze_pinned after freeze_processes() so S3 VRAM power loss never wipes buffers allocated or promoted between pm_prepare and pm_suspend.' \
+        'Fix KFD/SVM/userptr stale-TLB and memory corruption bugs: always flush all user VMIDs (8..15) across MES with a GFXOFF-safe direct MMHUB+GFXHUB register fallback even when active_count == 0, flush user TLBs inside restore_locked before restoring queues and inside map_memory before releasing the KFD lock on unmap, propagate restore_process errors, unmap old SVM GPU PTEs on EFAULT/ENOENT and retry on concurrent invalidation, validate HMM_PFN_VALID/ERROR/WRITE in HMM faults, defer userptr SystemPages DMA-unmap until after TLB invalidation and unbind GART on replace, rewrite/clear GPU PTEs before freeing backing in BO move_with/discard, and retire MMU interval notifiers asynchronously to prevent mmap_lock/slate_kfd_mutex inversion.' \
+        'Add Wayland wlroots display backend (zwlr_gamma_control_manager_v1 and zwlr_output_manager_v1 with a lightweight session gamma keeper) to Slate Display so color adjustments and layout projection work seamlessly on Hexface and other non-GNOME Wayland compositors while preserving full GNOME Mutter support.' \
         'Fix KFD HMM/userptr/SVM use-after-free DMA memory corruption: handle MMU_NOTIFY_RELEASE by synchronously evicting and permanently blocking queue remap before exit_mm frees unpinned user pages, serialize mmu_interval_notifier invalidations against HMM DMA-map, PTE install, and user-queue map/restore with a per-device rwsem and mmu_interval_read_retry, wait for queue release instead of ignoring eviction errors, flush GPU TLBs before releasing SVM backings, and destroy KFD queues before tearing down SVM ranges.' \
         'Fix system suspend and resume hangs: synchronously evict user/KFD queues during pm_prepare (and restore on pm_complete) so S3 deep sleep is never refused with EBUSY, and perform an SMU Mode1 reset with PCI config save/restore plus VBIOS POST when waking from s2idle or an aborted S3 instead of failing resume with ENODEV.' \
         'Replace submit-count-only game boost with a hardware-measured SMU workload classifier (GPU/memory utilization and clock-normalized busy MHz with 2-sample confirmation and 1 s recheck) so simple desktop apps never spin up clocks or wake GFXOFF while heavy 3D workflows boost cleanly.' \

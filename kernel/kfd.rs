@@ -171,7 +171,7 @@ const MACRO_TILE_CONFIGS: u32 = 16;
 const MES_GWS_REVISION: u32 = 68;
 const MES_REVISION_MASK: u32 = 0xfff;
 /// TLB_FLUSH_HEAVYWEIGHT, after an unmap.
-const TLB_FLUSH_HEAVYWEIGHT: u32 = 2;
+pub(crate) const TLB_FLUSH_HEAVYWEIGHT: u32 = 2;
 /// The wave state header GET_QUEUE_WAVE_STATE writes (kfd_context_save_area_header
 /// wave_state: four u32).
 const WAVE_STATE_HEADER_BYTES: usize = 16;
@@ -668,7 +668,7 @@ fn forget_device_locked(kfd: &mut KfdState, slot: usize) {
     kfd.criu[slot] = criu::CriuState::EMPTY;
     if let Some(table) = kfd.allocations[slot].as_mut() {
         for entry in table.iter().filter(|entry| entry.used) {
-            userptr::release(entry.notifier);
+            userptr::retire(entry.notifier);
         }
         table.fill(Allocation::default());
     }
@@ -811,7 +811,7 @@ fn release_allocation(index: usize, file: FileId, drm_file: u64, entry: &Allocat
         // SAFETY: drm_file is held by the process's file reference.
         let _ = unsafe { slate_xtx_bridge_kfd_handle_delete(drm_file, entry.gem_handle) };
     }
-    userptr::release(entry.notifier);
+    userptr::retire(entry.notifier);
 }
 
 // ---- ioctls
@@ -1655,13 +1655,15 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
                 .ok_or(Error::NoDevice)?;
                 match mapped {
                     Ok(()) => {
-                        entry.mapped = map;
-                        let flush_type = if map {
-                            slate_xtx::ip::gmc11::FLUSH_TYPE_LEGACY
+                        if !map {
+                            // Flush GPU TLBs before releasing slate_kfd_mutex and marking
+                            // entry.mapped = false so a concurrent free_memory cannot
+                            // free backing pages before UTCL2 is invalidated.
+                            let _ = flush_user_tlbs_with(bound.index, TLB_FLUSH_HEAVYWEIGHT);
                         } else {
-                            TLB_FLUSH_HEAVYWEIGHT
-                        };
-                        flush = Some((bound.index, flush_type));
+                            flush = Some((bound.index, slate_xtx::ip::gmc11::FLUSH_TYPE_LEGACY));
+                        }
+                        entry.mapped = map;
                     }
                     Err(Error::Again) if is_userptr => return Ok(Step::Revalidate(bound.index, entry_index)),
                     Err(error) => return Err(error),
@@ -1687,27 +1689,24 @@ fn map_memory(process: ProcessRef, arg: &mut [u8], map: bool) -> Result<()> {
     result
 }
 
-/// MES assigns user VMIDs dynamically. Invalidate both hubs through MES,
-/// avoiding direct register polling while GFXOFF is allowed. Skips flushing
-/// when no user queues are active or while MES is in timeout backoff so
-/// teardown unmaps never starve the desktop on the device lock.
-/// Returns true if the flush completed (or no queues were active), false if
-/// skipped due to MES backoff or a flush error.
+/// MES assigns user VMIDs dynamically (VMIDs 8..15). Always invalidate all user VMIDs
+/// on both hubs — never skip when `active_count() == 0`, because evicted queues still
+/// leave stale UTCL2 entries cached for their PASID/VMID across restore.
+/// Prefers MES when ready and not in backoff, and falls back to direct MMHUB+GFXHUB
+/// register invalidation (with GFXOFF disallowed) so TLB invalidation never silently skips.
 #[inline(never)]
-fn flush_user_tlbs(index: usize) -> bool {
-    flush_user_tlbs_with(index, TLB_FLUSH_HEAVYWEIGHT)
-}
-
-#[inline(never)]
-fn flush_user_tlbs_with(index: usize, flush_type: u32) -> bool {
-    if crate::recovery::mes_backoff_active(index) {
-        return false;
+pub(crate) fn flush_user_tlbs_locked(
+    index: usize,
+    bridge: &mut crate::KernelProbe,
+    device: &mut slate_xtx::device::probe::ProbedDevice,
+    flush_type: u32,
+) -> Result<()> {
+    if device.recovery.device_lost {
+        return Err(Error::NoDevice);
     }
-    let result = with_device(index, |bridge, device| {
-        with_user_queues(bridge, device, |hw, s, userq, _, _| {
-            if userq.active_count() == 0 {
-                return Ok(());
-            }
+
+    if device.submit.mes.sched_ready && !crate::recovery::mes_backoff_active(index) {
+        let mes_result = with_user_queues(bridge, device, |hw, s, _, _, _| {
             let mut pending = VMID_UQ_MASK;
             while pending != 0 {
                 let vmid = pending.trailing_zeros();
@@ -1715,14 +1714,49 @@ fn flush_user_tlbs_with(index: usize, flush_type: u32) -> bool {
                 pending &= pending - 1;
             }
             Ok(())
-        }).flatten()
-    });
-    match result {
+        })
+        .flatten();
+        match mes_result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if error == Error::TimedOut {
+                    crate::recovery::note_mes_timeout(index);
+                }
+                log(
+                    LOG_WARNING,
+                    format_args!("KFD MES TLB flush failed ({:?}), falling back to direct hub flush", error),
+                );
+            }
+        }
+    }
+
+    let _ = slate_xtx::device::probe::gfxoff_control(bridge, device, false);
+    let direct = with_user_queues(bridge, device, |hw, _, _, _, _| {
+        let mut pending = VMID_UQ_MASK;
+        while pending != 0 {
+            let vmid = pending.trailing_zeros();
+            slate_xtx::ip::vmhub::flush_tlb(hw, &slate_xtx::ip::vmhub::MMHUB_REGS, vmid, flush_type)?;
+            slate_xtx::ip::vmhub::flush_tlb(hw, &slate_xtx::ip::vmhub::GFXHUB_REGS, vmid, flush_type)?;
+            pending &= pending - 1;
+        }
+        Ok(())
+    })
+    .flatten();
+    let _ = slate_xtx::device::probe::gfxoff_control(bridge, device, true);
+    crate::power::poll(index, device);
+    direct
+}
+
+#[inline(never)]
+fn flush_user_tlbs(index: usize) -> bool {
+    flush_user_tlbs_with(index, TLB_FLUSH_HEAVYWEIGHT)
+}
+
+#[inline(never)]
+fn flush_user_tlbs_with(index: usize, flush_type: u32) -> bool {
+    match with_device(index, |bridge, device| flush_user_tlbs_locked(index, bridge, device, flush_type)) {
         Some(Ok(())) => true,
         Some(Err(error)) => {
-            if error == Error::TimedOut {
-                crate::recovery::note_mes_timeout(index);
-            }
             log(LOG_WARNING, format_args!("KFD TLB flush failed: {:?}", error));
             false
         }
@@ -2080,6 +2114,9 @@ fn insert_kfd_queue(
     }
     let stale = crate::userq::is_svm_stale(index, file);
     let (_, queue_id) = with_device(index, |bridge, device| {
+        if !stale && !device.userq.process(file.0).is_some_and(|p| p.restore_pending) {
+            flush_user_tlbs_locked(index, bridge, device, TLB_FLUSH_HEAVYWEIGHT)?;
+        }
         with_user_queues(bridge, device, |hw, s, userq, _, objects| {
             userq.max_pfn = max_pfn;
             if let Some(process) = userq.process_mut(file.0) {
@@ -2099,9 +2136,9 @@ fn insert_kfd_queue(
             }
             inserted
         })
+        .flatten()
     })
-    .ok_or(Error::NoDevice)?
-    .and_then(|inserted| inserted)?;
+    .ok_or(Error::NoDevice)??;
 
     Ok((queue_id, defer_resume))
 }

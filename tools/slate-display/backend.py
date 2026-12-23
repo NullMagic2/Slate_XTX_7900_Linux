@@ -15,6 +15,7 @@ import time
 from gi.repository import Gio, GLib
 from icc import Profiles
 from projection import Layout, Projection
+from wlr import WlrDisplay, wayland_socket_path
 
 BUS = "org.gnome.Mutter.DisplayConfig"
 PATH = "/org/gnome/Mutter/DisplayConfig"
@@ -401,5 +402,34 @@ def serve(backend):
         backend.revert()
 
 
+def mutter_available():
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        reply = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            GLib.Variant("(s)", (BUS,)),
+            GLib.VariantType.new("(b)"),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        return bool(reply.unpack()[0])
+    except GLib.Error:
+        return False
+
+
+def select_display(folder):
+    if mutter_available():
+        return Mutter()
+    wl_path = wayland_socket_path()
+    if wl_path is not None and wl_path.exists():
+        return WlrDisplay(folder, wl_path)
+    return Mutter()
+
+
 if __name__ == "__main__":
-    serve(Backend(Mutter(), Path(GLib.get_user_runtime_dir()) / "slate-display"))
+    runtime = Path(GLib.get_user_runtime_dir()) / "slate-display"
+    serve(Backend(select_display(runtime), runtime))

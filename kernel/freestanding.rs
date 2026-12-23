@@ -362,6 +362,7 @@ extern "C" {
         to_vram: u32,
     ) -> i64;
     fn slate_xtx_bridge_kfd_svm_notifier_remove(handle: u64);
+    fn slate_xtx_bridge_kfd_svm_notifier_retire(handle: u64);
     fn slate_xtx_bridge_kfd_remote_access(tgid: u64, address: u64, buffer: *mut u8, length: u32, write: u32) -> i32;
     fn slate_xtx_bridge_kfd_traced_by_current(tgid: u64) -> u32;
     fn slate_xtx_bridge_kfd_checkpoint_capable() -> u32;

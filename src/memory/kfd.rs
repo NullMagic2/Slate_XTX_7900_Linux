@@ -110,19 +110,20 @@ impl<S: MemoryStorage> MemoryManager<S> {
     /// update_invalid_user_pages for a userptr buffer (an import reached through PTEs only):
     /// its pages become the ones HMM faulted again, or none when the range is gone (its PTEs
     /// go invalid; upstream leaves that to a GPU VM fault). Every mapping is rewritten
-    /// before the old pages go back to the bridge.
+    /// and the old pages are returned so the caller can flush GPU TLBs before unmapping
+    /// their DMA addresses.
     pub fn kfd_replace_pages<B: MemoryBridge, F: FenceOps>(
         &mut self,
         bridge: &mut B,
         fences: &mut F,
         id: BoId,
         pages: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<Option<SystemPages>> {
         // Adopted first, so that the pages go back to the bridge on any failure.
         let count = self.record(id).map(|record| record.pages_count()).unwrap_or(0);
         let fresh = pages.map(|handle| SystemPages::adopt(bridge, handle, count));
         let record = self.record(id)?;
-        if record.state != BoState::Live || !record.imported || record.gart.pages != 0 {
+        if record.state != BoState::Live || !record.imported {
             return Err(Error::InvalidArgument);
         }
         let had = record.pages.is_some();
@@ -130,6 +131,10 @@ impl<S: MemoryStorage> MemoryManager<S> {
         let gem = record.gem.as_ref().map(GemObject::handle);
 
         self.wait_mapped_vms(fences, id)?;
+        if self.bos[id.slot as usize].gart.pages != 0 {
+            let mut gart = core::mem::take(&mut self.bos[id.slot as usize].gart);
+            let _ = self.gtt.unbind(bridge, &mut gart);
+        }
         if charge_gtt {
             match (had, fresh.is_some()) {
                 (false, true) => self.gtt.charge(count)?,
@@ -145,9 +150,7 @@ impl<S: MemoryStorage> MemoryManager<S> {
         record.domain = if fresh.is_some() { Domain::Gtt } else { Domain::None };
         let old = core::mem::replace(&mut record.pages, fresh);
         record.moves += 1;
-        let result = self.remap_bo(bridge, id);
-        drop(old);
-        result
+        self.remap_bo(bridge, id).map(|()| old)
     }
 
     /// unmap_bo_from_gpuvm.

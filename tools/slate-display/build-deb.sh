@@ -26,7 +26,7 @@ else
         cargo --config "source.hextk.directory=\"$vendor\"" "$action" --release --locked --offline --target-dir "$target_dir"
     done
 fi
-/usr/bin/python3 -m unittest -q test_backend test_projection test_routing
+/usr/bin/python3 -m unittest -q test_backend test_projection test_routing test_wlr
 desktop-file-validate assets/*.desktop
 app=slate-display
 id=io.github.NullMagic2.SlateDisplay
@@ -37,13 +37,14 @@ install -Dm644 icc.py "$root/usr/lib/$app/icc.py"
 install -Dm644 backend.py "$root/usr/lib/$app/backend.py"
 install -Dm644 projection.py "$root/usr/lib/$app/projection.py"
 install -Dm644 routing.py "$root/usr/lib/$app/routing.py"
+install -Dm644 wlr.py "$root/usr/lib/$app/wlr.py"
 install -Dm755 shortcut.py "$root/usr/lib/$app/shortcut.py"
 ln -s "../lib/$app/shortcut.py" "$root/usr/bin/slate-display-shortcut"
 ln -s "../lib/$app/$app" "$root/usr/bin/$app"
 install -Dm644 "assets/$id.desktop" "$root/usr/share/applications/$id.desktop"
 install -Dm644 "assets/slate-display.png" "$root/usr/share/icons/hicolor/512x512/apps/$id.png"
 install -m644 README.md "$doc/"
-tar -cJf "$doc/source.tar.xz" .cargo/config.toml src assets Cargo.toml Cargo.lock backend.py icc.py projection.py shortcut.py test_backend.py test_projection.py routing.py test_routing.py README.md build-deb.sh local-install.sh
+tar -cJf "$doc/source.tar.xz" .cargo/config.toml src assets Cargo.toml Cargo.lock backend.py icc.py projection.py shortcut.py wlr.py test_backend.py test_projection.py routing.py test_routing.py test_wlr.py README.md build-deb.sh local-install.sh
 {
     echo "Slate Display © 2026 Slate XTX 7900 contributors"
     echo "Licensed under GPL-2.0-only. See /usr/share/common-licenses/GPL-2."

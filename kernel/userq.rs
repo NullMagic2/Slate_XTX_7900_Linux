@@ -1343,8 +1343,9 @@ fn restore_locked(index: usize, state: &mut MemoryState, file: FileId) -> bool {
         };
     }
 
-    // Hold hmm_rwsem for read across the final stale/mm-release check and MES map so no
-    // concurrent MMU invalidation can slip past between revalidation and queue restore.
+    // Hold hmm_rwsem for read across the final stale/mm-release check, user-VMID TLB
+    // invalidation, and MES map so no concurrent MMU invalidation can slip past and
+    // restored queues never reuse stale UTCL2 entries from before eviction.
     let restored = {
         let _hmm = crate::kfd::HmmReadGuard::lock(index);
         if is_mm_released(index, file) {
@@ -1359,14 +1360,34 @@ fn restore_locked(index: usize, state: &mut MemoryState, file: FileId) -> bool {
         } else if is_svm_stale(index, file) {
             false
         } else {
-            let _ = with_device(index, |bridge, device| {
+            let outcome = with_device(index, |bridge, device| {
+                crate::kfd::flush_user_tlbs_locked(
+                    index,
+                    bridge,
+                    device,
+                    crate::kfd::TLB_FLUSH_HEAVYWEIGHT,
+                )?;
                 with_user_queues(bridge, device, |hw, s, userq, _, _| {
                     let mut mapped = |va: u64| manager.userq_va_mapped(file, va);
                     let mut lookup = |bo: BoId| wptr[..wptrs].iter().find(|entry| entry.0 == bo).and_then(|entry| entry.1);
                     userq.restore_process(hw, s, file.0, pd_addr, &mut mapped, &mut lookup)
                 })
+                .flatten()
             });
-            true
+            match outcome {
+                Some(Ok(())) => true,
+                Some(Err(error)) => {
+                    if error == Error::TimedOut {
+                        crate::recovery::note_mes_timeout(index);
+                    }
+                    crate::log(
+                        crate::LOG_WARNING,
+                        format_args!("userq: restore failed for file {}: {:?}", file.0, error),
+                    );
+                    false
+                }
+                None => false,
+            }
         }
     };
 

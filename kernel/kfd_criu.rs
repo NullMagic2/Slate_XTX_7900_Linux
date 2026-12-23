@@ -874,7 +874,7 @@ fn resume_userptrs(target: ProcessRef, tgid: u64, restored: &Restored) -> Result
 
             let taken = left.take().ok_or(Error::InvalidArgument)?;
             let adopted = adopt_pinned(&bound, taken.pinned);
-            let (bo, gem_handle) = adopted.inspect_err(|_| userptr::release(taken.notifier))?;
+            let (bo, gem_handle) = adopted.inspect_err(|_| userptr::retire(taken.notifier))?;
             let table = kfd.allocations[target.slot].as_mut().ok_or(Error::NoProcess)?;
             table[handle] = Allocation {
                 used: true,

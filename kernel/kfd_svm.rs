@@ -21,8 +21,10 @@ use super::{
     Pinned, ProcessRef, HMM_SYSTEM, HMM_VRAM,
 };
 use crate::memory::{with_memory, KernelSlice, KernelUser};
-use crate::{slate_xtx_bridge_kfd_handle_delete, slate_xtx_bridge_kfd_svm_notifier_insert};
-use crate::{slate_xtx_bridge_kfd_hmm_get, slate_xtx_bridge_kfd_svm_notifier_remove, slate_xtx_bridge_kfd_svm_stale};
+use crate::{
+    slate_xtx_bridge_kfd_handle_delete, slate_xtx_bridge_kfd_hmm_get, slate_xtx_bridge_kfd_svm_notifier_insert,
+    slate_xtx_bridge_kfd_svm_notifier_remove, slate_xtx_bridge_kfd_svm_notifier_retire, slate_xtx_bridge_kfd_svm_stale,
+};
 use slate_xtx::kfd::smi;
 use slate_xtx::memory::bridge::UserBridge;
 
@@ -116,6 +118,7 @@ struct ToMap {
     last: u64,
     notifier: u64,
     new_notifier: bool,
+    unmap_faulted: bool,
     want_vram: Option<bool>,
     /// The range's prefetch and preferred locations, for migration SMI lines.
     prefetch: u32,
@@ -135,6 +138,7 @@ impl ToMap {
         last: 0,
         notifier: 0,
         new_notifier: false,
+        unmap_faulted: false,
         want_vram: None,
         prefetch: svm::LOCATION_UNDEFINED,
         preferred: svm::LOCATION_UNDEFINED,
@@ -214,11 +218,23 @@ pub(super) fn revalidate(index: usize, file: FileId) -> bool {
     }
 }
 
+/// Records a batch failure without letting a benign Fault/NoEntry mask a retryable error
+/// (`Again`/`Busy`/etc.) that must keep queues evicted until revalidation retries.
+fn record_failure(failure: &mut Option<Error>, error: Error) {
+    match (*failure, error) {
+        (None, _) => *failure = Some(error),
+        (Some(Error::Fault | Error::NoEntry), other) if !matches!(other, Error::Fault | Error::NoEntry) => {
+            *failure = Some(other);
+        }
+        _ => {}
+    }
+}
+
 /// svm_range_validate_and_map over the whole table: each wanted range is tried once per
 /// call (a start-address cursor), in batches. Notifiers, faults and migrations run with
 /// no lock; a batch is mapped under the KFD lock. allow_vram lets a prefetch location move
 /// pages to VRAM (SET_ATTR); a restore only puts mixed ranges back in system memory.
-/// Returns the first failure.
+/// Returns the highest-priority failure.
 fn map_ranges(process: ProcessRef, tgid: u64, allow_vram: bool) -> Result<()> {
     let owner = encode_handle(process.slot, process.generation);
     let mut cursor = 0;
@@ -241,7 +257,7 @@ fn map_ranges(process: ProcessRef, tgid: u64, allow_vram: bool) -> Result<()> {
                         item.new_notifier = true;
                     }
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        record_failure(&mut failure, error);
                         continue;
                     }
                 }
@@ -255,8 +271,15 @@ fn map_ranges(process: ProcessRef, tgid: u64, allow_vram: bool) -> Result<()> {
             };
             match place(&bound, drm, tgid, item, allow_vram, &who) {
                 Ok(faulted) => item.faulted = Some(faulted),
+                Err(error @ (Error::Fault | Error::NoEntry)) => {
+                    // The backing VMA is gone (e.g. munmap raced ahead of slate_kfd_svm_work).
+                    // install() must explicitly unmap any old GPU PTEs and flush TLBs before
+                    // queues can resume.
+                    item.unmap_faulted = true;
+                    record_failure(&mut failure, error);
+                }
                 Err(error) => {
-                    failure.get_or_insert(error);
+                    record_failure(&mut failure, error);
                 }
             }
         }
@@ -266,7 +289,7 @@ fn map_ranges(process: ProcessRef, tgid: u64, allow_vram: bool) -> Result<()> {
             undo(item);
         }
         if let Err(error) = installed.result {
-            failure.get_or_insert(error);
+            record_failure(&mut failure, error);
         }
         // The pieces of a split range are mapped in the next pass.
         if let Some(start) = installed.rescan {
@@ -416,6 +439,35 @@ fn install(kfd: &mut KfdState, process: ProcessRef, items: &mut [ToMap]) -> Inst
     let mut rescan: Option<u64> = None;
 
     for item in items.iter_mut() {
+        if item.unmap_faulted {
+            let Some(table) = kfd.svm[process.slot].as_ref() else {
+                break;
+            };
+            let existing = table.iter().take_while(|range| range.used).position(|range| {
+                range.start == item.start
+                    && range.last == item.last
+                    && range.backing.is_some_and(|backing| backing.notifier == item.notifier)
+            });
+            if let Some(index) = existing {
+                let range = table[index];
+                if let Some(old) = range.backing {
+                    gpu_unmap(&bound, range.start, range.pages(), old);
+                    let flushed = flush_user_tlbs(bound.index);
+                    release_buffer(&bound, old);
+                    // SAFETY: the notifier belonged to this backing alone.
+                    unsafe { slate_xtx_bridge_kfd_svm_notifier_retire(old.notifier) };
+                    if let Some(table) = kfd.svm[process.slot].as_mut() {
+                        table[index].backing = None;
+                        table[index].mapped = false;
+                        table[index].needs_map = !flushed;
+                    }
+                    if !flushed {
+                        result = Err(Error::Busy);
+                    }
+                }
+            }
+            continue;
+        }
         let Some(faulted) = item.faulted else {
             continue;
         };
@@ -432,6 +484,7 @@ fn install(kfd: &mut KfdState, process: ProcessRef, items: &mut [ToMap]) -> Inst
             continue;
         };
         if stale(item.notifier, faulted.seq) {
+            result = Err(Error::Again);
             continue;
         }
         if let Pages::Mixed { first_run } = faulted.pages {
@@ -513,7 +566,7 @@ fn install(kfd: &mut KfdState, process: ProcessRef, items: &mut [ToMap]) -> Inst
                 if old.is_some() {
                     // The range lost its mapping; its notifier goes with it.
                     // SAFETY: the notifier belonged to the range alone.
-                    unsafe { slate_xtx_bridge_kfd_svm_notifier_remove(item.notifier) };
+                    unsafe { slate_xtx_bridge_kfd_svm_notifier_retire(item.notifier) };
                 }
                 range.backing = None;
                 range.mapped = false;
@@ -664,7 +717,7 @@ fn unmap_range(bound: &Bound, range: &SvmRange, backing: SvmBacking) {
     let _ = flush_user_tlbs(bound.index);
     release_buffer(bound, backing);
     // SAFETY: the notifier belongs to this backing alone.
-    unsafe { slate_xtx_bridge_kfd_svm_notifier_remove(backing.notifier) };
+    unsafe { slate_xtx_bridge_kfd_svm_notifier_retire(backing.notifier) };
 }
 
 /// The munmap work's report (svm_range_unmap_from_cpu): the range this notifier
@@ -734,7 +787,7 @@ pub(super) fn forget_locked(kfd: &mut KfdState, slot: usize) {
         for range in table.iter().take_while(|range| range.used) {
             if let Some(backing) = range.backing {
                 // SAFETY: the notifier belongs to this range alone.
-                unsafe { slate_xtx_bridge_kfd_svm_notifier_remove(backing.notifier) };
+                unsafe { slate_xtx_bridge_kfd_svm_notifier_retire(backing.notifier) };
             }
         }
     }
