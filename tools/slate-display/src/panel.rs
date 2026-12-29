@@ -8,14 +8,13 @@ use crate::{
     ui::{self, LANGS},
 };
 use hex_toolkit::{
-    Application, ApplicationRuntime, BoxOrientation, Button, Entry, EventControllerKey,
-    GdkNativeDisplayManager, Grid, GridAttachment, Image, Label, ListBox, ListSelectionMode,
-    MenuButton, OffscreenWindow, OwnedWidget, PixelDimensions, Popover, ProgressBar, RgbProfile,
-    Scale, ScaleFactor, ScrolledWindow, Separator, Switch, TextEllipsizeMode, ToggleButton,
-    WidgetAlignment, WidgetBox, WidgetBoxChildId, WidgetLayoutAxis, WidgetMargins, WidgetState,
-    Window, WindowEnvironment,
+    Application, ApplicationRuntime, BoxOrientation, Button, ButtonBox, ButtonBoxStyle, Entry,
+    EventControllerKey, GdkNativeDisplayManager, Grid, GridAttachment, Image, Label, ListBox,
+    ListSelectionMode, MenuButton, OffscreenWindow, OwnedWidget, PixelDimensions, Popover,
+    ProgressBar, RgbProfile, Scale, ScaleFactor, ScrolledWindow, Separator, Switch,
+    TextEllipsizeMode, ToggleButton, WidgetAlignment, WidgetBox, WidgetBoxChildId,
+    WidgetLayoutAxis, WidgetMargins, WidgetState, Window, WindowEnvironment,
     application::ApplicationFlags,
-    button_box::{ButtonBox, ButtonBoxStyle},
     css::CssProvider,
     menu_button::MenuButtonDirection,
     popover::PopoverPosition,
@@ -32,24 +31,23 @@ const CSS_PRIORITY: u32 = 600;
 const APP_ID: &str = "io.github.NullMagic2.SlateDisplay";
 
 // Use the launcher artwork even when running directly from the build directory.
-// Keep the X11 icon property small and provide a dedicated size for HexTk's title bar.
 fn set_window_icon(window: &Window, runtime: &ApplicationRuntime) -> Result<(), Failure> {
-    use hex_toolkit::{icon_theme::IconLookupFlags, image::ImagePixels, png::PngDecodeOptions};
+    use hex_toolkit::{image::ImagePixels, png::PngDecodeOptions};
 
     let theme = runtime.window_environment().icon_theme();
-    if !theme.has_icon(APP_ID) {
+    if theme.has_icon(APP_ID) {
+        runtime
+            .context()
+            .wait_future(window.set_icon_name(Some(APP_ID)), std::time::Duration::from_secs(1))??;
+    } else {
         let pixels = ImagePixels::from_png(
             include_bytes!("../assets/slate-display.png"),
             PngDecodeOptions::pixbuf(),
         )?;
-        theme.add_builtin_icon(APP_ID, pixels.dimensions().width(), pixels.into())?;
+        runtime
+            .context()
+            .wait_future(window.set_icon(Some(pixels.into())), std::time::Duration::from_secs(1))??;
     }
-    let flags = IconLookupFlags { force_size: true, ..Default::default() };
-    let icons = [20, 16, 32, 48]
-        .into_iter()
-        .map(|size| theme.load_icon(APP_ID, size, flags))
-        .collect::<Result<Vec<_>, _>>()?;
-    runtime.context().wait_future(window.set_icon_list(&icons), std::time::Duration::from_secs(1))??;
     Ok(())
 }
 
@@ -2149,7 +2147,8 @@ fn build_apps_view(ctrl: &Rc<Controller>) -> (WidgetBox, AppsWidgets) {
     let list_view = content_view(60, ScrolledWindowPolicy::External);
     let _ = list_view.set_child(Some(OwnedWidget::new(list_box.clone())));
     let _ = card.pack_start(OwnedWidget::new(list_view.clone()), true, true, 0);
-    let flags = hex_toolkit::ControllerScrollFlags::VERTICAL.union(hex_toolkit::ControllerScrollFlags::DISCRETE);
+    let flags = hex_toolkit::event_controller::ControllerScrollFlags::VERTICAL
+        .union(hex_toolkit::event_controller::ControllerScrollFlags::DISCRETE);
     if let Ok(scroll) = hex_toolkit::EventControllerScroll::new(&card.widget(), flags) {
         let _ = scroll.controller().set_propagation_phase(hex_toolkit::PropagationPhase::Capture);
         let c = Rc::clone(ctrl);
@@ -3018,17 +3017,7 @@ fn bind_project_socket(standalone: bool) -> Result<Option<std::os::unix::net::Un
 }
 
 fn attach_css(env: &WindowEnvironment, window: &Window, css: &CssProvider) {
-    let screen = window
-        .get_screen()
-        .map(|s| s.identity())
-        .or_else(|| {
-            window
-                .widget()
-                .get_style_context()
-                .ok()
-                .and_then(|c| c.get_screen())
-        });
-    if let Some(screen) = screen {
+    if let Some(screen) = window.get_screen().map(|s| s.identity()) {
         env.style_environment()
             .add_css_provider_for_screen(&screen, css, CSS_PRIORITY);
     }
@@ -3271,15 +3260,16 @@ mod tests {
         let runtime = ApplicationRuntime::with_display_manager(&GdkNativeDisplayManager::new());
         let window = Window::with_environment(&runtime.window_environment()).unwrap();
         set_window_icon(&window, &runtime).unwrap();
-        let icons = window.get_icon_list();
-        for (icon, size) in icons.iter().zip([20, 16, 32, 48]) {
-            assert_eq!(icon.dimensions(), PixelDimensions::new(size, size).unwrap());
-            assert!(icon.surface().pixels().iter().any(|p| p.alpha > 0));
+        if runtime.window_environment().icon_theme().has_icon(APP_ID) {
+            assert_eq!(window.get_icon_name().as_deref(), Some(APP_ID));
+        } else {
+            let icons = window.get_icon_list();
+            assert_eq!(icons.len(), 1);
+            assert!(icons[0].surface().pixels().iter().any(|p| p.alpha > 0));
+            // Each native icon has a width and height followed by one word per pixel.
+            let bytes: usize = icons.iter().map(|i| (2 + i.surface().pixels().len()) * 4).sum();
+            assert!(bytes <= hex_toolkit::x11::MAX_X11_PROPERTY_BYTES);
         }
-        assert_eq!(icons.len(), 4);
-        // Each native icon has a width and height followed by one word per pixel.
-        let bytes: usize = icons.iter().map(|i| (2 + i.surface().pixels().len()) * 4).sum();
-        assert!(bytes <= hex_toolkit::x11::MAX_X11_PROPERTY_BYTES);
     }
 
     #[test]

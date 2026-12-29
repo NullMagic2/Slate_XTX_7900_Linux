@@ -27,7 +27,7 @@ case "$target" in
         ;;
     *) echo "Unknown target: $target" >&2; exit 2 ;;
 esac
-deb_version="$version~$target-46"
+deb_version="$version~$target-47"
 out=$(realpath -m -- "${1:-build/deb}")
 mkdir -p "$out"
 root=$(mktemp -d "$out/.stage.XXXXXX")
@@ -83,6 +83,7 @@ install -D -m 0644 packaging/debian/copyright "$doc/copyright"
     printf '%s (%s) %s; urgency=medium\n\n' "$name" "$deb_version" "$suite"
     printf '  * Release Slate XTX 7900 and Slate Display %s for %s.\n' "$version" "$label"
     printf '  * %s\n' \
+        'Fix frozen-phase suspend hazard in freeze_pinned(): add userq::prepare_suspend_frozen() so late queue eviction inside pm_suspend skips blocking fence waits on frozen processes, skips queueing async recovery resets, and keeps SUSPENDING set on error until pm_complete() unwinds sleep cleanly.' \
         'Fix post-S3 graphics hang and desktop crash after suspend/resume: record VM eviction counters (including always_valid_evicted) during evict_for_suspend so validate_vm promotes unlisted VM_ALWAYS_VALID buffers back out of Domain::Cpu on the first post-resume CS, and re-evict late unpinned VRAM buffers and user/KFD queues inside freeze_pinned after freeze_processes() so S3 VRAM power loss never wipes buffers allocated or promoted between pm_prepare and pm_suspend.' \
         'Fix KFD/SVM/userptr stale-TLB and memory corruption bugs: always flush all user VMIDs (8..15) across MES with a GFXOFF-safe direct MMHUB+GFXHUB register fallback even when active_count == 0, flush user TLBs inside restore_locked before restoring queues and inside map_memory before releasing the KFD lock on unmap, propagate restore_process errors, unmap old SVM GPU PTEs on EFAULT/ENOENT and retry on concurrent invalidation, validate HMM_PFN_VALID/ERROR/WRITE in HMM faults, defer userptr SystemPages DMA-unmap until after TLB invalidation and unbind GART on replace, rewrite/clear GPU PTEs before freeing backing in BO move_with/discard, and retire MMU interval notifiers asynchronously to prevent mmap_lock/slate_kfd_mutex inversion.' \
         'Add Wayland wlroots display backend (zwlr_gamma_control_manager_v1 and zwlr_output_manager_v1 with a lightweight session gamma keeper) to Slate Display so color adjustments and layout projection work seamlessly on Hexface and other non-GNOME Wayland compositors while preserving full GNOME Mutter support.' \

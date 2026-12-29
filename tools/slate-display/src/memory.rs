@@ -14,11 +14,11 @@ pub const APP_POWER_PLANS: [(&str, &str); 5] = [
     ("compute", "Compute"),
 ];
 
-pub struct Search(pub hex_toolkit::editable::EditableModel);
+pub struct Search(pub hex_toolkit::EditableModel);
 
 impl Default for Search {
     fn default() -> Self {
-        let entry = hex_toolkit::editable::EditableModel::new("").unwrap();
+        let entry = hex_toolkit::EditableModel::new("").unwrap();
         entry.set_max_length(100).unwrap();
         Self(entry)
     }

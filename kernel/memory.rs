@@ -1177,8 +1177,9 @@ pub fn freeze_pinned(index: usize) -> Result<()> {
     // SAFETY: as in prepare_suspend.
     let available = unsafe { slate_xtx_bridge_available_ram_bytes() };
 
-    // Evict any user/KFD queues created between pm_prepare and freeze_processes().
-    crate::userq::prepare_suspend(index)?;
+    // Evict any user/KFD queues created between pm_prepare and freeze_processes()
+    // without blocking on frozen-process fences, queueing resets, or clearing SUSPENDING.
+    crate::userq::prepare_suspend_frozen(index)?;
 
     with_memory(index, |state| {
         state.manager.reap(&mut state.bridge, &mut state.fences);

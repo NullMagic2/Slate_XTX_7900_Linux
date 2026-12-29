@@ -204,7 +204,7 @@ fn evict_for_hmm(index: usize, file: FileId, release: bool) {
         let evicted = if release {
             evict_for_mm_release(index, file)
         } else {
-            evict_for_move_inner(index, file, true)
+            evict_for_move_inner(index, file, true, false)
         };
         let still_live = with_device(index, |_, device| device.userq.file_has_live_hw_queues(file.0)).unwrap_or(false);
         if evicted.is_ok() && !still_live {
@@ -1194,15 +1194,15 @@ pub fn fence_signaled(index: usize, fence: &FenceRef) -> Option<bool> {
 /// The eviction fence's suspend worker: the queues' last fences are waited for
 /// (bounded), the queues are unmapped, and the resume work brings them back later.
 pub fn evict_for_move(index: usize, file: FileId) -> Result<()> {
-    evict_for_move_inner(index, file, true)
+    evict_for_move_inner(index, file, true, false)
 }
 
 #[inline(never)]
-fn evict_for_move_inner(index: usize, file: FileId, rearm_restore: bool) -> Result<()> {
+fn evict_for_move_inner(index: usize, file: FileId, rearm_restore: bool, from_freeze: bool) -> Result<()> {
     let mut last = [None; EVICT_FENCES];
     let armed = with_device(index, |_, device| {
         let armed = device.userq.process(file.0).is_some_and(|process| process.eviction.is_armed());
-        if armed {
+        if armed && !from_freeze {
             device.userq.last_fences(file.0, &mut last);
         }
         armed
@@ -1213,9 +1213,13 @@ fn evict_for_move_inner(index: usize, file: FileId, rearm_restore: bool) -> Resu
         return Ok(());
     }
 
-    // amdgpu_userq_wait_for_signal, outside any signalling section.
-    for (driver, seqno) in last.iter().flatten() {
-        let _ = wait_user_fence(index, *driver, *seqno, LAST_FENCE_WAIT_MS);
+    // amdgpu_userq_wait_for_signal, outside any signalling section. Skip when
+    // userspace is already frozen during pm_suspend to avoid stalling sleep on a
+    // frozen process's fence.
+    if !from_freeze {
+        for (driver, seqno) in last.iter().flatten() {
+            let _ = wait_user_fence(index, *driver, *seqno, LAST_FENCE_WAIT_MS);
+        }
     }
 
     let failed = with_device(index, |bridge, device| {
@@ -1242,13 +1246,16 @@ fn evict_for_move_inner(index: usize, file: FileId, rearm_restore: bool) -> Resu
             format_args!("user queues of file {} would not leave the hardware for an eviction: {:?}", file.0, failure),
         );
 
-        // A KFD queue MES would not take off goes to reset_queues_mes; for DRM queues
-        // Preserve ownership until firmware confirms removal.
-        match with_device(index, |_, device| device.userq.kfd_hung_doorbell(file.0)).flatten() {
-            Some(doorbell) => {
-                crate::recovery::request_kfd_queue_reset(index, doorbell, crate::kfd::file_tgid(index, file))
+        // Never queue async recovery resets after userspace is frozen in pm_suspend.
+        if !from_freeze {
+            // A KFD queue MES would not take off goes to reset_queues_mes; for DRM queues
+            // Preserve ownership until firmware confirms removal.
+            match with_device(index, |_, device| device.userq.kfd_hung_doorbell(file.0)).flatten() {
+                Some(doorbell) => {
+                    crate::recovery::request_kfd_queue_reset(index, doorbell, crate::kfd::file_tgid(index, file))
+                }
+                None => crate::recovery::request_userq_reset(index, 0, 0),
             }
-            None => crate::recovery::request_userq_reset(index, 0, 0),
         }
     }
 
@@ -1562,6 +1569,19 @@ pub fn file_close(cookie: u64, file: u32) {
 /// pm_complete so VRAM eviction never fails with EBUSY and aborts S3 deep sleep.
 #[inline(never)]
 pub fn prepare_suspend(index: usize) -> Result<()> {
+    prepare_suspend_inner(index, false)
+}
+
+/// Frozen-phase variant used from `freeze_pinned()` inside `pm_suspend` after Linux
+/// has already frozen userspace: skips blocking fence waits and async reset requests,
+/// and keeps `SUSPENDING` set on error so `pm_complete()` unwinds sleep cleanly.
+#[inline(never)]
+pub fn prepare_suspend_frozen(index: usize) -> Result<()> {
+    prepare_suspend_inner(index, true)
+}
+
+#[inline(never)]
+fn prepare_suspend_inner(index: usize, from_freeze: bool) -> Result<()> {
     if let Some(flag) = SUSPENDING.get(index) {
         flag.store(true, Ordering::Release);
     }
@@ -1575,11 +1595,11 @@ pub fn prepare_suspend(index: usize) -> Result<()> {
     if let Some(bits) = ARMED.get(index) {
         bits.for_each(|file| {
             if outcome.is_ok() {
-                outcome = evict_for_move_inner(index, file, false);
+                outcome = evict_for_move_inner(index, file, false, from_freeze);
             }
         });
     }
-    if outcome.is_err() {
+    if outcome.is_err() && !from_freeze {
         complete_suspend(index);
     }
     outcome
